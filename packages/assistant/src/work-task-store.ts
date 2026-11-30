@@ -7,7 +7,7 @@ import type { TaskFilePort } from "./task-store.js";
 import { taskLifecycleStatuses, type TaskLifecycleStatus } from "./task-lifecycle.js";
 import { creationReceipt, readCreationReceipt, type CreationReceipt } from "./creation-idempotency.js";
 import { matchesFileWritePath, readFileWriteReceipt, hasMatchingFileReadback, type ExecutionRecordStore, type ExecutionToolRecord } from "./execution-record-store.js";
-import { rejectSymlinkComponents, validateWorkspacePath } from "./workspace-path.js";
+import { artifactReceiptPath, rejectSymlinkComponents, validateWorkspacePath } from "./workspace-path.js";
 import { invalidatesTaskTest, matchesTaskTestCommand } from "./work-task-shell-evidence.js";
 import { workTaskPhase } from "./work-task-phase.js";
 
@@ -557,6 +557,12 @@ class WorkTaskStoreImpl implements WorkTaskStore {
         acceptance: task.acceptance.map(({ id, description, method, verification, required }) => ({ id, description, method, verification, required })),
       });
       if (receipt) task.creation = receipt;
+      // Creation keys bind the original request, including its path spelling.
+      for (const criterion of task.acceptance) {
+        if (criterion.verification.kind === "artifact_exists") {
+          criterion.verification.path = artifactReceiptPath(criterion.verification.path);
+        }
+      }
       if (Buffer.byteLength(JSON.stringify(task), "utf8") > WORK_TASK_MAX_BYTES) raise("WORK_TASK_LIMIT_EXCEEDED", "Work task exceeds size limit");
       return await this.#mutate((document) => {
         const existing = receipt && document.tasks.find(item => item.creation?.operationId === receipt.operationId);
