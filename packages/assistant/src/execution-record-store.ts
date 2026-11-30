@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { lstat, open, readFile, rename, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { AgentErrorData, AgentEvent, RunResult } from "@serika/core";
+import { artifactReceiptPath } from "./workspace-path.js";
 import { acquireFlock, tryAcquireFlock, type FlockHandle } from "./flock.js";
 import { compactTraceEvent, validTrace, validTraceUsage, TRACE_MAX_EVENTS, TRACE_MAX_BYTES, type ExecutionTrace } from "./execution-trace.js";
 import { MODEL_CALL_LIMIT, validModelCall, type ModelCallRecord, type ModelUsagePage } from "./model-usage.js";
@@ -145,7 +146,7 @@ function filePath(value: unknown): value is string {
 
 function fileRequest(toolName: string, input: unknown): ExecutionToolRecord["fileInput"] {
   if (!["write_file", "edit_file", "read_file"].includes(toolName) || !isObject(input) || !filePath(input.path)) return undefined;
-  return { path: input.path,
+  return { path: artifactReceiptPath(input.path),
     ...(toolName === "write_file" && typeof input.content === "string"
       ? { sha256: createHash("sha256").update(input.content, "utf8").digest("hex") } : {}),
   };

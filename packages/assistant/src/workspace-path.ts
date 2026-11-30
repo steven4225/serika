@@ -10,6 +10,14 @@ export function expandHomePrefix(path: string, home: string): string {
 
 export type WorkspacePathErrorCode = "INVALID_PATH" | "PATH_OUTSIDE_WORKSPACE";
 
+/** Match the spelling returned by file tools for a simple ./-prefixed relative file. */
+export function artifactReceiptPath(path: string): string {
+  if (!path.startsWith("./")) return path;
+  const relative = path.replace(/^(?:\.\/)+/, "");
+  if (win32.parse(relative).root || relative.split(/[\\/]/).some(part => !part || part === "." || part === "..")) return path;
+  return relative.split("/").join(sep);
+}
+
 export interface WorkspacePath {
   target: string;
   relativePath: string;
