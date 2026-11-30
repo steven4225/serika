@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, open, readFile, readlink, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -113,7 +113,7 @@ it("saves a pending work task from an ordinary primary tool round and does not s
     const card = fx.cards[0] ?? "";
     assert.match(card, /修复这个项目的 slug 空格处理/);
     assert.match(card, /保留已有行为/);
-    assert.match(card, /【必需】文件 src\/slug\.ts/);
+    assert.match(card, /【必需】文件 src\/slug\.ts 的当前内容须与本任务的写入或编辑回执匹配，并在写入后完整回读/);
     assert.match(card, /【必需】命令 node --test slug\.test\.js/);
     assert.match(card, /【必需】改动范围可接受/);
     assert.match(card, /未开始/);
@@ -199,17 +199,26 @@ it("rejects a denied save, an ungrounded command, a foreign path, model-supplied
 
 it("does not retry an uncertain save and a later read sees the current task", async (t) => {
   const fx = await fixture();
-  const probe = await open(join(fx.root, "config.json"), "r");
-  const prototype = Object.getPrototypeOf(probe) as { sync: () => Promise<void> };
+  const directory = join(fx.root, "data");
+  await mkdir(directory, { recursive: true });
+  const probe = await open(directory, "r");
+  const target = await probe.stat({ bigint: true });
+  const prototype: typeof probe = Object.getPrototypeOf(probe);
   await probe.close();
   const original = prototype.sync;
-  const injected = t.mock.method(prototype, "sync", async function (this: { fd: number; stat(): Promise<{ isDirectory(): boolean }> }) {
-    if ((await this.stat()).isDirectory() && (await readlink(`/proc/self/fd/${this.fd}`)).endsWith("/data")) throw new Error("directory sync fault");
+  let directoryFaults = 0;
+  const injected = t.mock.method(prototype, "sync", async function (this: typeof probe) {
+    const current = await this.stat({ bigint: true });
+    if (current.dev === target.dev && current.ino === target.ino) {
+      directoryFaults++;
+      throw new Error("directory sync fault");
+    }
     return original.call(this);
   });
   try {
     const result = await fx.run("m-unknown", `${userText}\n${command}`, [{ name: "work_task_create", input: proposal }], "failed");
     assert.equal(result.status === "failed" ? result.error?.code : undefined, "TOOL_OUTCOME_UNKNOWN");
+    assert.equal(directoryFaults, 1);
     assert.equal(fx.modelCalls(), 1);
     injected.mock.restore();
     const tasks = await fx.tasks();
