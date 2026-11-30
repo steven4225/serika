@@ -166,17 +166,18 @@ it("completion checks reject unknown/foreign receipts, human-only contracts and 
   assert.equal(await check({ ...input, context: {} }), undefined);
 });
 
-for (const scenario of ["correct", "readback", "deny", "exhaust", "manual", "chat"] as const) {
+for (const scenario of ["correct", "changed before review", "deleted before review", "readback", "deny", "exhaust", "manual", "chat"] as const) {
   it(`WorkTask finish check: ${scenario}`, { timeout: 20_000 }, async () => {
     const root = await mkdtemp(join(tmpdir(), "runloom-finish-check-"));
     const workspace = join(root, "workspace");
     await mkdir(workspace);
     await writeFile(join(root, "config.json"), JSON.stringify({ version: 2, authorizedDirectories: [{ path: workspace, access: "readwrite" }],
       modules: { "read-file": { enabled: true } }, run: { maxSteps: 5 } }));
+    const correctedDelivery = scenario === "correct" || scenario === "changed before review" || scenario === "deleted before review";
     let calls = 0;
     const model = new MockLanguageModelV3({ doStream: async () => {
       calls++;
-      const write = scenario === "correct" && calls === 2 || (scenario === "deny" || scenario === "readback") && calls === 1;
+      const write = correctedDelivery && calls === 2 || (scenario === "deny" || scenario === "readback") && calls === 1;
       const read = scenario === "readback" && calls === 3;
       return { stream: simulateReadableStream({ chunks: [
         { type: "stream-start" as const, warnings: [] },
@@ -218,13 +219,34 @@ for (const scenario of ["correct", "readback", "deny", "exhaust", "manual", "cha
       const task = await controller.workTasks.get(created.value.id); assert.ok(task.ok);
       assert.equal(task.value.runIds.length, scenario === "chat" ? 0 : 1);
       assert.equal(task.value.acceptance[1]!.status, "not_run");
-      if (scenario === "correct" || scenario === "readback") {
+      if (correctedDelivery || scenario === "readback") {
         assert.equal(calls, scenario === "readback" ? 4 : 3); assert.equal(approvals.size, scenario === "readback" ? 2 : 1);
         assert.deepEqual(checks, ["continue", "stop"]);
         assert.deepEqual(result.completion, { reason: "delivered", corrections: 1 });
         assert.equal(workTaskPhase(task.value), "awaiting_acceptance");
         assert.equal(task.value.acceptance[0]!.status, "passed");
         assert.equal(await readFile(join(workspace, "plan.md"), "utf8"), "verified output\n");
+        const artifact = join(workspace, "plan.md");
+        if (scenario === "changed before review") await writeFile(artifact, "modified output\n");
+        if (scenario === "deleted before review") await rm(artifact);
+        const finalized = await controller.workTasks.recordHumanAcceptance({
+          id: task.value.id, expectedRevision: task.value.revision, criterionId: "quality", decision: "passed",
+        });
+        assert.ok(finalized.ok);
+        const stale = scenario === "changed before review" || scenario === "deleted before review";
+        assert.equal(workTaskPhase(finalized.value), stale ? "awaiting_acceptance" : "completed");
+        assert.equal(finalized.value.acceptance[1]!.status, "passed");
+        if (stale) {
+          const fileCheck = finalized.value.acceptance[0]!;
+          assert.notEqual(fileCheck.status, "passed");
+          assert.match(fileCheck.note ?? "", /plan\.md/);
+          assert.deepEqual(fileCheck.evidenceRefs, []);
+        }
+        const freshStore = createWorkTaskStore(createTaskStore(join(workspace, ".runloom", "tasks.json")), { workspace });
+        const persisted = await freshStore.get(task.value.id);
+        assert.ok(persisted.ok);
+        assert.deepEqual(persisted.value, finalized.value);
+        assert.equal(calls, scenario === "readback" ? 4 : 3);
       } else if (scenario === "deny") {
         assert.equal(calls, 2); assert.equal(approvals.size, 1);
         assert.deepEqual(result.completion, { reason: "needs_confirmation", corrections: 0 });

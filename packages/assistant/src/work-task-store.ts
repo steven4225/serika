@@ -720,9 +720,14 @@ class WorkTaskStoreImpl implements WorkTaskStore {
   }
 
   async recordAcceptance(id: string, input: { expectedRevision: number; criterionId: string; actor: "automatic" | "human"; status: AcceptanceStatus; evidence?: WorkTaskEvidence[]; note?: string | null }): Promise<WorkTaskResult<WorkTask>> {
+    const staleArtifacts = new Set<string>();
     try {
       const snapshot = await this.get(id);
       if (!snapshot.ok) return snapshot;
+      if (snapshot.value.revision !== input.expectedRevision) {
+        if (!Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) raise("WORK_TASK_INVALID_INPUT", "expectedRevision must be a positive integer");
+        raise("WORK_TASK_REVISION_CONFLICT", `Work task revision is ${snapshot.value.revision}; expected ${input.expectedRevision}`);
+      }
       const snapshotCriterion = snapshot.value.acceptance.find((item) => item.id === input.criterionId);
       if (workTaskPhase(snapshot.value) !== "awaiting_acceptance" || snapshot.value.delivery === null) {
         raise("WORK_TASK_INVALID_STATE", "Delivery must be active before recording acceptance");
@@ -738,6 +743,22 @@ class WorkTaskStoreImpl implements WorkTaskStore {
       }
       if (input.actor === "automatic" && input.status === "passed") {
         await this.#verifyAutomaticEvidence(snapshot.value, snapshotCriterion, suppliedEvidence);
+      }
+      snapshotCriterion.status = input.status;
+      if (requiredPassed(snapshot.value)) {
+        for (const prior of snapshot.value.acceptance) {
+          if (prior.id === input.criterionId || !prior.required || prior.verification.kind !== "artifact_exists") continue;
+          const artifactPath = prior.verification.path;
+          const proof = snapshot.value.delivery.evidence.find(item =>
+            item.kind === "artifact" && prior.evidenceRefs.includes(item.id) && item.path === artifactPath);
+          if (!proof || proof.kind !== "artifact") raise("WORK_TASK_FILE_INVALID", "Passed artifact criterion lacks matching evidence");
+          try {
+            await this.#verifyCurrentArtifact(proof);
+          } catch (error) {
+            if (!(error instanceof WorkTaskStoreError) || error.code !== "WORK_TASK_INVALID_INPUT") throw error;
+            staleArtifacts.add(prior.id);
+          }
+        }
       }
     } catch (error) {
       return this.#error(error, "WORK_TASK_READ_FAILED");
@@ -761,6 +782,12 @@ class WorkTaskStoreImpl implements WorkTaskStore {
       criterion.status = input.status;
       criterion.evidenceRefs = additions.map((item) => item.id);
       criterion.note = input.note === undefined || input.note === null ? null : text(input.note, "note", LIMITS.noteBytes);
+      for (const prior of task.acceptance) {
+        if (!staleArtifacts.has(prior.id) || prior.verification.kind !== "artifact_exists") continue;
+        prior.status = "failed";
+        prior.evidenceRefs = [];
+        prior.note = `结单复核未能确认 ${prior.verification.path} 与已验收的内容一致，请核对后重新交付。`;
+      }
       if (task.delivery !== null && requiredPassed(task)) {
         task.status = "completed";
         task.acceptanceOpen = false;
@@ -815,20 +842,27 @@ class WorkTaskStoreImpl implements WorkTaskStore {
     if (written === undefined || (written.sha256 !== null && written.sha256 !== candidate.sha256)) {
       raise("WORK_TASK_INVALID_INPUT", "Artifact evidence does not match its write receipt");
     }
-    const path = validateWorkspacePath(this.#root, candidate.path);
-    if (!path.ok || await rejectSymlinkComponents(this.#root, path.relativePath, new AbortController().signal)) {
-      raise("WORK_TASK_INVALID_INPUT", "Artifact path is not a safe workspace file");
+    const bytes = await this.#verifyCurrentArtifact(candidate);
+    if (written.bytes !== null && bytes !== written.bytes) raise("WORK_TASK_INVALID_INPUT", "Artifact byte count no longer matches its write receipt");
+    if (criterion.verification.kind === "artifact_exists" && criterion.verification.requireReadback === true &&
+        !hasMatchingFileReadback(run.tools, tool, candidate.path, candidate.sha256, bytes)) {
+      raise("WORK_TASK_INVALID_INPUT", "Artifact requires a matching successful readback after its latest write/edit");
     }
+  }
+
+  async #verifyCurrentArtifact(candidate: Extract<WorkTaskEvidence, { kind: "artifact" }>): Promise<number> {
     try {
+      const path = validateWorkspacePath(this.#root, candidate.path);
+      if (!path.ok || await rejectSymlinkComponents(this.#root, path.relativePath, new AbortController().signal)) {
+        raise("WORK_TASK_INVALID_INPUT", "Artifact path is not a safe workspace file");
+      }
       const stats = await lstat(path.target);
       if (!stats.isFile() || stats.size > 8 * 1024 * 1024) raise("WORK_TASK_INVALID_INPUT", "Artifact is not a verifiable regular file");
-      if (written.bytes !== null && stats.size !== written.bytes) raise("WORK_TASK_INVALID_INPUT", "Artifact byte count no longer matches its write receipt");
-      const digest = createHash("sha256").update(await readFile(path.target)).digest("hex");
-      if (digest !== candidate.sha256) raise("WORK_TASK_INVALID_INPUT", "Artifact hash no longer matches current content");
-      if (criterion.verification.kind === "artifact_exists" && criterion.verification.requireReadback === true &&
-          !hasMatchingFileReadback(run.tools, tool, candidate.path, digest, stats.size)) {
-        raise("WORK_TASK_INVALID_INPUT", "Artifact requires a matching successful readback after its latest write/edit");
+      const content = await readFile(path.target);
+      if (createHash("sha256").update(content).digest("hex") !== candidate.sha256) {
+        raise("WORK_TASK_INVALID_INPUT", "Artifact hash no longer matches current content");
       }
+      return content.length;
     } catch (error) {
       if (error instanceof WorkTaskStoreError) throw error;
       raise("WORK_TASK_INVALID_INPUT", "Artifact could not be verified");
