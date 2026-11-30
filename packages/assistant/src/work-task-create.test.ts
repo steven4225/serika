@@ -113,9 +113,9 @@ it("saves a pending work task from an ordinary primary tool round and does not s
     const card = fx.cards[0] ?? "";
     assert.match(card, /修复这个项目的 slug 空格处理/);
     assert.match(card, /保留已有行为/);
-    assert.match(card, /src\/slug\.ts/);
-    assert.match(card, /node --test slug\.test\.js/);
-    assert.match(card, /改动范围可接受/);
+    assert.match(card, /【必需】文件 src\/slug\.ts/);
+    assert.match(card, /【必需】命令 node --test slug\.test\.js/);
+    assert.match(card, /【必需】改动范围可接受/);
     assert.match(card, /未开始/);
     assert.match(card, /不会启动任务/);
     const [task] = await fx.tasks();
@@ -166,7 +166,10 @@ it("rejects a denied save, an ungrounded command, a foreign path, model-supplied
   const fx = await fixture();
   try {
     fx.allow = false;
-    await fx.run("m-deny", `${userText}\n${command}`, [{ name: "work_task_create", input: proposal }]);
+    const optionalReviews = { ...proposal, acceptance: proposal.acceptance.map(item => ({ ...item, required: item.id === "file" })) };
+    await fx.run("m-deny", `${userText}\n${command}`, [{ name: "work_task_create", input: optionalReviews }]);
+    assert.match(fx.cards[0] ?? "", /【可选】命令 node --test slug\.test\.js/);
+    assert.match(fx.cards[0] ?? "", /【可选】改动范围可接受/);
     assert.equal((await fx.tasks()).length, 0);
     fx.allow = true;
     await fx.run("m-ungrounded", userText, [{ name: "work_task_create", input: proposal }]);
