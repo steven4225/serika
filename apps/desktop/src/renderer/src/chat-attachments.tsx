@@ -2,7 +2,46 @@ import { useEffect, useRef, type Dispatch, type SetStateAction } from "react";
 import type { ChatAttachment } from "@serika/assistant";
 export type { ChatAttachment };
 
-async function readAttachment(file: File): Promise<ChatAttachment> {
+const MAX_ATTACHMENT_COUNT = 4;
+const MAX_ATTACHMENT_TOTAL_BYTES = 10 * 1024 * 1024;
+
+function decodedByteLength(base64: string): number {
+  return base64.length * 3 / 4 - (base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0);
+}
+
+/** Validates combined attachment count and total decoded byte budget before updating draft state. */
+export function mergeChatAttachments(
+  existing: readonly ChatAttachment[],
+  incoming: readonly ChatAttachment[],
+): { ok: true; attachments: ChatAttachment[] } | { ok: false; message: string } {
+  const combined = [...existing, ...incoming];
+  if (combined.length > MAX_ATTACHMENT_COUNT
+    || combined.reduce((sum, file) => sum + decodedByteLength(file.data), 0) > MAX_ATTACHMENT_TOTAL_BYTES) {
+    return { ok: false, message: "每条最多 4 个附件，总大小不超过 10 MiB" };
+  }
+  return { ok: true, attachments: combined };
+}
+
+/** Extracts pasted PNG/JPG images from ClipboardData, giving unnamed macOS screenshots a valid extension. */
+export function clipboardImageFiles(data: DataTransfer | null | undefined, now = Date.now): File[] {
+  if (!data) return [];
+  const stamp = new Date(now()).toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  const files: File[] = [];
+  let index = 0;
+  for (const item of Array.from(data.items ?? [])) {
+    if (item.kind !== "file") continue;
+    if (item.type !== "image/png" && item.type !== "image/jpeg") continue;
+    const raw = item.getAsFile();
+    if (!raw) continue;
+    index += 1;
+    const ext = item.type === "image/png" ? "png" : "jpg";
+    const hasExt = /\.(png|jpe?g)$/i.test(raw.name);
+    files.push(hasExt ? raw : new File([raw], `pasted-${stamp}-${index}.${ext}`, { type: item.type }));
+  }
+  return files;
+}
+
+export async function readAttachment(file: File): Promise<ChatAttachment> {
   const extension = file.name.split(".").at(-1)?.toLowerCase();
   const mediaType = extension === "png" ? "image/png" : ["jpg", "jpeg"].includes(extension ?? "") ? "image/jpeg" : extension === "txt" ? "text/plain" : extension === "md" ? "text/markdown" : null;
   if (!mediaType) throw new Error("请选择 PNG、JPG、TXT 或 MD 文件");
@@ -19,6 +58,13 @@ async function readAttachment(file: File): Promise<ChatAttachment> {
   return { name: file.name, mediaType, data: btoa(binary) };
 }
 
+export async function readAttachmentFiles(files: readonly File[]): Promise<ChatAttachment[]> {
+  if (files.length > MAX_ATTACHMENT_COUNT || files.reduce((sum, file) => sum + file.size, 0) > MAX_ATTACHMENT_TOTAL_BYTES) {
+    throw new Error("每条最多 4 个附件，总大小不超过 10 MiB");
+  }
+  return Promise.all(files.map(readAttachment));
+}
+
 export function AttachmentChooser({ disabled, onPicked, onError }: { disabled: boolean; onPicked: (files: ChatAttachment[]) => void; onError: (error: string) => void }) {
   const input = useRef<HTMLInputElement>(null);
   const working = useRef(false);
@@ -28,12 +74,12 @@ export function AttachmentChooser({ disabled, onPicked, onError }: { disabled: b
     <input ref={input} type="file" hidden multiple accept=".png,.jpg,.jpeg,.txt,.md" onChange={event => {
       const files = Array.from(event.target.files ?? []); event.target.value = "";
       if (working.current || !files.length) return;
-      if (files.length > 4 || files.reduce((sum, file) => sum + file.size, 0) > 10 * 1024 * 1024) { onError("每条最多 4 个附件，总大小不超过 10 MiB"); return; }
       working.current = true;
-      void Promise.all(files.map(readAttachment)).then(files => { if (mounted.current) onPicked(files); }).catch(cause => { if (mounted.current) onError(cause instanceof Error ? cause.message : "附件读取失败，请重新选择"); }).finally(() => { working.current = false; });
+      void readAttachmentFiles(files).then(picked => { if (mounted.current) onPicked(picked); }).catch(cause => { if (mounted.current) onError(cause instanceof Error ? cause.message : "附件读取失败，请重新选择"); }).finally(() => { working.current = false; });
     }} />
   </>;
 }
+
 export function AttachmentPreview({ attachments, setAttachments, disabled }: { attachments: ChatAttachment[]; setAttachments: Dispatch<SetStateAction<ChatAttachment[]>>; disabled: boolean }) {
   return attachments.length ? <div className="chat-attachments" aria-label="待发送附件">{attachments.map((attachment, index) => <div className="chat-attachment" key={`${index}:${attachment.name}`}>
     {attachment.mediaType.startsWith("image/") ? <img src={`data:${attachment.mediaType};base64,${attachment.data}`} alt={attachment.name} /> : null}

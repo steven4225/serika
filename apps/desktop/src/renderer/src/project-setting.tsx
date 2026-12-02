@@ -6,9 +6,20 @@ import { SettingPaths, SettingSaveBar } from "./setting-paths.js";
 export function ProjectSelection({ info, busy }: { info: AppInfo; busy: boolean }) {
   const [directory, setDirectory] = useState(info.project?.directory ?? "");
   const [saving, setSaving] = useState(false);
+  const [picking, setPicking] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const locked = busy || saving || !!info.runtimeRecovery || typeof window === "undefined" || !window.runloom.selectProject;
+  const canPick = typeof window !== "undefined" && typeof window.runloom.pickDirectory === "function";
+  const locked = busy || saving || picking || !!info.runtimeRecovery || typeof window === "undefined" || !window.runloom.selectProject;
   const changed = directory.trim() !== (info.project?.directory ?? "");
+  const pick = async () => {
+    if (!canPick || locked) return;
+    setPicking(true); setError(null);
+    try {
+      const selected = await window.runloom.pickDirectory!({ title: "选择项目文件夹", ...(directory.trim() ? { defaultPath: directory.trim() } : {}) });
+      if (selected) setDirectory(selected);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { setPicking(false); }
+  };
   const apply = async () => {
     setSaving(true); setError(null);
     try { await window.runloom.selectProject!(directory.trim() || null); }
@@ -22,6 +33,7 @@ export function ProjectSelection({ info, busy }: { info: AppInfo; busy: boolean 
     <SettingPaths>
       <div className="setting-path-row">
         <input aria-label="项目目录" placeholder="绝对目录路径，留空表示无项目" value={directory} disabled={locked} onChange={event => setDirectory(event.target.value)} />
+        {canPick ? <button type="button" className="ghost" disabled={locked} onClick={() => void pick()}>{picking ? "选择中…" : "选择文件夹…"}</button> : null}
       </div>
     </SettingPaths>
     <SettingSaveBar changed={changed} unsaved="有未保存的项目更改。" error={error}

@@ -247,6 +247,7 @@ export interface RendererApi {
   enableMemory(): Promise<void>;
   selectProject?(directory: string | null): Promise<void>;
   setAuthorizedDirectories?(input: DirectorySettingsInput): Promise<void>;
+  pickDirectory?(options?: { title?: string; defaultPath?: string }): Promise<string | null>;
   setModuleEnabled?(input: { id: string; enabled: boolean; expectedEnabled: boolean }): Promise<void>;
   setModelPreset?(input: ModelPresetSelectionInput): Promise<void>;
   getRssSubscriptions(): Promise<RssResult<RssView>>;
@@ -340,6 +341,7 @@ export const IPC = {
   notificationSettings: "runloom:notificationSettings",
   info: "runloom:info",
   backupData: "runloom:backup-data",
+  pickDirectory: "runloom:pick-directory",
   restoreData: "runloom:restore-data",
   previewRestoreData: "runloom:preview-restore-data",
   activateRestoreData: "runloom:activate-restore-data",
