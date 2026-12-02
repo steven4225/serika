@@ -151,7 +151,7 @@ export function createComputerModule(config: ComputerConfig, options: { call?: D
   };
   return { id: "computer", instructionPlacement: { section: "body", rank: 300 }, setup(ctx) {
     ctx.registerTool({
-      metadata: { name: "computer_check", version: "1", risk: "read", idempotent: true, timeoutMs: 12_000 },
+      metadata: { name: "computer_check", version: "1", risk: "read", idempotent: true, serial: true, timeoutMs: 12_000 },
       tool: tool({ description: "Read-only CUA connectivity check without per-call confirmation. Checks the configured driver executable and calls list_apps, returns ONLY running bundle IDs from the allowlist, no windows, titles, screenshots or app content. Never starts a daemon or grants OS permission. Connectivity does not prove Accessibility permission; no hidden fallback.",
         inputSchema: z.object({}).strict(),
         execute: async (_, { abortSignal }) => {
@@ -178,7 +178,7 @@ export function createComputerModule(config: ComputerConfig, options: { call?: D
       }),
     }, readPermission);
     ctx.registerTool({
-      metadata: { name: "computer_observe", version: "1", risk: "read", idempotent: true, timeoutMs: 35_000 },
+      metadata: { name: "computer_observe", version: "1", risk: "read", idempotent: true, serial: true, timeoutMs: 35_000 },
       tool: tool({ description: "Observe one explicitly allowed local app. Omit pid/windowId to list its running windows; supply both for a bounded AX-only observation. No per-call confirmation; unlisted apps are rejected before driver access; no screenshot. " + untrusted,
         inputSchema: observeSchema,
         execute: async (input, { abortSignal }) => {

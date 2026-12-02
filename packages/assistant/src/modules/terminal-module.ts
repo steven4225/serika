@@ -52,13 +52,13 @@ export function createTerminalModule({ directory, targets, timeoutMs = SHELL_EXE
           return `\nTool: terminal_exec\n${JSON.stringify(input, null, 2)}\nHost terminal command, outside Seatbelt. The working directory must resolve inside an authorized directory; an absolute path or ~/path is accepted only then, and anything else is rejected before the command runs. That directory is only the initial cwd, not filesystem or network isolation. One allow covers this working directory and its subdirectories for the current task, or this thread when there is no task, until it ends, you revoke it, or it sits idle for 30 minutes. It does not grant always-on host privileges.\nAllow this call? [y/n] `;
         },
       });
-      context.registerTool({ metadata: { name: "herdr_pi_discover", version: "1", risk: "read", idempotent: true, timeoutMs: SHELL_EXEC_TIMEOUT_MS },
+      context.registerTool({ metadata: { name: "herdr_pi_discover", version: "1", risk: "read", idempotent: true, serial: true, timeoutMs: SHELL_EXEC_TIMEOUT_MS },
         tool: tool({ description: "Discover and verify existing Pi metadata, reusing this Run's candidates. No output read, service start, input or persistent binding.",
           inputSchema: z.object({ refresh: z.boolean().optional(), requested: herdrTargetSchema.pick({ session: true, paneId: true, terminalId: true }).partial()
             .extend({ sourceQuote: z.string().min(1) }).strict().optional() }).strict(),
           execute: (input, { abortSignal }) => targets.discover(input, abortSignal) }),
       }, { defaults: { approval: "auto", remember: "never" } });
-      context.registerTool({ metadata: { name: "herdr_pi_read", version: "1", risk: "read", idempotent: true, timeoutMs: SHELL_EXEC_TIMEOUT_MS,
+      context.registerTool({ metadata: { name: "herdr_pi_read", version: "1", risk: "read", idempotent: true, serial: true, timeoutMs: SHELL_EXEC_TIMEOUT_MS,
         // Same-step discovery has to adopt before this precheck, or the read freezes HERDR_DISCOVERY_REQUIRED.
         batchRank: 1 },
         tool: tool({ description: "Read the Pi already adopted in this foreground Run using get, read or bounded wait. Use the host's adopted target directly without repeating discovery.", inputSchema: herdrReadSchema,

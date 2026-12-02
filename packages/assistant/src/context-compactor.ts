@@ -318,7 +318,13 @@ export class ContextCompactor {
     const foreground = messages.flatMap(message => ((message.metadata ?? {}) as { contextReferences?: UIMessage[] }).contextReferences ?? []).filter(message => message.id === "runloom-foreground-task").at(-1);
     const boundedForeground = foreground ? fitMessage(foreground, singleLimit) : undefined;
     const floorIds = emergencyFloorIds(visible);
-    const bounded = visible.map(message => floorIds.has(message.id) ? message : fitMessage(message, Math.min(this.#options.budget.contextWindowTokens,
+    const activeTurnUserIndex = visible.reduce((last, message, index) => message.role === "user" ? index : last, -1);
+    const projectedVisible = visible.map((message, index) => {
+      if (index >= activeTurnUserIndex || message.role !== "assistant" || !message.parts.some(part => part.type === "reasoning")) return message;
+      const parts = message.parts.filter(part => part.type !== "reasoning");
+      return { ...message, parts: parts.length > 0 ? parts : [{ type: "text" as const, text: "" }] };
+    });
+    const bounded = projectedVisible.map(message => floorIds.has(message.id) ? message : fitMessage(message, Math.min(this.#options.budget.contextWindowTokens,
       message.role === "user" ? singleLimit : 16_000)));
     let protectingFloor = false;
     const emergencyMasking: NonNullable<NonNullable<ContextDiagnostics["lastPreparation"]>["degradation"]>["emergencyMasking"] = [];

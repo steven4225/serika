@@ -38,7 +38,24 @@ export type { MemoryLibraryAction, MemoryLibraryDocument, MemoryLibraryView } fr
 export type { FormalMemory, MemoryEditInput, MemoryListInput, MemoryPage } from "./memory-management.js";
 export type { MemoryReferenceSnapshot } from "./memory-snapshot.js";
 export { MEMORY_FILE_MAX_BYTES } from "./memory-types.js";
-export { configureCliModel, inspectCliModelConfig } from "./model-config.js";
+export {
+  MODEL_PROVIDERS,
+  MODEL_THINKING_MODES,
+  configureCliModel,
+  findActiveModelPreset,
+  inspectCliModelConfig,
+  inspectModelPresets,
+  resolveAssistantModel,
+} from "./model-config.js";
+export type {
+  InspectedModelPreset,
+  InspectedModelsView,
+  ModelPreset,
+  ModelProvider,
+  ModelThinkingMode,
+  ModelsConfig,
+  ResolvedAssistantModel,
+} from "./model-config.js";
 export { MODEL_PURPOSE_LABELS, estimatedModelCost } from "./model-usage.js";
 export type { ModelCallRecord, ModelPurpose, ModelUsagePage } from "./model-usage.js";
 export { createPomodoroService } from "./modules/pomodoro-module.js";
@@ -60,7 +77,7 @@ export type { TaskArrangement, TaskListInput, TaskListV3, TaskNotification, Task
 export { readTaskWorkerHealth } from "./task-worker-health.js";
 export { assertWorkerPathSafe, createTaskWorkerService, writeWorkerFileAtomic } from "./task-worker-service.js";
 export type { ServiceCommandRunner } from "./task-worker-service.js";
-export { BUILTIN_MODULE_IDS, resolveTuiModuleConfig } from "./tui-module-config.js";
+export { BUILTIN_MODULE_IDS, readTuiModuleConfig, resolveTuiModuleConfig } from "./tui-module-config.js";
 export type { BuiltinModuleId, TelegramAutonomyGrant } from "./tui-module-config.js";
 export { WORK_TASK_FILE_MAX_BYTES, validateWorkTaskDocument } from "./work-task-store.js";
 export { workTaskPhase } from "./work-task-phase.js";
