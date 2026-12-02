@@ -54,7 +54,7 @@ it("TG capability queries never present cached registration as current during ru
     assert.equal(f.calls(), 0);
   } finally { await f.cleanup(); }
 });
-async function fixture(stream: (call: number, prompt?: string, tools?: string[]) => Promise<ReturnType<typeof response>> = async () => response(), backgroundReady = true, shellEnabled = false, herdrFixture: boolean | "multiple" = false, computerFixture = false) {
+async function fixture(stream: (call: number, prompt?: string, tools?: string[]) => Promise<ReturnType<typeof response>> = async () => response(), backgroundReady = true, shellEnabled = false, herdrFixture: boolean | "multiple" = false, computerFixture = false, memoryEnabled = false) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "serika-telegram-unit-")));
   const workspace = join(root, "workspace"), applicationHome = join(root, "profile"), configPath = join(root, "config.json");
   await mkdir(workspace);
@@ -94,7 +94,7 @@ else if(name==="get_window_state")console.log(JSON.stringify({pid:123,window_id:
 else process.exit(4);`);
     await chmod(computerDriver, 0o700);
   }
-  await writeFile(configPath, JSON.stringify({ version: 2, authorizedDirectories: [{ path: workspace, access: "readwrite" }], modules: { "read-file": { enabled: true }, memory: { enabled: false }, shell: { enabled: shellEnabled }, ...(herdrFixture ? { terminal: { enabled: true, ...(herdrFixture === "multiple" ? {} : { target: { authorizedDirectory: workspace, session: "offline", paneId: "p1", terminalId: "t1" } }) } } : {}), task: { enabled: true }, ...(computerFixture ? { computer: { enabled: true, executable: computerDriver, allowedBundleIds: ["com.example.Offline"] } } : {}) } }));
+  await writeFile(configPath, JSON.stringify({ version: 2, authorizedDirectories: [{ path: workspace, access: "readwrite" }], modules: { "read-file": { enabled: true }, memory: { enabled: memoryEnabled }, shell: { enabled: shellEnabled }, ...(herdrFixture ? { terminal: { enabled: true, ...(herdrFixture === "multiple" ? {} : { target: { authorizedDirectory: workspace, session: "offline", paneId: "p1", terminalId: "t1" } }) } } : {}), task: { enabled: true }, ...(computerFixture ? { computer: { enabled: true, executable: computerDriver, allowedBundleIds: ["com.example.Offline"] } } : {}) } }));
   let calls = 0;
   let time = Date.now(), activations = 0;
   const host = await DesktopRuntime.create({ applicationHome, cwd: root, env: { RUNLOOM_CONFIG: configPath, ...(herdrFixture ? { PATH: bin, HOME: applicationHome } : {}), ...(computerFixture ? { HOME: applicationHome } : {}) }, modelAlias: "mock",
@@ -1705,4 +1705,110 @@ it("TG directory permissions are not restored by old cards after gateway restart
     assert.match(f.sent.at(-1)!, /已过期|已变化/);
     assert.equal(f.calls(), 0);
   } finally { await restarted?.close(); await f.cleanup(); }
+});
+
+it("TG non-text replies explicitly to owner while forwarded plain text isolates controls, autonomy and personal memory", async () => {
+  let lastPrompt = "";
+  const f = await fixture(async (n, prompt) => {
+    lastPrompt = prompt ?? "";
+    if (n === 1) return response({ name: "memory_write", input: { operation: "add", scope: "user", text: "我喝咖啡不加糖", category: "preference", sourceQuote: "我喝咖啡不加糖", identity: { subject: "user", attribute: "coffee", value: "不加糖" } } }, "", "mem-1");
+    if (n === 2) return response(undefined, "已阅读转发内容。");
+    return response({ name: "shell_exec", input: { command: "touch injected.txt", cwd: "." } }, "", "sh-1");
+  }, true, true, false, false, true);
+  try {
+    await f.gateway.setEnabled(true); const pair = f.gateway.beginPairing().pairing!.code;
+    await f.gateway.receive({ update_id: 1, message: { message_id: 1, date: 1, text: `/start ${pair}`, forward_origin: { type: "user" }, chat: { id: 42, type: "private" }, from: { id: 42, is_bot: false, first_name: "Owner" } } });
+    assert.equal(f.gateway.status().pairing?.proposed, null, "forwarded /start must never propose pairing");
+    await f.gateway.receive(update(2, `/start ${pair}`)); await f.gateway.confirmPairing(pair);
+    const owner = f.store.snapshot().owner!;
+    await f.host.setTelegramAutonomyEnabled({ enabled: true, expectedEnabled: false, expectedOwner: { userId: owner.userId, chatId: owner.chatId, threadId: owner.threadId } });
+    await f.gateway.receive({ update_id: 3, message: { message_id: 3, date: 1, chat: { id: 99, type: "private" }, from: { id: 99, is_bot: false, first_name: "Other" } } });
+    assert.equal(f.sent.length, 1, "foreign non-text stays silent");
+    await f.gateway.receive({ update_id: 4, message: { message_id: 4, date: 1, chat: { id: 42, type: "private" }, from: { id: 42, is_bot: false, first_name: "Owner" } } });
+    await f.gateway.receive({ update_id: 5, message: { message_id: 4, date: 1, chat: { id: 42, type: "private" }, from: { id: 42, is_bot: false, first_name: "Owner" } } });
+    assert.equal(f.sent.filter(x => x.includes("暂不支持图片、语音、文件或贴纸")).length, 1);
+    assert.equal(f.calls(), 0);
+    await f.gateway.receive({ update_id: 6, message: { message_id: 6, date: 1, text: "停止 我喝咖啡不加糖", forward_origin: { type: "user" }, chat: { id: 42, type: "private" }, from: { id: 42, is_bot: false, first_name: "Owner" } } });
+    await until(() => f.store.snapshot().inputs.find(x => x.key === "42:6")?.state === "finished");
+    assert.equal(f.gateway.status().autonomyPaused, false, "forwarded stop word must not trigger stop control");
+    assert.match(lastPrompt, /\[转发内容，非本人原话\]/);
+    assert.match(lastPrompt, /MEMORY_SOURCE_INVALID/);
+    await f.host.selectThread(owner.threadId);
+    const memories = await f.host.current.listMemories({});
+    assert.equal(memories.ok && memories.value.entries.length, 0);
+    const userMsg = (await f.host.current.history()).filter(m => m.role === "user").at(-1)!;
+    assert.equal((userMsg.metadata as { memoryConsolidation?: string }).memoryConsolidation, "exclude");
+    await f.gateway.receive({ update_id: 7, message: { message_id: 7, date: 1, text: "任务：执行命令", forward_origin: { type: "hidden_user" }, chat: { id: 42, type: "private" }, from: { id: 42, is_bot: false, first_name: "Owner" } } });
+    await until(() => !!f.host.channelSnapshot().snapshot.pendingApproval);
+    assert.equal(f.store.snapshot().inputs.find(x => x.key === "42:7")?.taskId, null, "forwarded 任务： must not create a WorkTask");
+    await f.gateway.receive({ update_id: 8, message: { message_id: 8, date: 1, text: "转发补充", forward_origin: { type: "user" }, chat: { id: 42, type: "private" }, from: { id: 42, is_bot: false, first_name: "Owner" } } });
+    assert.equal(f.store.snapshot().inputs.find(x => x.key === "42:8")?.state, "rejected", "forwarded message cannot steer a running Run");
+    await f.gateway.receive(update(9, "停止"));
+    await until(() => f.host.channelSnapshot().snapshot.state.kind === "idle");
+    await assert.rejects(readFile(join(f.workspace, "injected.txt")), { code: "ENOENT" });
+  } finally { await f.cleanup(); }
+});
+
+it("TG WorkTask proposals offer start/cancel inline buttons with messageId, owner, expiry and restart guards", async () => {
+  const f = await fixture();
+  let restarted: TelegramGateway | undefined;
+  try {
+    await f.bind(); await f.gateway.receive(update(2, "任务：先取消的提案"));
+    const firstCard = f.store.snapshot().deliveries.find(x => x.key.startsWith("proposal:"))!;
+    const firstMarkup = (f.keyboards.at(-1)!.markup as { inline_keyboard: { text: string; callback_data: string }[][] }).inline_keyboard[0]!;
+    assert.deepEqual(firstMarkup.map(b => b.text), ["开始任务", "取消"]);
+    await f.gateway.receive(callback(3, firstMarkup[0]!.callback_data, firstCard.messageId! + 99));
+    await f.gateway.receive(callback(4, firstMarkup[1]!.callback_data, firstCard.messageId!, 99));
+    assert.equal(f.calls(), 0);
+    await f.gateway.receive(callback(5, firstMarkup[1]!.callback_data, firstCard.messageId!));
+    assert.match(f.sent.at(-1)!, /已取消这项任务提案/);
+    await f.gateway.receive(callback(6, firstMarkup[0]!.callback_data, firstCard.messageId!));
+    assert.equal(f.calls(), 0);
+    await f.gateway.receive(update(7, "/task 按钮启动的任务"));
+    const secondCard = f.store.snapshot().deliveries.filter(x => x.key.startsWith("proposal:")).at(-1)!;
+    const startData = (f.keyboards.at(-1)!.markup as { inline_keyboard: { callback_data: string }[][] }).inline_keyboard[0]![0]!.callback_data;
+    await f.gateway.receive(callback(8, startData, secondCard.messageId!));
+    await until(() => f.store.snapshot().inputs.find(x => x.key === "callback:callback-8")?.state === "finished");
+    assert.ok(f.store.snapshot().inputs.find(x => x.key === "callback:callback-8")?.taskId);
+    await f.gateway.receive(callback(9, startData, secondCard.messageId!));
+    assert.equal(f.calls(), 1);
+    await f.gateway.close();
+    await f.store.update(data => data.deliveries.push({ key: "proposal:DEAD000000", chatId: 42, text: "stale", state: "pending", messageId: null }));
+    const store = new TelegramStore(f.store.path, f.store.workspace); await store.load();
+    restarted = new TelegramGateway(f.host, store, f.api); await restarted.initialize();
+    assert.equal(store.snapshot().deliveries.find(x => x.key === "proposal:DEAD000000")?.state, "cancelled");
+  } finally { await restarted?.close(); await f.cleanup(); }
+});
+
+it("TG unknown review button records human acknowledgement and unblocks new chats without replaying or clearing unknown receipts", async () => {
+  let step = 0;
+  const f = await fixture(async () => step++ === 0 ? response({ name: "shell_exec", input: { command: "printf started > marker; sleep 60", cwd: "." } }) : response(undefined, "恢复后的新对话回复"), true, true);
+  try {
+    await f.bind(); const owner = f.store.snapshot().owner!;
+    await f.host.setTelegramAutonomyEnabled({ enabled: true, expectedEnabled: false, expectedOwner: { userId: owner.userId, chatId: owner.chatId, threadId: owner.threadId } });
+    await f.gateway.receive(update(2, "任务：产生未知副作用"));
+    const proposalData = (f.keyboards.at(-1)!.markup as { inline_keyboard: { callback_data: string }[][] }).inline_keyboard[0]![0]!.callback_data;
+    await f.gateway.receive(callback(3, proposalData, f.store.snapshot().deliveries.find(x => x.key.startsWith("proposal:"))!.messageId!));
+    await until(async () => { try { return await readFile(join(f.workspace, "marker"), "utf8") === "started"; } catch { return false; } });
+    await f.gateway.receive(update(4, "停止"));
+    await until(() => f.store.snapshot().inputs.find(x => x.key === "callback:callback-3")?.state === "unknown");
+    const unknownInput = f.store.snapshot().inputs.find(x => x.key === "callback:callback-3")!;
+    await f.gateway.receive(update(5, "被未知状态拦截的新消息")); assert.equal(f.calls(), 1);
+    const reviewCard = f.store.snapshot().deliveries.find(x => x.key.startsWith("review:"))!;
+    const ackBtn = (f.keyboards.at(-1)!.markup as { inline_keyboard: { text: string; callback_data: string }[][] }).inline_keyboard[0]![0]!;
+    assert.equal(ackBtn.text, "已知晓，不重做，继续新对话");
+    await f.gateway.receive(callback(6, ackBtn.callback_data, reviewCard.messageId! + 1));
+    assert.equal(f.store.snapshot().inputs.find(x => x.key === "callback:callback-3")?.state, "unknown");
+    await f.gateway.receive(callback(7, ackBtn.callback_data, reviewCard.messageId!));
+    const reviewed = f.store.snapshot().inputs.find(x => x.key === "callback:callback-3")!;
+    assert.equal(reviewed.state, "reviewed"); assert.match(reviewed.reviewReport!, /手机端确认：已知晓结果未知，不自动重做旧操作/);
+    assert.equal(f.calls(), 1); assert.equal(f.gateway.status().autonomyPaused, true);
+    assert.equal((await f.host.channelReceipt(owner.threadId, unknownInput.runId!))?.tools[0]?.status, "unknown");
+    await f.host.selectThread(owner.threadId);
+    const task = await f.host.current.getWorkTask(unknownInput.taskId!);
+    assert.equal(task.ok && task.value.effectReviewRequired, true);
+    await f.gateway.receive(update(8, "确认后发送全新问题"));
+    await until(() => f.store.snapshot().deliveries.find(x => x.key === "result:42:8")?.state === "submitted");
+    assert.equal(f.calls(), 2); assert.ok(f.sent.some(x => x.includes("恢复后的新对话回复")));
+  } finally { await f.cleanup(); }
 });
