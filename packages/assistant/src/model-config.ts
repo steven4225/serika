@@ -1,12 +1,7 @@
-import {
-  defaultSettingsMiddleware,
-  wrapLanguageModel,
-  type JSONValue,
-  type LanguageModel,
-  type LanguageModelMiddleware,
-} from "ai";
+import type { LanguageModel } from "ai";
 import { createConfiguredModel } from "@serika/ai-sdk-adapter";
 import { UNKNOWN_MODEL_CONTEXT_WINDOW_TOKENS, type ModelCapacityEvidence, type ModelContextWindow } from "./context-budget.js";
+import type { ModelPurpose } from "./model-usage.js";
 
 export const MODEL_PROVIDERS = ["command-code", "deepseek", "minimax-m3"] as const;
 export type ModelProvider = (typeof MODEL_PROVIDERS)[number];
@@ -52,25 +47,39 @@ export interface ResolvedAssistantModel {
   activePreset: ModelPreset | null;
 }
 
-function providerPrefix(provider: ModelProvider): "COMMAND_CODE" | "DEEPSEEK" | "MINIMAX" {
-  return provider === "command-code" ? "COMMAND_CODE" : provider === "deepseek" ? "DEEPSEEK" : "MINIMAX";
-}
-
-function defaultModelId(provider: ModelProvider): string {
-  return provider === "command-code" ? "deepseek/deepseek-v4.1-flash" : provider === "deepseek" ? "deepseek-flash" : "MiniMax-M3";
-}
-
-function defaultBaseUrl(provider: ModelProvider): string {
-  return provider === "command-code"
-    ? "https://api.commandcode.ai/provider/v1"
-    : provider === "deepseek"
-      ? "https://api.deepseek.com"
-      : "https://api.minimax.io/v1";
-}
+const PROVIDER_DEFAULTS: Record<ModelProvider, {
+  prefix: "COMMAND_CODE" | "DEEPSEEK" | "MINIMAX";
+  modelId: string;
+  baseURL: string;
+  defaultAlias: string;
+  aliasPrefix: string;
+}> = {
+  "command-code": {
+    prefix: "COMMAND_CODE",
+    modelId: "deepseek/deepseek-v4.1-flash",
+    baseURL: "https://api.commandcode.ai/provider/v1",
+    defaultAlias: "command-code/default",
+    aliasPrefix: "command-code",
+  },
+  deepseek: {
+    prefix: "DEEPSEEK",
+    modelId: "deepseek-flash",
+    baseURL: "https://api.deepseek.com",
+    defaultAlias: "deepseek/default",
+    aliasPrefix: "deepseek",
+  },
+  "minimax-m3": {
+    prefix: "MINIMAX",
+    modelId: "MiniMax-M3",
+    baseURL: "https://api.minimax.io/v1",
+    defaultAlias: "minimax/m3",
+    aliasPrefix: "minimax",
+  },
+};
 
 function presetAlias(provider: ModelProvider, presetId?: string): string {
-  if (presetId) return `${provider === "minimax-m3" ? "minimax" : provider}/${presetId}`;
-  return provider === "command-code" ? "command-code/default" : provider === "deepseek" ? "deepseek/default" : "minimax/m3";
+  const defaults = PROVIDER_DEFAULTS[provider];
+  return presetId ? `${defaults.aliasPrefix}/${presetId}` : defaults.defaultAlias;
 }
 
 function isSupportedProvider(value: string): value is ModelProvider {
@@ -93,7 +102,7 @@ export function inspectModelPresets(
   return {
     activePreset: models.activePreset ?? null,
     presets: models.presets.map(preset => {
-      const prefix = providerPrefix(preset.provider);
+      const { prefix } = PROVIDER_DEFAULTS[preset.provider];
       return {
         id: preset.id,
         label: preset.label?.trim() || preset.id,
@@ -107,96 +116,75 @@ export function inspectModelPresets(
   };
 }
 
-const ensureActiveTurnReasoningContent: LanguageModelMiddleware = {
-  specificationVersion: "v4",
-  transformParams: async ({ params }) => {
-    const compatible = (params.providerOptions?.openaiCompatible ?? undefined) as Record<string, unknown> | undefined;
-    const thinkingOption = compatible?.thinking as { type?: unknown } | undefined;
-    if (thinkingOption?.type !== "enabled") return params;
-    let lastUserIndex = -1;
-    for (let i = params.prompt.length - 1; i >= 0; i -= 1) {
-      if (params.prompt[i]?.role === "user") { lastUserIndex = i; break; }
-    }
-    let changed = false;
-    const prompt = params.prompt.map((message, index) => {
-      if (index <= lastUserIndex || message.role !== "assistant") return message;
-      const hasReasoning = message.content.some(part => part.type === "reasoning" && part.text.length > 0);
-      if (hasReasoning) return message;
-      const existing = (message.providerOptions?.openaiCompatible ?? undefined) as Record<string, JSONValue> | undefined;
-      if (existing && "reasoning_content" in existing) return message;
-      changed = true;
-      return {
-        ...message,
-        providerOptions: {
-          ...message.providerOptions,
-          openaiCompatible: { ...existing, reasoning_content: "" },
-        },
-      };
-    });
-    return changed ? { ...params, prompt } : params;
-  },
-};
-
-function wrapModelThinking(
-  baseModel: Exclude<LanguageModel, string>,
-  provider: ModelProvider,
-  modelId: string,
-  thinking: ModelThinkingMode,
-): Exclude<LanguageModel, string> {
+function buildThinkingConnection(input: {
+  provider: ModelProvider;
+  modelId: string;
+  thinking: ModelThinkingMode;
+}): {
+  openaiCompatibleOptions?: Record<string, string | boolean | { type: string }>;
+  ensureActiveTurnReasoningContent?: boolean;
+} {
+  const { provider, modelId, thinking } = input;
   if (thinking === "off") {
-    if (provider === "minimax-m3") return baseModel;
-    return wrapLanguageModel({
-      model: baseModel,
-      middleware: defaultSettingsMiddleware({
-        settings: {
-          providerOptions: {
-            openaiCompatible: {
-              thinking: { type: "disabled" },
-              // Command Code's DeepSeek route ignores thinking alone and uses "off", not "none".
-              ...(provider === "command-code" && modelId.startsWith("deepseek/") ? { reasoningEffort: "off" } : {}),
-            },
-          },
-        },
-      }),
-    });
+    if (provider === "minimax-m3") return {};
+    return {
+      openaiCompatibleOptions: {
+        thinking: { type: "disabled" },
+        // Command Code's DeepSeek route ignores thinking alone and uses "off", not "none".
+        ...(provider === "command-code" && modelId.startsWith("deepseek/") ? { reasoningEffort: "off" } : {}),
+      },
+    };
   }
-  const openaiCompatible: Record<string, JSONValue> = {
+  const openaiCompatibleOptions: Record<string, string | boolean | { type: string }> = {
     ...(provider === "minimax-m3" ? {} : { thinking: { type: "enabled" } }),
     ...(thinking !== "on" ? { reasoningEffort: thinking } : {}),
   };
-  if (Object.keys(openaiCompatible).length === 0) return baseModel;
-  return wrapLanguageModel({
-    model: baseModel,
-    middleware: [
-      defaultSettingsMiddleware({ settings: { providerOptions: { openaiCompatible } } }),
-      ensureActiveTurnReasoningContent,
-    ],
-  });
+  return {
+    ...(Object.keys(openaiCompatibleOptions).length > 0 ? { openaiCompatibleOptions } : {}),
+    ...(provider !== "minimax-m3" ? { ensureActiveTurnReasoningContent: true } : {}),
+  };
 }
 
-function shouldUseMockModel(env: NodeJS.ProcessEnv, preset: ModelPreset | undefined): boolean {
-  if (env.RUNLOOM_MODEL === "mock") return true;
-  if (env.RUNLOOM_DESKTOP_TEST === "1" && !env.RUNLOOM_MODEL) return true;
-  return preset === undefined && (env.RUNLOOM_MODEL ?? "mock") === "mock";
+function shouldUseMockModel(input: {
+  env: NodeJS.ProcessEnv;
+  preset: ModelPreset | undefined;
+  useMock?: boolean | undefined;
+}): boolean {
+  if (input.useMock || input.env.RUNLOOM_MODEL === "mock") return true;
+  return input.preset === undefined && (input.env.RUNLOOM_MODEL ?? "mock") === "mock";
+}
+
+export interface ResolveModelContextWindowOptions {
+  configured?: readonly ModelContextWindow[] | undefined;
+  models?: ModelsConfig | undefined;
+  activePreset?: Pick<ModelPreset, "modelId" | "contextWindowTokens"> | null | undefined;
 }
 
 /** Capacity is operator-declared and exact-model-bound; aliases never imply a window. */
 export function resolveModelContextWindow(
   model: { provider: string; modelId: string },
   env: NodeJS.ProcessEnv,
-  configured: readonly ModelContextWindow[] = [],
-  activePreset?: Pick<ModelPreset, "modelId" | "contextWindowTokens"> | null,
+  configuredOrOptions: readonly ModelContextWindow[] | ResolveModelContextWindowOptions = [],
 ): ModelCapacityEvidence {
+  const options: ResolveModelContextWindowOptions = Array.isArray(configuredOrOptions)
+    ? { configured: configuredOrOptions }
+    : (configuredOrOptions as ResolveModelContextWindowOptions);
+  const configured = options.configured ?? [];
+  const activePreset = options.activePreset !== undefined
+    ? options.activePreset
+    : findActiveModelPreset(options.models);
   const identity = { provider: model.provider, modelId: model.modelId };
   if (activePreset && model.provider === "openai-compatible.chat" && model.modelId === activePreset.modelId) {
     return { ...identity, contextWindowTokens: activePreset.contextWindowTokens, source: "configuration" };
   }
   const mode = env.RUNLOOM_MODEL;
-  const prefix = mode && isSupportedProvider(mode) ? providerPrefix(mode) : undefined;
-  const configuredId = mode && isSupportedProvider(mode) && prefix ? env[`${prefix}_MODEL_ID`] ?? defaultModelId(mode) : undefined;
+  const defaults = mode && isSupportedProvider(mode) ? PROVIDER_DEFAULTS[mode] : undefined;
+  const configuredId = defaults ? env[`${defaults.prefix}_MODEL_ID`] ?? defaults.modelId : undefined;
   // configureCliModel creates only this exact adapter provider. A foreign
   // provider may use the same model ID; its capacity must not inherit this env.
-  const raw = prefix && model.provider === "openai-compatible.chat" && configuredId === model.modelId ? env[`${prefix}_CONTEXT_WINDOW_TOKENS`] : undefined;
+  const raw = defaults && model.provider === "openai-compatible.chat" && configuredId === model.modelId
+    ? env[`${defaults.prefix}_CONTEXT_WINDOW_TOKENS`]
+    : undefined;
   if (raw !== undefined) {
     const tokens = Number(raw);
     if (!/^\d+$/.test(raw) || !Number.isSafeInteger(tokens) || tokens <= 0) throw new Error("模型窗口配置必须是正整数，请核对 CONTEXT_WINDOW_TOKENS；尚未发送请求。");
@@ -210,9 +198,20 @@ export function resolveModelContextWindow(
   };
 }
 
+/** Background compaction and memory consolidation stay on the non-thinking model. */
+export function selectModelForPurpose(
+  purpose: ModelPurpose | undefined,
+  models: { model: LanguageModel; backgroundModel?: LanguageModel | undefined },
+): LanguageModel {
+  return (purpose === "memory_consolidation" || purpose === "context_compaction") && models.backgroundModel
+    ? models.backgroundModel
+    : models.model;
+}
+
 export function inspectCliModelConfig(
   env: NodeJS.ProcessEnv = process.env,
   models?: ModelsConfig,
+  options?: { useMock?: boolean },
 ): {
   alias: string;
   modelId: string;
@@ -225,11 +224,11 @@ export function inspectCliModelConfig(
   } catch (error) {
     return { alias: String(models?.activePreset ?? "unknown"), modelId: "unknown", credential: "not_required", error: error instanceof Error ? error.message : String(error) };
   }
-  if (shouldUseMockModel(env, preset)) {
+  if (shouldUseMockModel({ env, preset, useMock: options?.useMock })) {
     return { alias: "mock/default", modelId: "mock", credential: "not_required" };
   }
   if (preset) {
-    const prefix = providerPrefix(preset.provider);
+    const { prefix } = PROVIDER_DEFAULTS[preset.provider];
     const credential = env[`${prefix}_API_KEY`]?.trim() ? "present" : "missing";
     return {
       alias: presetAlias(preset.provider, preset.id),
@@ -242,23 +241,23 @@ export function inspectCliModelConfig(
   if (!isSupportedProvider(mode)) {
     return { alias: mode, modelId: "unknown", credential: "not_required", error: `Unsupported RUNLOOM_MODEL: ${mode}. Use mock, minimax-m3, deepseek or command-code` };
   }
-  const prefix = providerPrefix(mode);
-  const credential = env[`${prefix}_API_KEY`]?.trim() ? "present" : "missing";
+  const defaults = PROVIDER_DEFAULTS[mode];
+  const credential = env[`${defaults.prefix}_API_KEY`]?.trim() ? "present" : "missing";
   return {
     alias: presetAlias(mode),
-    modelId: env[`${prefix}_MODEL_ID`] ?? defaultModelId(mode),
+    modelId: env[`${defaults.prefix}_MODEL_ID`] ?? defaults.modelId,
     credential,
-    ...(credential === "missing" ? { error: `${prefix}_API_KEY is required when RUNLOOM_MODEL=${mode}` } : {}),
+    ...(credential === "missing" ? { error: `${defaults.prefix}_API_KEY is required when RUNLOOM_MODEL=${mode}` } : {}),
   };
 }
 
 export function resolveAssistantModel(
   createMockModel: () => LanguageModel,
   env: NodeJS.ProcessEnv = process.env,
-  options?: { fetch?: typeof fetch; models?: ModelsConfig; disableThinking?: boolean },
+  options?: { fetch?: typeof fetch; models?: ModelsConfig; disableThinking?: boolean; useMock?: boolean },
 ): ResolvedAssistantModel {
   const preset = findActiveModelPreset(options?.models);
-  if (shouldUseMockModel(env, preset)) {
+  if (shouldUseMockModel({ env, preset, useMock: options?.useMock })) {
     const mock = createMockModel();
     if (typeof mock === "string") throw new Error("Mock model factory must return a LanguageModel object");
     return { modelAlias: "mock/default", modelId: mock.modelId ?? "mock", model: mock, backgroundModel: mock, thinking: "off", activePreset: null };
@@ -270,23 +269,33 @@ export function resolveAssistantModel(
     }
     return mode;
   })();
-  const prefix = providerPrefix(provider);
-  const apiKey = env[`${prefix}_API_KEY`]?.trim();
+  const defaults = PROVIDER_DEFAULTS[provider];
+  const apiKey = env[`${defaults.prefix}_API_KEY`]?.trim();
   if (!apiKey) {
     throw new Error(preset
-      ? `${prefix}_API_KEY is required for model preset ${preset.id} (${provider})`
-      : `${prefix}_API_KEY is required when RUNLOOM_MODEL=${provider}`);
+      ? `${defaults.prefix}_API_KEY is required for model preset ${preset.id} (${provider})`
+      : `${defaults.prefix}_API_KEY is required when RUNLOOM_MODEL=${provider}`);
   }
-  const modelId = preset ? preset.modelId : env[`${prefix}_MODEL_ID`] ?? defaultModelId(provider);
-  const baseModel = createConfiguredModel({
+  const modelId = preset ? preset.modelId : env[`${defaults.prefix}_MODEL_ID`] ?? defaults.modelId;
+  const baseURL = env[`${defaults.prefix}_BASE_URL`] ?? defaults.baseURL;
+  const fetchOpts = options?.fetch ? { fetch: options.fetch } : undefined;
+  const thinking: ModelThinkingMode = options?.disableThinking ? "off" : (preset?.thinking ?? "off");
+  const backgroundModel = createConfiguredModel({
     adapter: "openai-compatible",
-    baseURL: env[`${prefix}_BASE_URL`] ?? defaultBaseUrl(provider),
+    baseURL,
     modelId,
     apiKey,
-  }, options?.fetch ? { fetch: options.fetch } : undefined);
-  const thinking: ModelThinkingMode = options?.disableThinking ? "off" : (preset?.thinking ?? "off");
-  const backgroundModel = wrapModelThinking(baseModel, provider, modelId, "off");
-  const model = thinking === "off" ? backgroundModel : wrapModelThinking(baseModel, provider, modelId, thinking);
+    ...buildThinkingConnection({ provider, modelId, thinking: "off" }),
+  }, fetchOpts);
+  const model = thinking === "off"
+    ? backgroundModel
+    : createConfiguredModel({
+        adapter: "openai-compatible",
+        baseURL,
+        modelId,
+        apiKey,
+        ...buildThinkingConnection({ provider, modelId, thinking }),
+      }, fetchOpts);
   return {
     modelAlias: presetAlias(provider, preset?.id),
     modelId,
@@ -297,11 +306,11 @@ export function resolveAssistantModel(
   };
 }
 
-/** Shared CLI/TUI and worker selection; each entry retains its own mock behavior. */
+/** Shared CLI/TUI selection; retains existing return shape. */
 export function configureCliModel(
   createMockModel: () => LanguageModel,
   env: NodeJS.ProcessEnv = process.env,
-  options?: { fetch?: typeof fetch; models?: ModelsConfig; disableThinking?: boolean },
+  options?: { fetch?: typeof fetch; models?: ModelsConfig },
 ): { modelAlias: string; model: LanguageModel } {
   const { modelAlias, model } = resolveAssistantModel(createMockModel, env, options);
   return { modelAlias, model };

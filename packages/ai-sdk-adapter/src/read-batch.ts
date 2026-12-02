@@ -7,6 +7,9 @@ import {
   type PendingToolCall,
 } from "./tool-errors.js";
 
+const STEER_SUPERSEDED_TEXT =
+  "STEER_SUPERSEDED: This proposed call was not dispatched because the user changed direction. Replan; no effect occurred.";
+
 function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
   return typeof value === "object" && value !== null && Symbol.asyncIterator in value;
 }
@@ -30,8 +33,8 @@ export interface ReadBatchEnv<TContext> {
 }
 
 /**
- * Executes a contiguous slice of auto-approved read-only idempotent calls with
- * bounded concurrency while committing parts, events and afterToolCall in exact call order.
+ * Executes one wave (up to maxConcurrent) of contiguous auto-approved read+idempotent
+ * calls concurrently while committing parts, events and afterToolCall in exact call order.
  */
 export async function tryExecuteReadBatch<TContext>(
   env: ReadBatchEnv<TContext>,
@@ -53,7 +56,7 @@ export async function tryExecuteReadBatch<TContext>(
   let cursor = startIndex;
   let trailingDenied: { call: PendingToolCall; reason: string } | undefined;
   let deferredPrecheckError: { call: PendingToolCall; error: unknown } | undefined;
-  while (cursor < orderedCalls.length && isCandidate(orderedCalls[cursor]!)) {
+  while (cursor < orderedCalls.length && batch.length < maxConcurrent && isCandidate(orderedCalls[cursor]!)) {
     throwIfAborted(signal);
     const candidate = orderedCalls[cursor]!;
     const steerSignal = input.steering?.signal;
@@ -91,63 +94,58 @@ export async function tryExecuteReadBatch<TContext>(
       | { kind: "superseded"; call: PendingToolCall }
       | { kind: "completed"; call: PendingToolCall; output: unknown }
       | { kind: "failed"; call: PendingToolCall; error: AgentError };
-    const outcomes = new Array<SlotOutcome>(batch.length);
-    let nextSlot = 0;
+    const outcomes = new Array<SlotOutcome | undefined>(batch.length);
     let fatalError: unknown;
-    await Promise.all(Array.from({ length: Math.min(maxConcurrent, batch.length) }, async () => {
-      while (nextSlot < batch.length && !signal.aborted && fatalError === undefined) {
-        const slot = nextSlot++;
-        const call = batch[slot]!;
-        if (env.isSuperseded() || input.steering?.hasPending()) {
-          env.markSuperseded();
-          outcomes[slot] = { kind: "superseded", call };
-          continue;
-        }
-        await input.emit("tool.call.started", { toolCallId: call.toolCallId, toolName: call.toolName });
-        if (signal.aborted || fatalError !== undefined) return;
-        if (env.isSuperseded() || input.steering?.hasPending()) {
-          env.markSuperseded();
-          outcomes[slot] = { kind: "superseded", call };
-          continue;
-        }
-        const registered = executableTools[call.toolName]!;
-        const metadata = tools.metadata(call.toolName)!;
-        const timeoutMs = metadata.timeoutMs ?? definition.limits.stepTimeoutMs;
-        const deadline = invocationDeadline(timeoutMs);
-        const toolSignal = AbortSignal.any([signal, deadline.signal]);
-        try {
-          if (!registered.execute) throw new Error("Registered tool has no execute function");
-          const output = await awaitWithSignal(() => registered.execute!(call.input, {
-            toolCallId: call.toolCallId, messages: modelMessages, abortSignal: toolSignal, context: input.context ?? {},
-          }), toolSignal);
-          if (isAsyncIterable(output)) throw new Error("Streaming tool output is not supported");
-          outcomes[slot] = { kind: "completed", call, output };
-        } catch (error) {
-          if (signal.aborted) return;
-          if (error instanceof AgentError && error.data.code === "CONTEXT_PREPARE_FAILED") { fatalError ??= error; return; }
-          outcomes[slot] = {
-            kind: "failed",
-            call,
-            error: toolError("TOOL_EXECUTION_FAILED", call.toolName,
-              deadline.signal.aborted ? `Tool execution timed out after ${timeoutMs}ms: ${call.toolName}` : `Tool execution failed: ${call.toolName}`, error),
-          };
-        } finally {
-          deadline.dispose();
-        }
+    await Promise.all(batch.map(async (call, slot) => {
+      if (signal.aborted || fatalError !== undefined) return;
+      if (env.isSuperseded() || input.steering?.hasPending()) {
+        env.markSuperseded();
+        outcomes[slot] = { kind: "superseded", call };
+        return;
+      }
+      await input.emit("tool.call.started", { toolCallId: call.toolCallId, toolName: call.toolName });
+      if (signal.aborted) return;
+      if (env.isSuperseded() || input.steering?.hasPending()) {
+        env.markSuperseded();
+        outcomes[slot] = { kind: "superseded", call };
+        return;
+      }
+      const registered = executableTools[call.toolName]!;
+      const metadata = tools.metadata(call.toolName)!;
+      const timeoutMs = metadata.timeoutMs ?? definition.limits.stepTimeoutMs;
+      const deadline = invocationDeadline(timeoutMs);
+      const toolSignal = AbortSignal.any([signal, deadline.signal]);
+      try {
+        if (!registered.execute) throw new Error("Registered tool has no execute function");
+        const output = await awaitWithSignal(() => registered.execute!(call.input, {
+          toolCallId: call.toolCallId, messages: modelMessages, abortSignal: toolSignal, context: input.context ?? {},
+        }), toolSignal);
+        if (isAsyncIterable(output)) throw new Error("Streaming tool output is not supported");
+        outcomes[slot] = { kind: "completed", call, output };
+      } catch (error) {
+        if (signal.aborted) return;
+        if (error instanceof AgentError && error.data.code === "CONTEXT_PREPARE_FAILED") { fatalError ??= error; return; }
+        outcomes[slot] = {
+          kind: "failed",
+          call,
+          error: toolError("TOOL_EXECUTION_FAILED", call.toolName,
+            deadline.signal.aborted ? `Tool execution timed out after ${timeoutMs}ms: ${call.toolName}` : `Tool execution failed: ${call.toolName}`, error),
+        };
+      } finally {
+        deadline.dispose();
       }
     }));
-    throwIfAborted(signal);
-    if (fatalError !== undefined) throw fatalError;
 
     const completedSlots: { call: PendingToolCall; output: unknown; partCount: number }[] = [];
     for (const outcome of outcomes) {
+      if (!outcome) continue;
       toolFeedback = undefined;
       if (outcome.kind === "superseded") {
         assistantParts.push({
           type: "dynamic-tool", toolName: outcome.call.toolName, toolCallId: outcome.call.toolCallId,
           state: "output-error", input: outcome.call.input,
           ...(outcome.call.providerMetadata ? { callProviderMetadata: outcome.call.providerMetadata } : {}),
-          errorText: "STEER_SUPERSEDED: This proposed call was not dispatched because the user changed direction. Replan; no effect occurred.",
+          errorText: STEER_SUPERSEDED_TEXT,
         });
         await input.emit("tool.call.superseded", { toolCallId: outcome.call.toolCallId, toolName: outcome.call.toolName, reason: "steer" });
       } else if (outcome.kind === "failed") {
@@ -162,6 +160,9 @@ export async function tryExecuteReadBatch<TContext>(
         completedSlots.push({ call: outcome.call, output: outcome.output, partCount: assistantParts.length });
       }
     }
+    throwIfAborted(signal);
+    if (fatalError !== undefined) throw fatalError;
+
     if (input.afterToolCall) {
       let latestFeedbackSlot = -1;
       let latestFeedback: string | undefined;
@@ -181,7 +182,9 @@ export async function tryExecuteReadBatch<TContext>(
 
   if (trailingDenied) {
     toolFeedback = undefined;
-    await env.failCall(trailingDenied.call, toolError("TOOL_DENIED", trailingDenied.call.toolName, trailingDenied.reason));
+    if (!(await env.superseded(trailingDenied.call))) {
+      await env.failCall(trailingDenied.call, toolError("TOOL_DENIED", trailingDenied.call.toolName, trailingDenied.reason));
+    }
   }
   if (deferredPrecheckError) {
     const { call, error } = deferredPrecheckError;

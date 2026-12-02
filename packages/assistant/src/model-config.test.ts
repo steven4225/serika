@@ -227,8 +227,8 @@ describe("CLI model configuration", () => {
     const smallModel = resolveAssistantModel(createDemoModel, { DEEPSEEK_API_KEY: "test-ds-key" }, {
       models: { activePreset: "ds-32k", presets: parsed.models!.presets },
     });
-    const smallBudget = effectiveContextBudget(defaultContextBudget(), resolveModelContextWindow(smallModel.model, {}, [], smallPreset));
-    const largeBudget = effectiveContextBudget(defaultContextBudget(), resolveModelContextWindow(resolved.model, {}, [], resolved.activePreset));
+    const smallBudget = effectiveContextBudget(defaultContextBudget(), resolveModelContextWindow(smallModel.model, {}, { activePreset: smallPreset }));
+    const largeBudget = effectiveContextBudget(defaultContextBudget(), resolveModelContextWindow(resolved.model, {}, { activePreset: resolved.activePreset }));
     assert.equal(smallBudget.contextWindowTokens, 32_768);
     assert.equal(availableInputTokens(smallBudget), 26_624);
     assert.equal(largeBudget.contextWindowTokens, 128_000);

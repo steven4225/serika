@@ -35,7 +35,7 @@ function contextPrepareFailed(message: string, cause?: unknown): AgentError {
 }
 
 /** Replay reasoning only within the active user turn; completed turns omit chain-of-thought. */
-function projectActiveTurnReasoning(messages: readonly UIMessage[]): UIMessage[] {
+export function projectActiveTurnReasoning(messages: readonly UIMessage[]): UIMessage[] {
   let lastUserIndex = -1;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     if (messages[i]?.role === "user") { lastUserIndex = i; break; }

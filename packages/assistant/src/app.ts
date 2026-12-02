@@ -40,7 +40,7 @@ import {
 } from "./context-window.js";
 import { ContextCompactor, readContextDiagnostics } from "./context-compactor.js";
 import { availableInputTokens, DEFAULT_CONTEXT_BUDGET_CONFIG, effectiveContextBudget } from "./context-budget.js";
-import { findActiveModelPreset, resolveModelContextWindow } from "./model-config.js";
+import { resolveModelContextWindow, selectModelForPurpose } from "./model-config.js";
 import { modelToolContext } from "./model-tool-context.js";
 import type { ContextDiagnostics, ContextResult } from "./context-diagnostics.js";
 import { createAiSdkSummarizer } from "./context-compaction.js";
@@ -269,8 +269,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
   assertExperimentalDataPaths([options.directory, moduleConfig?.workspaceRoot ?? undefined, moduleConfig?.configPath ?? undefined, ...Object.values(dataPaths ?? {})]);
   const project = options.project ?? null;
   const requestedContextBudget = moduleConfig?.contextCompaction;
-  const activePreset = moduleConfig?.models ? findActiveModelPreset(moduleConfig.models) : undefined;
-  const modelCapacity = typeof model === "string" ? undefined : resolveModelContextWindow(model, env, moduleConfig?.modelContextWindows, activePreset);
+  const modelCapacity = typeof model === "string" ? undefined : resolveModelContextWindow(model, env, { configured: moduleConfig?.modelContextWindows, models: moduleConfig?.models });
   if (moduleConfig && modelCapacity) moduleConfig.contextCompaction = effectiveContextBudget(moduleConfig.contextCompaction, modelCapacity);
   const workspaceRoot = moduleConfig?.workspaceRoot ?? undefined;
   const projectDirectory = moduleConfig?.projectDirectory ?? undefined;
@@ -778,9 +777,8 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
     ]);
     const modelCallLog = new ModelCallLog(directory);
     const pendingModelWrites = new Set<Promise<void>>();
-    const backgroundModel = options.backgroundModel ?? model;
     const observedModel = (purpose?: ModelPurpose) => observeModelUsage(
-      purpose === "memory_consolidation" || purpose === "context_compaction" ? backgroundModel : model,
+      selectModelForPurpose(purpose, { model, backgroundModel: options.backgroundModel }),
       {
       records: executionRecords, threadId, enabled: () => usageEnabled,
       callLog: modelCallLog, pendingWrites: pendingModelWrites,

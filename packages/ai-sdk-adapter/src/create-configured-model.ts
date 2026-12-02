@@ -1,5 +1,11 @@
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import { type LanguageModel } from "ai";
+import {
+  defaultSettingsMiddleware,
+  wrapLanguageModel,
+  type JSONValue,
+  type LanguageModel,
+  type LanguageModelMiddleware,
+} from "ai";
 import { AgentError } from "@serika/core";
 
 export interface ModelConnectionConfig {
@@ -7,7 +13,36 @@ export interface ModelConnectionConfig {
   baseURL: string;
   modelId: string;
   apiKey?: string;
+  openaiCompatibleOptions?: Record<string, JSONValue>;
+  ensureActiveTurnReasoningContent?: boolean;
 }
+
+const activeTurnReasoningContentMiddleware: LanguageModelMiddleware = {
+  specificationVersion: "v4",
+  transformParams: async ({ params }) => {
+    let lastUserIndex = -1;
+    for (let i = params.prompt.length - 1; i >= 0; i -= 1) {
+      if (params.prompt[i]?.role === "user") { lastUserIndex = i; break; }
+    }
+    let changed = false;
+    const prompt = params.prompt.map((message, index) => {
+      if (index <= lastUserIndex || message.role !== "assistant") return message;
+      const hasReasoning = message.content.some(part => part.type === "reasoning" && part.text.length > 0);
+      if (hasReasoning) return message;
+      const existing = (message.providerOptions?.openaiCompatible ?? undefined) as Record<string, JSONValue> | undefined;
+      if (existing && "reasoning_content" in existing) return message;
+      changed = true;
+      return {
+        ...message,
+        providerOptions: {
+          ...message.providerOptions,
+          openaiCompatible: { ...existing, reasoning_content: "" },
+        },
+      };
+    });
+    return changed ? { ...params, prompt } : params;
+  },
+};
 
 function invalidConfig(message: string): AgentError {
   return new AgentError({
@@ -82,5 +117,15 @@ export function createConfiguredModel(
     ...(options?.fetch ? { fetch: options.fetch } : {}),
   });
 
-  return provider.chatModel(modelId);
+  const baseModel = provider.chatModel(modelId);
+  const middlewares: LanguageModelMiddleware[] = [];
+  if (config.openaiCompatibleOptions && Object.keys(config.openaiCompatibleOptions).length > 0) {
+    middlewares.push(defaultSettingsMiddleware({
+      settings: { providerOptions: { openaiCompatible: config.openaiCompatibleOptions } },
+    }));
+  }
+  if (config.ensureActiveTurnReasoningContent) {
+    middlewares.push(activeTurnReasoningContentMiddleware);
+  }
+  return middlewares.length > 0 ? wrapLanguageModel({ model: baseModel, middleware: middlewares }) : baseModel;
 }

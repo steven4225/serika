@@ -3189,4 +3189,22 @@ it("executes contiguous auto-approved read+idempotent calls concurrently up to l
   assert.deepEqual(completedIds, ["r-0", "r-1", "r-2", "r-3", "r-4", "r-ask", "w-1", "r-after"]);
   assert.ok(order.indexOf("write:v1") > order.indexOf("read:4:end"));
   assert.equal(order.at(-1), "read:0:end");
+
+  const startedAfterStop: string[] = [];
+  const stopModel = new MockLanguageModelV3({ doStream: async () => ({ stream: simulateReadableStream({ chunks: [
+    { type: "stream-start" as const, warnings: [] },
+    ...Array.from({ length: 4 }, (_, i) => ({ type: "tool-call" as const, toolCallId: `s-${i}`, toolName: "fast_read", input: JSON.stringify({ index: 0 }) })),
+    { type: "finish" as const, finishReason: { unified: "tool-calls" as const, raw: undefined }, usage },
+  ] }) }) });
+  await assert.rejects(
+    new AiSdkAgentLoop({ models: new InMemoryModelRegistry({ test: stopModel }), tools, maxConcurrentReadTools: 2 }).execute({
+      definition: { ...definition, tools: ["fast_read"] }, messages: [userMessage()],
+      signal: new AbortController().signal, generateId: () => `stop-${++ids}`,
+      emit: async (type, data) => { if (type === "tool.call.started") startedAfterStop.push((data as { toolCallId: string }).toolCallId); },
+      beforeToolExecute: async () => ({ allow: true }),
+      afterToolCall: async ({ toolCallId }) => toolCallId === "s-1" ? { kind: "stop", message: "halt after wave 1" } : undefined,
+    }),
+    /halt after wave 1/,
+  );
+  assert.deepEqual(startedAfterStop, ["s-0", "s-1"]);
 });

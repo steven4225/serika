@@ -19,7 +19,7 @@ import {
   ToolRegistry,
 } from "@serika/ai-sdk-adapter";
 import { resolveWorkspace } from "./resolve-workspace.js";
-import { configureCliModel } from "./model-config.js";
+import { resolveAssistantModel } from "./model-config.js";
 import { createModuleHost } from "./module-host.js";
 import {
   createTodoistModule,
@@ -420,7 +420,7 @@ export async function startTaskWorker(args: readonly string[]): Promise<void> {
   }
   // Validate the model configuration before creating or acquiring the worker
   // lock, so a bad environment cannot temporarily claim a workspace.
-  const { modelAlias, model } = configureCliModel(createScheduledDemoModel, process.env, {
+  const { modelAlias, model } = resolveAssistantModel(createScheduledDemoModel, process.env, {
     ...(workerConfig?.models ? { models: workerConfig.models } : {}),
     disableThinking: true,
   });
