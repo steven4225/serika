@@ -186,6 +186,8 @@ function toUiSnapshot(snapshot: AssistantSnapshot, shellProgress: UiSnapshot["sh
 export interface BridgeIdentity {
   modelAlias: string;
   modelId?: string;
+  thinking?: import("../shared/ui-contract.js").ModelThinkingMode;
+  models?: import("../shared/ui-contract.js").InspectedModelsView;
   identitySource?: "saved" | "explicit";
   entryMode?: "daily" | "test";
   temporaryThread: boolean;
@@ -244,6 +246,8 @@ export class RuntimeBridge {
       },
       modelAlias: this.#identity.modelAlias,
       ...(this.#identity.modelId === undefined ? {} : { modelId: this.#identity.modelId }),
+      ...(this.#identity.thinking === undefined ? {} : { thinking: this.#identity.thinking }),
+      ...(this.#identity.models === undefined ? {} : { models: this.#identity.models }),
       computer: {
         enabled: this.#app.moduleConfig?.enabled.computer === true,
         allowedBundleIds: this.#app.moduleConfig?.computer?.allowedBundleIds ?? [],

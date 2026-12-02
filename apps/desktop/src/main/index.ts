@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { userDataPathFromEnv } from "./user-data-path.js";
 import { app, BrowserWindow, ipcMain, Notification, shell, dialog } from "electron";
 import { createDemoModel } from "@serika/assistant";
-import { configureCliModel, inspectCliModelConfig } from "@serika/assistant";
+import { resolveAssistantModel, inspectCliModelConfig } from "@serika/assistant";
 import { IPC, type MainToRenderer } from "../shared/ui-contract.js";
 import { moduleNotificationCopy } from "../shared/human-title.js";
 import { RuntimeOwnership } from "./runtime-ownership.js";
@@ -172,14 +172,15 @@ async function main(): Promise<void> {
   try {
     await loadDesktopEnvironment();
     await configureBundledNotifications({ resourcesPath: process.resourcesPath, desktopRoot: join(here, "../.."), packaged: app.isPackaged, env: process.env });
-    const { modelAlias, model } = configureCliModel(process.env.RUNLOOM_DESKTOP_TEST === "1" ? createDesktopSmokeModel : createDemoModel, process.env);
+    const desktopTestMock = process.env.RUNLOOM_DESKTOP_TEST === "1" && !process.env.RUNLOOM_MODEL;
+    const { modelAlias, model } = resolveAssistantModel(process.env.RUNLOOM_DESKTOP_TEST === "1" ? createDesktopSmokeModel : createDemoModel, process.env, { useMock: desktopTestMock });
     const taskWorkerFor = (workspace: string, configPath?: string) => createDesktopRssWorker({ applicationHome: host?.applicationHome ?? applicationHome, workspace, ...(configPath ? { configPath } : {}), home: app.getPath("home"), env: process.env,
       workerEntry: fileURLToPath(import.meta.resolve("@serika/assistant/task-worker-entry")),
       todoist: !!process.env.TODOIST_API_TOKEN?.trim() });
     host = await RuntimeOwnership.create({
       env: process.env, applicationHome, cwd: process.cwd(),
       home: app.getPath("home"), hostEntry: join(here, "resident-entry.js"),
-      modelAlias, model, modelId: inspectCliModelConfig().modelId, send,
+      modelAlias, model, modelId: inspectCliModelConfig(process.env, undefined, { useMock: desktopTestMock }).modelId, send,
       taskAutomation: { status: (workspace, configPath) => taskWorkerFor(workspace, configPath).automationStatus(), enable: (workspace, configPath) => taskWorkerFor(workspace, configPath).enableArrangement() },
     });
     frontmostHint = installDesktopFrontmostHint(window, () => join(host.applicationHome, "data"));

@@ -64,6 +64,7 @@ import { SearchOverlay } from "./personal/search-overlay.js";
 import { PageHeader } from "./personal/page-header.js";
 import { NavigationRow, NavigationRows, RowGroup } from "./personal/settings-rows.js";
 import { SettingsAbout, SettingsFrame, SettingsGeneral, SettingsHome, SettingsNotifications, SettingsShortcuts } from "./personal/settings.js";
+import { ModelPresetBadge } from "./model-preset-picker.js";
 import { modulesForSettingsRoute, settingsRefreshNeedsRemount, settingsRouteForInitial, type SettingsListTarget, type SettingsRoute } from "./personal/settings-model.js";
 import { clampChatFraction, dashboardTabForDetail, detailBackTarget } from "./personal/layout.js";
 import { humanFacingTitle } from "../../shared/human-title.js";
@@ -588,7 +589,7 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
               submitControl={<>
                 {!composingTask && input ? <span className="hint" role="status">{draftError ? "草稿未保存" : draftSaving ? "保存草稿…" : "草稿已保存"}</span> : null}
                 {composingTask ? <span className="hint" role="status">{workTasks.draftError ? "任务草稿未保存" : workTasks.draftSaving ? "保存任务草稿…" : workTasks.draftReady ? "任务草稿已保存" : "正在恢复任务草稿…"}</span> : null}
-                <span className="serika-model-name" title="当前配置的模型；不代表本轮已联网验证">{info?.modelId ?? info?.modelAlias ?? "连接中"}</span>
+                <ModelPresetBadge info={info} busy={busy || sending || switchingThread} onError={setError} />
                 {!initializing && state.kind !== "idle" ? <Button type="button" variant="outline" size="icon" className="serika-stop-button" aria-label={state.kind === "compacting" ? "停止上下文压缩" : state.kind === "running" && state.phase === "consolidation" ? "停止记忆整理" : "停止本轮"} title={state.kind === "compacting" ? "停止上下文压缩" : state.kind === "running" && state.phase === "consolidation" ? "停止记忆整理" : "停止本轮；已执行的操作不会撤回"} onClick={() => void window.runloom.cancel().catch(() => setError("取消结果未收到，请核对当前状态。"))}><Square size={12} /></Button> : null}
                 {composerReady ? <Button type="button" size={(creatingTask || composingTask) && !steering ? "default" : "icon"} className={`send-button${(creatingTask || composingTask) && !steering ? " task-send" : ""}`}
                   aria-label={creatingTask ? "创建并开始" : composingTask && !steering ? composerTask && workTaskPhase(composerTask) === "ready" ? "开始任务" : "继续此任务" : "发送消息"}
@@ -699,7 +700,7 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
                     </section>
                     <details className="card"><summary>已保存的项目进度</summary><button className="ghost" disabled={busy} onClick={() => void window.runloom.home().then(response => { if (!response.ok) setError(commandError(response)); }).catch(() => setError("概览读取失败"))}>刷新</button><HomeBody view={homeView} /></details>
                   </> : null}
-                  {settingsRoute === "general" ? <SettingsGeneral appearance={appearance} busy={busy} onAppearance={onAppearance} /> : null}
+                  {settingsRoute === "general" ? <SettingsGeneral info={info} appearance={appearance} busy={busy} onAppearance={onAppearance} /> : null}
                   {settingsRoute === "notifications" ? <SettingsNotifications enabled={info?.modules?.some(module => module.id === "task" && module.enabled) === true} busy={busy} /> : null}
                   {settingsRoute === "shortcuts" ? <SettingsShortcuts /> : null}
                   {settingsRoute === "about" && info ? <SettingsAbout info={info} busy={busy} /> : null}

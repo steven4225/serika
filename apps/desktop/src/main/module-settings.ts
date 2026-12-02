@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { computerConfigSchema, acquireFlock } from "@serika/assistant";
 import { BUILTIN_MODULE_IDS, resolveTuiModuleConfig, type BuiltinModuleId } from "@serika/assistant";
 
-import type { DirectoryAuthorization, DirectorySettingsInput } from "../shared/ui-contract.js";
+import type { DirectoryAuthorization, DirectorySettingsInput, ModelPresetSelectionInput } from "../shared/ui-contract.js";
 
 export interface ModuleSettingInput { id: BuiltinModuleId; enabled: boolean; expectedEnabled: boolean }
 export interface AutonomySettingInput { enabled: boolean; expectedEnabled: boolean }
@@ -111,6 +111,40 @@ export async function changeModuleSetting(configPath: string, input: ModuleSetti
     const declaration = saved ?? { enabled: false };
     if (typeof declaration !== "object" || declaration === null || Array.isArray(declaration)) throw new Error("模块配置无效");
     return JSON.stringify({ ...config, modules: { ...config.modules, [input.id]: { ...declaration, enabled: input.enabled } } }, null, 2) + "\n";
+  }, dataDirectory ? { dataDirectory } : {});
+  return result.rollback ?? (async () => {});
+}
+
+export async function changeModelPresetSetting(
+  configPath: string,
+  input: ModelPresetSelectionInput,
+  options: { cwd: string; dataDirectory?: string },
+): Promise<() => Promise<void>> {
+  const validId = (value: unknown): value is string | null =>
+    value === null || (typeof value === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(value));
+  if (
+    !input || typeof input !== "object" || Array.isArray(input) ||
+    Object.keys(input).some(key => !["presetId", "expectedPresetId"].includes(key)) ||
+    !validId(input.presetId) ||
+    !(input.expectedPresetId === null || typeof input.expectedPresetId === "string")
+  ) {
+    throw new Error("模型预设参数无效");
+  }
+  const { cwd, dataDirectory } = options;
+  const result = await updateDesktopConfig(configPath, cwd, async (text, path) => {
+    const current = await resolveTuiModuleConfig({ ...(dataDirectory ? { dataDirectory } : {}), configPath: path }, { cwd });
+    if (!current.models || current.models.presets.length === 0) {
+      throw new Error("当前配置未声明模型预设");
+    }
+    const actualPresetId = current.models.activePreset ?? null;
+    if (actualPresetId !== input.expectedPresetId) {
+      throw new Error("模型预设已变化，请刷新后再切换");
+    }
+    if (input.presetId !== null && !current.models.presets.some(item => item.id === input.presetId)) {
+      throw new Error("未找到所选模型预设");
+    }
+    const config = JSON.parse(text!);
+    return JSON.stringify({ ...config, models: { ...config.models, activePreset: input.presetId } }, null, 2) + "\n";
   }, dataDirectory ? { dataDirectory } : {});
   return result.rollback ?? (async () => {});
 }

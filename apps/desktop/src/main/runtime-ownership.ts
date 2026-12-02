@@ -97,6 +97,7 @@ export class RuntimeOwnership {
   selectProject(...args: Parameters<DesktopRuntime["selectProject"]>) { return this.#active().selectProject(...args); }
   setAuthorizedDirectories(...args: Parameters<DesktopRuntime["setAuthorizedDirectories"]>) { return this.#active().setAuthorizedDirectories(...args); }
   setModuleEnabled(...args: Parameters<DesktopRuntime["setModuleEnabled"]>) { return this.#active().setModuleEnabled(...args); }
+  setModelPreset(...args: Parameters<DesktopRuntime["setModelPreset"]>) { return this.#active().setModelPreset(...args); }
 
   getComputerConnection() { return this.#active().getComputerConnection(); }
   findComputerDrivers() { return this.#active().findComputerDrivers(); }

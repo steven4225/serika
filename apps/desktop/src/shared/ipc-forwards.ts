@@ -79,6 +79,7 @@ export const IPC_FORWARDS = {
     selectThread: 1,
     enableMemory: 0,
     setModuleEnabled: 1,
+    setModelPreset: 1,
     setAuthorizedDirectories: 1,
     selectProject: 1,
     setAutonomyEnabled: 1,

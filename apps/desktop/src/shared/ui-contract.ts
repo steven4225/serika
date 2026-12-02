@@ -25,7 +25,8 @@ import type { ContextBudgetConfig } from "@serika/assistant";
 import type { RssAction, RssInbox, RssResult, RssView } from "@serika/assistant";
 import type { WorkTask, WorkTaskInputs, WorkTaskResult, WorkTaskReadInput, WorkTaskArtifactInput, WorkTaskReadResult, WorkTaskDeliveryDraft, WorkTaskArtifactPreview } from "./work-tasks.js";
 import type { WorkTaskContinuation } from "./work-tasks.js";
-import type { MemoryResult } from "@serika/assistant";
+import type { MemoryResult, InspectedModelPreset, InspectedModelsView, ModelThinkingMode } from "@serika/assistant";
+export type { InspectedModelPreset, InspectedModelsView, ModelThinkingMode } from "@serika/assistant";
 
 /**
  * The only surface between the Electron main process and the renderer.
@@ -87,6 +88,7 @@ export type ComputerConnectionCheck = { executable: string; permissions: "not_ch
 
 export type DirectoryAuthorization = Awaited<ReturnType<typeof import("@serika/assistant").resolveTuiModuleConfig>>["authorizedDirectories"][number];
 export interface DirectorySettingsInput { directories: readonly DirectoryAuthorization[]; expectedDirectories: readonly DirectoryAuthorization[] }
+export interface ModelPresetSelectionInput { presetId: string | null; expectedPresetId: string | null }
 
 export interface AppInfo {
   terminalTarget?: HerdrTarget;
@@ -106,6 +108,8 @@ export interface AppInfo {
   configPath?: string | null;
   modelAlias: string;
   modelId?: string;
+  thinking?: ModelThinkingMode;
+  models?: InspectedModelsView;
   computer: { enabled: boolean; allowedBundleIds: string[] };
   identitySource?: "saved" | "explicit";
   threadId: string;
@@ -244,6 +248,7 @@ export interface RendererApi {
   selectProject?(directory: string | null): Promise<void>;
   setAuthorizedDirectories?(input: DirectorySettingsInput): Promise<void>;
   setModuleEnabled?(input: { id: string; enabled: boolean; expectedEnabled: boolean }): Promise<void>;
+  setModelPreset?(input: ModelPresetSelectionInput): Promise<void>;
   getRssSubscriptions(): Promise<RssResult<RssView>>;
   updateRssSubscriptions(input: RssAction): Promise<RssResult<RssView>>;
   getRssInbox(): Promise<RssResult<RssInbox>>;

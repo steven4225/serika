@@ -7,7 +7,8 @@ import { describe, it, mock } from "node:test";
 import { simulateReadableStream } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import { DesktopRuntime } from "./desktop-runtime.js";
-import { ExecutionRecordStore, workTaskPhase } from "@serika/assistant";
+import { defaultContextBudget, ExecutionRecordStore, workTaskPhase } from "@serika/assistant";
+import { contextInputBudget } from "../shared/context-panel.js";
 import type { MainToRenderer } from "../shared/ui-contract.js";
 
 function response(toolName?: string, input?: unknown, text = "收到。") {
@@ -383,4 +384,67 @@ it("create-task opens a distinct Thread with persistent creation intent before i
     assert.deepEqual((await drafts.load(host.info())).draft, { text: "Use a recipe", excludeFromMemory: false });
     assert.equal(calls, 0);
   } finally { await host.shutdown(); await rm(root, { recursive: true, force: true }); }
+});
+
+it("switches model presets only while idle, scales 32K vs 128K context budgets, enforces CAS, and rolls back when API keys are missing", async () => {
+  const root = await mkdtemp(join(tmpdir(), "serika-desktop-model-switch-"));
+  const workspace = join(root, "workspace"), configPath = join(root, "config.json");
+  await mkdir(workspace);
+  await writeFile(configPath, JSON.stringify({
+    version: 2,
+    authorizedDirectories: [{ path: workspace, access: "readwrite" }],
+    modules: { memory: { enabled: false }, shell: { enabled: false } },
+    contextCompaction: defaultContextBudget(),
+    models: {
+      activePreset: "cc-32k",
+      presets: [
+        { id: "cc-32k", label: "轻量思考 32K", provider: "command-code", modelId: "deepseek/deepseek-v4.1-flash", contextWindowTokens: 32_768, thinking: "on" },
+        { id: "cc-128k", label: "主力深度思考", provider: "command-code", modelId: "deepseek/deepseek-v4.1-pro", contextWindowTokens: 128_000, thinking: "high" },
+        { id: "ds-missing", label: "DeepSeek 直连", provider: "deepseek", modelId: "deepseek-chat", contextWindowTokens: 64_000, thinking: "on" },
+      ],
+    },
+  }));
+  let holdStream: (() => void) | undefined;
+  const host = await DesktopRuntime.create({
+    applicationHome: join(root, "profile"), cwd: root,
+    env: { RUNLOOM_CONFIG: configPath, COMMAND_CODE_API_KEY: "secret-cc-token" },
+    modelAlias: "mock", model: new MockLanguageModelV3({ doStream: async () => response() }),
+    modelFetch: async () => {
+      if (holdStream) await new Promise<void>(resolve => { holdStream = resolve; });
+      const chunks = [
+        { id: "c1", choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "thinking", content: "好" }, finish_reason: null }] },
+        { id: "c1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } },
+      ];
+      return new Response(chunks.map(c => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+    },
+    send() {},
+  });
+  try {
+    const initial = host.info();
+    assert.equal(JSON.stringify(initial).includes("secret-cc-token"), false);
+    assert.equal(initial.models?.activePreset, "cc-32k");
+    assert.equal(initial.thinking, "on");
+    assert.deepEqual(initial.models?.presets.map(p => [p.id, p.credential]), [["cc-32k", "present"], ["cc-128k", "present"], ["ds-missing", "missing"]]);
+    const diag32k = await host.current.getContextDiagnostics();
+    assert.equal(diag32k.ok && diag32k.value.budget.contextWindowTokens, 32_768);
+    assert.equal(diag32k.ok && contextInputBudget(diag32k.value.budget), 26_624);
+
+    await host.setModelPreset({ presetId: "cc-128k", expectedPresetId: "cc-32k" });
+    assert.equal(host.info().models?.activePreset, "cc-128k");
+    assert.equal(host.info().thinking, "high");
+    const diag128k = await host.current.getContextDiagnostics();
+    assert.equal(diag128k.ok && diag128k.value.budget.contextWindowTokens, 128_000);
+    assert.equal(diag128k.ok && contextInputBudget(diag128k.value.budget), 91_136);
+
+    await assert.rejects(host.setModelPreset({ presetId: "cc-32k", expectedPresetId: "cc-32k" }), /模型预设已变化/);
+    await assert.rejects(host.setModelPreset({ presetId: "ds-missing", expectedPresetId: "cc-128k" }), /DEEPSEEK_API_KEY is required/);
+    assert.equal(host.info().models?.activePreset, "cc-128k");
+    assert.equal(JSON.parse(await readFile(configPath, "utf8")).models.activePreset, "cc-128k");
+
+    holdStream = () => {};
+    assert.equal((await host.current.run("测试运行中锁定", { memoryConsolidation: "exclude" })).ok, true);
+    await assert.rejects(host.setModelPreset({ presetId: "cc-32k", expectedPresetId: "cc-128k" }), /等待当前执行/);
+    holdStream?.(); holdStream = undefined;
+    await idle(host);
+  } finally { holdStream?.(); await host.shutdown(); await rm(root, { recursive: true, force: true }); }
 });

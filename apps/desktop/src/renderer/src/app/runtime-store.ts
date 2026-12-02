@@ -571,7 +571,11 @@ export function createRuntimeStore({ bridge }: RuntimeStoreOptions, initial: Run
             return;
           case "identity-changed":
             observeLifecycle("identity-changed");
-            return; // The outer App remounts this view for the new controller.
+            if (message.reason !== undefined && message.configurationError === undefined) {
+              store.setInfo(message.info);
+              void refreshSnapshot(true).catch(cause => { if (!cancelled()) onError(`助手状态同步失败：${String(cause)}`); });
+            }
+            return; // Thread/workspace switches and failed saves remount via App.
           case "state":
             {
               observeLifecycle(lifecycleKey(message.state));

@@ -78,7 +78,7 @@ export function settingsCopy(route: SettingsRoute): { title: string; description
     case "memory": return { title: "记忆设置", description: "设置日常聊天中的自动记忆。" };
     case "advanced": return { title: "高级", description: "数据位置、上下文、内置功能与执行诊断。" };
     case "files": return { title: "文件与网页", description: "访问工作区文件、公开网页、搜索和 RSS 来源。" };
-    case "general": return { title: "通用", description: "切换 Serika 的浅色或深色外观。" };
+    case "general": return { title: "通用", description: "切换浅色或深色外观与主对话模型预设。" };
     case "notifications": return { title: "通知与后台", description: "检查系统通知、后台提醒和常驻助手的运行状态。" };
     case "shortcuts": return { title: "快捷键", description: "搜索、发送和显示窗口。" };
     case "about": return { title: "关于", description: "查看实际加载版本，导出或恢复本机数据。" };
@@ -100,7 +100,7 @@ export const SETTINGS_CONNECTION_ROWS = [
 ] as const satisfies readonly { route: SettingsRoute; title: string; description: string }[];
 
 export const SETTINGS_OTHER_ROWS = [
-  { route: "general", title: "通用", description: "切换 Serika 的浅色或深色外观。" },
+  { route: "general", title: "通用", description: "切换浅色或深色外观与主对话模型预设。" },
   { route: "memory", title: "记忆设置", description: "设置日常聊天中的自动记忆。" },
   { route: "notifications", title: "通知与后台", description: "检查系统通知、后台提醒和常驻助手的运行状态。" },
   { route: "shortcuts", title: "快捷键", description: "搜索、发送和显示窗口。" },
