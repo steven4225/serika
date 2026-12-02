@@ -42,7 +42,7 @@ export async function guardedRun({ home, command, protectedRoot = join(userInfo(
     if (!child?.pid) return;
     try { process.kill(-child.pid, signal); } catch (error) { if (error.code !== "ESRCH") throw error; }
   };
-  const watcher = watch(watched, { recursive: true }, (event, filename) => {
+  const watcher = watch(watched, { recursive: before.length > 0 }, (event, filename) => {
     const path = resolve(watched, String(filename ?? ''));
     if (path !== realRoot && !path.startsWith(realRoot + sep)) return;
     pendingChecks.push(metadata(realRoot).then(current => {
@@ -52,7 +52,7 @@ export async function guardedRun({ home, command, protectedRoot = join(userInfo(
     }));
   });
   const preload = new URL('./test-home-guard.mjs', import.meta.url).href;
-  const env = { ...process.env, HOME: isolatedHome, SERIKA_HOME: isolatedHome, RUNLOOM_HOME: isolatedHome,
+  const env = { ...process.env, TMPDIR: canonical(tmpdir()), HOME: isolatedHome, SERIKA_HOME: isolatedHome, RUNLOOM_HOME: isolatedHome,
     SERIKA_TEST_HOME: isolatedHome, SERIKA_TEST_PROTECTED_ROOT: realRoot, SERIKA_TEST_VIOLATIONS: violationFile,
     NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${preload}`.trim() };
   const forward = stop;

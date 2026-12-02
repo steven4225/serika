@@ -149,13 +149,14 @@ else console.log(JSON.stringify({result:{type:'agent_info',agent}}));
         desktopAutonomy: { authorizedDirectory: workspace },
         telegramAutonomy: { authorizedDirectory: workspace, botId: 1, userId: 2, chatId: 3, threadId: "thread" },
         modules: { terminal: { enabled: true }, computer: { enabled: true, executable: process.execPath, allowedBundleIds: ["com.example.Offline"] } } }));
-      let selected: typeof round3Calls[number] = round3Calls[0], step = 0;
+      let selected: typeof round3Calls[number] = round3Calls[0], step = 0, needsDiscovery = false;
       const app = await createRuntimeApp({ directory: join(root, `round3-${source}`, "transcripts"),
         assistant: { dataDirectory: join(root, `round3-${source}`, "data"), threadId: "thread", configPath },
         modelAlias: "scripted", output: new PassThrough(), cwd: root, env: { PATH: bin, HOME: root },
         desktopAutonomyHost: { home: join(root, `round3-${source}`) }, authorizeTelegramAutonomy: () => true,
-        model: new MockLanguageModelV3({ doStream: async () => {
-          const call = step++ - (selected[0].startsWith("herdr_pi_") ? 1 : 0);
+        model: new MockLanguageModelV3({ doStream: async options => {
+          if (step === 0) needsDiscovery = selected[0].startsWith("herdr_pi_") && (options.tools?.some(tool => tool.name === "herdr_pi_discover") ?? false);
+          const call = step++ - (needsDiscovery ? 1 : 0);
           return { stream: simulateReadableStream({ chunks: [{ type: "stream-start" as const, warnings: [] },
             ...(call < 2 ? [{ type: "tool-call" as const, toolCallId: `round3-${call}`, toolName: call < 0 ? "herdr_pi_discover" : selected[0], input: JSON.stringify(call < 0 ? {} : selected[2]) }] : []),
             { type: "finish" as const, finishReason: { unified: call < 2 ? "tool-calls" as const : "stop" as const, raw: undefined }, usage }] }) };

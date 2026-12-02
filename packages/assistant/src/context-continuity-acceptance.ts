@@ -13,7 +13,7 @@ import { createAssistantController } from "./assistant-controller.js";
 import { configureCliModel } from "./model-config.js";
 import { createDemoModel } from "./demo-model.js";
 import type { ExecutionRunRecord, ExecutionToolRecord } from "./execution-record-store.js";
-import type { WorkTask, WorkTaskResult } from "./work-task-store.js";
+import { workTaskPhase, type WorkTask, type WorkTaskResult } from "./work-task-store.js";
 
 export const CONTINUITY_BUDGET = {
   enabled: true, contextWindowTokens: 32768, maxOutputTokens: 4096,
@@ -49,7 +49,8 @@ function taskValue<T>(result: WorkTaskResult<T>): T {
 
 /** Check both directions of ownership, not just a successful chat result. */
 export function verifyContinuityTaskRun(task: WorkTask, receipt: ExecutionRunRecord): void {
-  assert.equal(task.status, "paused", "completed Run must pause, not complete or review this task");
+  assert.equal(task.status, "pending", "completed Run must keep four-state pending storage, not complete this task");
+  assert.equal(workTaskPhase(task), "paused", "completed Run must pause, not complete or review this task");
   assert.equal(task.threadId, receipt.threadId);
   assert.equal(task.runIds.at(-1), receipt.runId);
   assert.equal(receipt.workTaskId, task.id);

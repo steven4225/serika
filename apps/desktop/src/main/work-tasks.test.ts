@@ -173,7 +173,7 @@ describe("work task desktop boundary", () => {
       const delivered = await run(created.value);
       assert.equal(workTaskPhase(delivered), "awaiting_acceptance");
       assert.deepEqual(delivered.acceptance.map(item => item.status), ["passed", "passed", "not_run"]);
-      assert.deepEqual(approved, ["write_file", "read_file", "shell_exec"]);
+      assert.deepEqual(approved, ["write_file", "shell_exec"]);
       await fixture.bridge.shutdown();
       fixture = await open(root, "work-thread", false, scripted([
         { name: "read_file", input: { path: "report.md" } },
