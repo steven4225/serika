@@ -194,7 +194,7 @@ it("validates explicit setting CAS, workspace binding and external config; ignor
     assert.equal((await resolveTuiModuleConfig({ configPath: f.configPath }, { cwd: f.root })).desktopAutonomy, undefined);
     await assert.rejects(undo(), /其他程序修改/);
     config.authorizedDirectories = [{ path: f.workspace, access: "readwrite" }];
-    config.projectDirectory = "./workspace";
+    config.projectDirectory = ".";
     const internal = join(f.workspace, "config.json"); await writeFile(internal, JSON.stringify(config));
     await assert.rejects(resolveTuiModuleConfig({ configPath: internal }, { cwd: f.root }), /outside the workspace/);
   } finally { await rm(f.root, { recursive: true, force: true }); }
