@@ -621,13 +621,17 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
                 {composingTask ? <span className="hint" role="status">{workTasks.draftError ? "任务草稿未保存" : workTasks.draftSaving ? "保存任务草稿…" : workTasks.draftReady ? "任务草稿已保存" : "正在恢复任务草稿…"}</span> : null}
                 <span className="serika-model-name" title="当前配置的模型；不代表本轮已联网验证">{info?.modelId ?? info?.modelAlias ?? "连接中"}</span>
                 {!initializing && state.kind !== "idle" ? <Button type="button" variant="outline" size="icon" className="serika-stop-button" aria-label={state.kind === "compacting" ? "停止上下文压缩" : state.kind === "running" && state.phase === "consolidation" ? "停止记忆整理" : "停止本轮"} title={state.kind === "compacting" ? "停止上下文压缩" : state.kind === "running" && state.phase === "consolidation" ? "停止记忆整理" : "停止本轮；已执行的操作不会撤回"} onClick={() => void window.runloom.cancel().catch(() => setError("取消结果未收到，请核对当前状态。"))}><Square size={12} /></Button> : null}
-                <Button type="button" size={(creatingTask || composingTask) && !steering ? "default" : "icon"} className={`send-button${(creatingTask || composingTask) && !steering ? " task-send" : ""}`}
+                {composerReady ? <Button type="button" size={(creatingTask || composingTask) && !steering ? "default" : "icon"} className={`send-button${(creatingTask || composingTask) && !steering ? " task-send" : ""}`}
                   aria-label={creatingTask ? "创建并开始" : composingTask && !steering ? composerTask && workTaskPhase(composerTask) === "ready" ? "开始任务" : "继续此任务" : "发送消息"}
-                  title={!composerReady ? (approval && !steering ? "请先处理上方确认" : "当前处理中，结束后可发送") : steering ? "发送到当前这轮，等待正在执行的步骤结束后处理" : composingTask ? "显式开始下一次任务处理；工具仍需确认" : "发送（Enter）· 换行（Shift + Enter）"}
+                  title={steering ? "发送到当前这轮，等待正在执行的步骤结束后处理" : composingTask ? "显式开始下一次任务处理；工具仍需确认" : "发送（Enter）· 换行（Shift + Enter）"}
                   disabled={!composerReady || sending || switchingThread || !info || (steering ? !composerText.trim() : composingTask ? workTasks.locked || !composerTask || !taskActions(composerTask).run : !input.trim() && !attachments.length)}
                   onClick={() => { followConversation.current = true; void submit(); }}>
                   {creatingTask ? "创建并开始" : composingTask && !steering ? composerTask && workTaskPhase(composerTask) === "ready" ? "开始任务" : "继续此任务" : <ArrowUp size={18} />}
-                </Button>
+                </Button> : <Button type="button" size="icon" className="send-button" disabled
+                  aria-label="暂时不可发送"
+                  title={approval && !steering ? "请先处理上方确认" : "当前处理中，结束后可发送"}>
+                  <ArrowUp size={18} />
+                </Button>}
               </>}
           />
         </div>
