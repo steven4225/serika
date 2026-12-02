@@ -50,7 +50,7 @@ Electron 前端通过 `createRuntimeApp` + `createAssistantController` 接入后
    ```sh
    pnpm install --frozen-lockfile
    pnpm typecheck
-   pnpm test
+   SERIKA_TEST_HOME="$(mktemp -d)" pnpm test
    pnpm build
    ```
 
@@ -186,7 +186,7 @@ macOS 的 `pnpm desktop:daily` 使用 `apps/desktop/dist/local-<Electron版本>/
 
 ```sh
 cd /Users/a1-6/Code/agents/aisdk-agent-framework
-pnpm desktop:check
+SERIKA_TEST_HOME="$(mktemp -d)" pnpm desktop:check
 pnpm desktop:dev
 ```
 

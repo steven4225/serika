@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { PassThrough } from "node:stream";
@@ -166,23 +166,25 @@ it("completion checks reject unknown/foreign receipts, human-only contracts and 
   assert.equal(await check({ ...input, context: {} }), undefined);
 });
 
-for (const scenario of ["correct", "changed before review", "deleted before review", "readback", "deny", "exhaust", "manual", "chat"] as const) {
+for (const scenario of ["correct", "changed before review", "deleted before review", "readback", "dot-prefixed readback", "deny", "exhaust", "manual", "chat"] as const) {
   it(`WorkTask finish check: ${scenario}`, { timeout: 20_000 }, async () => {
-    const root = await mkdtemp(join(tmpdir(), "runloom-finish-check-"));
+    const root = await realpath(await mkdtemp(join(tmpdir(), "runloom-finish-check-")));
     const workspace = join(root, "workspace");
     await mkdir(workspace);
     await writeFile(join(root, "config.json"), JSON.stringify({ version: 2, authorizedDirectories: [{ path: workspace, access: "readwrite" }],
       modules: { "read-file": { enabled: true } }, run: { maxSteps: 5 } }));
+    const readback = scenario === "readback" || scenario === "dot-prefixed readback";
+    const requestedPath = scenario === "dot-prefixed readback" ? "./report.md" : "plan.md";
     const correctedDelivery = scenario === "correct" || scenario === "changed before review" || scenario === "deleted before review";
     let calls = 0;
     const model = new MockLanguageModelV3({ doStream: async () => {
       calls++;
-      const write = correctedDelivery && calls === 2 || (scenario === "deny" || scenario === "readback") && calls === 1;
-      const read = scenario === "readback" && calls === 3;
+      const write = correctedDelivery && calls === 2 || (scenario === "deny" || readback) && calls === 1;
+      const read = readback && calls === 3;
       return { stream: simulateReadableStream({ chunks: [
         { type: "stream-start" as const, warnings: [] },
         ...(write || read ? [{ type: "tool-call" as const, toolCallId: read ? "readback" : "write", toolName: read ? "read_file" : "write_file",
-          input: JSON.stringify(read ? { path: "plan.md" } : { path: "plan.md", content: "verified output\n" }) }] : [
+          input: JSON.stringify(read ? { path: requestedPath } : { path: requestedPath, content: "verified output\n" }) }] : [
           { type: "text-start" as const, id: "text" }, { type: "text-delta" as const, id: "text", delta: "Done" }, { type: "text-end" as const, id: "text" },
         ]),
         { type: "finish" as const, finishReason: { unified: write || read ? "tool-calls" as const : "stop" as const, raw: undefined },
@@ -202,8 +204,8 @@ for (const scenario of ["correct", "changed before review", "deleted before revi
         }
         if (event.type === "run-event" && event.event.type === "run.completion.checked") checks.push(event.event.data.decision);
       });
-      const created = await controller.workTasks.create({ goal: "Write plan.md", acceptance: [
-        { id: "file", description: "file", required: true, method: "automatic", verification: { kind: "artifact_exists", path: "plan.md", ...(scenario === "readback" ? { requireReadback: true } : {}) } },
+      const created = await controller.workTasks.create({ goal: `Write ${requestedPath}`, acceptance: [
+        { id: "file", description: "file", required: true, method: "automatic", verification: { kind: "artifact_exists", path: requestedPath, ...(readback ? { requireReadback: true } : {}) } },
         { id: "quality", description: "quality", required: true, method: "human", verification: { kind: "human" } },
       ] });
       assert.ok(created.ok);
@@ -219,14 +221,14 @@ for (const scenario of ["correct", "changed before review", "deleted before revi
       const task = await controller.workTasks.get(created.value.id); assert.ok(task.ok);
       assert.equal(task.value.runIds.length, scenario === "chat" ? 0 : 1);
       assert.equal(task.value.acceptance[1]!.status, "not_run");
-      if (correctedDelivery || scenario === "readback") {
-        assert.equal(calls, scenario === "readback" ? 4 : 3); assert.equal(approvals.size, scenario === "readback" ? 2 : 1);
-        assert.deepEqual(checks, ["continue", "stop"]);
+      if (correctedDelivery || readback) {
         assert.deepEqual(result.completion, { reason: "delivered", corrections: 1 });
+        assert.equal(calls, readback ? 4 : 3); assert.equal(approvals.size, readback ? 2 : 1);
+        assert.deepEqual(checks, ["continue", "stop"]);
         assert.equal(workTaskPhase(task.value), "awaiting_acceptance");
         assert.equal(task.value.acceptance[0]!.status, "passed");
-        assert.equal(await readFile(join(workspace, "plan.md"), "utf8"), "verified output\n");
-        const artifact = join(workspace, "plan.md");
+        assert.equal(await readFile(join(workspace, requestedPath), "utf8"), "verified output\n");
+        const artifact = join(workspace, requestedPath);
         if (scenario === "changed before review") await writeFile(artifact, "modified output\n");
         if (scenario === "deleted before review") await rm(artifact);
         const finalized = await controller.workTasks.recordHumanAcceptance({
@@ -246,13 +248,13 @@ for (const scenario of ["correct", "changed before review", "deleted before revi
         const persisted = await freshStore.get(task.value.id);
         assert.ok(persisted.ok);
         assert.deepEqual(persisted.value, finalized.value);
-        assert.equal(calls, scenario === "readback" ? 4 : 3);
+        assert.equal(calls, readback ? 4 : 3);
       } else if (scenario === "deny") {
         assert.equal(calls, 2); assert.equal(approvals.size, 1);
         assert.deepEqual(result.completion, { reason: "needs_confirmation", corrections: 0 });
         assert.deepEqual(checks, ["stop"]);
         assert.equal(workTaskPhase(task.value), "paused");
-        await assert.rejects(readFile(join(workspace, "plan.md")), { code: "ENOENT" });
+        await assert.rejects(readFile(join(workspace, requestedPath)), { code: "ENOENT" });
       } else if (scenario === "exhaust") {
         assert.equal(calls, 3); assert.equal(approvals.size, 0);
         assert.deepEqual(result.completion, { reason: "budget_exhausted", corrections: 2 });
@@ -261,7 +263,18 @@ for (const scenario of ["correct", "changed before review", "deleted before revi
         assert.equal(calls, 1); assert.deepEqual(checks, []); assert.equal(result.completion, undefined);
       }
       const reopened = new ExecutionRecordStore(join(root, "transcripts"));
-      assert.deepEqual((await reopened.getRun("thread", result.runId))?.completion, result.completion);
+      const receipt = await reopened.getRun("thread", result.runId);
+      assert.deepEqual(receipt?.completion, result.completion);
+      if (scenario === "dot-prefixed readback") {
+        assert.ok(receipt);
+        const write = receipt.tools.find(tool => tool.toolName === "write_file");
+        const read = receipt.tools.find(tool => tool.toolName === "read_file");
+        assert.ok(write && read);
+        assert.equal(JSON.parse(write.inputPreview).path, "./report.md");
+        assert.equal(write.fileWrite?.path, "report.md");
+        assert.equal(read.fileRead?.path, "report.md");
+        assert.equal(read.fileRead?.sha256, write.fileWrite?.sha256);
+      }
       if (scenario === "correct") {
         const file = join(root, "transcripts/execution-records.json");
         const original = await readFile(file, "utf8");

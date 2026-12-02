@@ -26,7 +26,7 @@ jobs:
           cache: true
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
-      - run: pnpm test
+      - run: SERIKA_TEST_HOME="$(mktemp -d)" pnpm test
       - run: pnpm build
 
   runtime-minimum:
@@ -68,4 +68,4 @@ jobs:
         with:
           cache: true
       - run: pnpm install --frozen-lockfile
-      - run: pnpm desktop:check
+      - run: SERIKA_TEST_HOME="$(mktemp -d)" pnpm desktop:check

@@ -17,6 +17,12 @@ import { TelegramDirectoryAuthorization } from "./telegram-directory-authorizati
 type Host = Pick<DesktopRuntime, "channelTelegramAutonomyEnabled" | "channelSubscribe" | "channelSnapshot" | "channelCreateThread" | "channelRun" | "channelReceipt" | "channelScheduledTask" | "channelRecurringTask" | "channelScheduledTasks" | "current" | "setAuthorizedDirectories">;
 const isControlDelivery = (key: string) => /^(?:approval|selection|directory|proposal|review):/.test(key);
 function code() { return randomBytes(5).toString("hex").toUpperCase(); }
+function approvalPreview(value: PendingApproval): string {
+  if (!value.preview) return JSON.stringify(value.input);
+  return value.toolName === "work_task_create"
+    ? value.preview.replace(/\n允许保存这条尚未开始的任务？ \[y\/n\]$/, "")
+    : value.preview;
+}
 function approvalHash(value: PendingApproval) {
   // Preview is asynchronous presentation, not authority; hash the actual operation.
   return createHash("sha256").update(JSON.stringify([value.approvalId, value.toolCallId, value.toolName, value.input, value.herdr ?? null])).digest("hex");
@@ -537,7 +543,8 @@ export class TelegramGateway {
       if (text === "/details") {
         const running = this.#ownedRunning();
         return reject(running?.current.snapshot.pendingApproval
-          ? telegramBoundedText(running.current.snapshot.pendingApproval.preview || JSON.stringify(running.current.snapshot.pendingApproval.input), 8000)
+          ? telegramBoundedText(approvalPreview(running.current.snapshot.pendingApproval), 8000,
+            "\n[仅显示部分确认内容，请在桌面待确认卡查看完整内容。]")
           : "当前没有属于 Telegram 的待确认操作。");
       }
       const approval = /^(允许|拒绝)[\s:：]*([A-F0-9]{10})$/i.exec(text);
@@ -730,8 +737,8 @@ export class TelegramGateway {
     await this.#discardStaleApprovals();
     const wait = userWaitLabel({ toolName: current.toolName });
     return this.#reply(`approval:${current.approvalId}:${permit.code}`, permit.chatId,
-      [wait, telegramApprovalText(current.toolName, (current.preview || JSON.stringify(current.input)).slice(0, 2500), permit.code, current.input, new Date(this.now()))].filter(Boolean).join("\n"),
-      { inline_keyboard: [[{ text: ["task_create", "task_repeat_create"].includes(current.toolName) ? "确认保存" : "允许", callback_data: `allow:${permit.code}` },
+      [wait, telegramApprovalText(current.toolName, approvalPreview(current), permit.code, current.input, new Date(this.now()))].filter(Boolean).join("\n"),
+      { inline_keyboard: [[{ text: ["task_create", "task_repeat_create", "work_task_create"].includes(current.toolName) ? "确认保存" : "允许", callback_data: `allow:${permit.code}` },
         { text: "取消", callback_data: `deny:${permit.code}` }]] });
   }
   async #finish(source: TelegramInbound, text?: string) {

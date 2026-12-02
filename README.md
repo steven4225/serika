@@ -9,7 +9,7 @@
 ```sh
 pnpm install --frozen-lockfile
 pnpm typecheck
-pnpm test
+SERIKA_TEST_HOME="$(mktemp -d)" pnpm test
 pnpm build
 ```
 
@@ -86,7 +86,7 @@ RUNLOOM_MODEL=deepseek node --env-file=.env apps/cli/dist/index.js --tui /absolu
 
 ```bash
 pnpm typecheck
-pnpm test
+SERIKA_TEST_HOME="$(mktemp -d)" pnpm test
 pnpm demo
 pnpm tui
 ```
