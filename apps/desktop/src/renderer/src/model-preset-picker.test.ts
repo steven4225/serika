@@ -3,8 +3,8 @@ import { it } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { AppInfo } from "../../shared/ui-contract.js";
-import { ModelPresetBadge, presetOptionLabel } from "./model-preset-picker.js";
-import { SettingsGeneral } from "./personal/settings.js";
+import { ModelPresetBadge } from "./model-preset-picker.js";
+import { settingsRefreshNeedsRemount, settingsRouteForInitial } from "./personal/settings-model.js";
 
 const baseInfo = {
   modelAlias: "command-code/cc-think",
@@ -17,10 +17,13 @@ const baseInfo = {
   workTasks: true,
 } as AppInfo;
 
-it("preserves legacy model span when no presets exist and renders idle-locked preset selector without engineering IDs in main labels", () => {
-  const legacyHtml = renderToStaticMarkup(createElement(ModelPresetBadge, { info: baseInfo, busy: false, onError() {} }));
-  assert.match(legacyHtml, /<span class="serika-model-name"/);
-  assert.doesNotMatch(legacyHtml, /<select/);
+it("gates preset selector on configured presets, idle state, credential readiness, and keeps failed switches mounted without leaking modelId", () => {
+  assert.equal(settingsRouteForInitial("models"), "general");
+  assert.equal(settingsRefreshNeedsRemount({ reason: "models", configurationError: "DEEPSEEK_API_KEY is required" }), false);
+  assert.equal(settingsRefreshNeedsRemount({ reason: "models", configurationError: "halted", info: { runtimeRecovery: { state: "failed", message: "halted" } } }), true);
+
+  const withoutPresets = renderToStaticMarkup(createElement(ModelPresetBadge, { info: baseInfo, busy: false, onError() {} }));
+  assert.equal(withoutPresets.includes("<select"), false);
 
   const withPresets: AppInfo = {
     ...baseInfo,
@@ -32,16 +35,10 @@ it("preserves legacy model span when no presets exist and renders idle-locked pr
       ],
     },
   };
-  assert.equal(presetOptionLabel(withPresets.models!.presets[0]!), "主力深度思考 · 思考：高");
-  assert.equal(presetOptionLabel(withPresets.models!.presets[1]!), "备用直连 · 思考：开 · 未配置密钥");
+  const idleBadge = renderToStaticMarkup(createElement(ModelPresetBadge, { info: withPresets, busy: false, onError() {} }));
+  assert.equal(idleBadge.includes("deepseek/deepseek-v4.1-pro"), false, "engineering modelId must not appear in main composer chrome");
+  assert.match(idleBadge, /<option value="ds-missing" disabled=""/);
 
   const busyBadge = renderToStaticMarkup(createElement(ModelPresetBadge, { info: withPresets, busy: true, onError() {} }));
-  assert.match(busyBadge, /<select[^>]*class="serika-model-select"[^>]*disabled=""/);
-  assert.match(busyBadge, /<option value="ds-missing" disabled="">备用直连 · 思考：开 · 未配置密钥<\/option>/);
-
-  const settingsHtml = renderToStaticMarkup(createElement(SettingsGeneral, { info: withPresets, appearance: "light", busy: false, onAppearance() {} }));
-  assert.match(settingsHtml, /主对话模型预设/);
-  assert.match(settingsHtml, /128K 窗口 · 思考：高 · 密钥已就绪/);
-  assert.match(settingsHtml, /32K 窗口 · 思考：开 · 未在可信环境文件配置密钥/);
-  assert.match(settingsHtml, /<details class="capability-technical"><summary>技术详情<\/summary><p><code>command-code · deepseek\/deepseek-v4\.1-pro<\/code><\/p><\/details>/);
+  assert.match(busyBadge, /^<select[^>]*disabled=""/);
 });

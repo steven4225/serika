@@ -386,14 +386,16 @@ it("create-task opens a distinct Thread with persistent creation intent before i
   } finally { await host.shutdown(); await rm(root, { recursive: true, force: true }); }
 });
 
-it("switches model presets only while idle, scales 32K vs 128K context budgets, enforces CAS, and rolls back when API keys are missing", async () => {
+it("switches model presets only while idle, preserves Thread history and drafts, scales 32K vs 128K context budgets, enforces CAS, and rolls back when API keys are missing", async () => {
   const root = await mkdtemp(join(tmpdir(), "serika-desktop-model-switch-"));
   const workspace = join(root, "workspace"), configPath = join(root, "config.json");
+  const { ConversationDraftStore } = await import("./conversation-draft-store.js");
+  const drafts = new ConversationDraftStore(join(root, "profile", "desktop"));
   await mkdir(workspace);
   await writeFile(configPath, JSON.stringify({
     version: 2,
     authorizedDirectories: [{ path: workspace, access: "readwrite" }],
-    modules: { memory: { enabled: false }, shell: { enabled: false } },
+    modules: { memory: { enabled: false }, shell: { enabled: true } },
     contextCompaction: defaultContextBudget(),
     models: {
       activePreset: "cc-32k",
@@ -404,20 +406,24 @@ it("switches model presets only while idle, scales 32K vs 128K context budgets, 
       ],
     },
   }));
-  let holdStream: (() => void) | undefined;
+  let askShell = false;
+  const events: MainToRenderer[] = [];
   const host = await DesktopRuntime.create({
     applicationHome: join(root, "profile"), cwd: root,
     env: { RUNLOOM_CONFIG: configPath, COMMAND_CODE_API_KEY: "secret-cc-token" },
     modelAlias: "mock", model: new MockLanguageModelV3({ doStream: async () => response() }),
     modelFetch: async () => {
-      if (holdStream) await new Promise<void>(resolve => { holdStream = resolve; });
+      const delta = askShell
+        ? { role: "assistant", reasoning_content: "need shell", tool_calls: [{ index: 0, id: "sh-1", type: "function", function: { name: "shell_exec", arguments: '{"command":"echo hi"}' } }] }
+        : { role: "assistant", reasoning_content: "thinking", content: "好" };
       const chunks = [
-        { id: "c1", choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "thinking", content: "好" }, finish_reason: null }] },
-        { id: "c1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } },
+        { id: "c1", choices: [{ index: 0, delta, finish_reason: null }] },
+        { id: "c1", choices: [{ index: 0, delta: {}, finish_reason: askShell ? "tool_calls" : "stop" }], usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } },
       ];
+      askShell = false;
       return new Response(chunks.map(c => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
     },
-    send() {},
+    send: event => { events.push(event); },
   });
   try {
     const initial = host.info();
@@ -425,6 +431,9 @@ it("switches model presets only while idle, scales 32K vs 128K context budgets, 
     assert.equal(initial.models?.activePreset, "cc-32k");
     assert.equal(initial.thinking, "on");
     assert.deepEqual(initial.models?.presets.map(p => [p.id, p.credential]), [["cc-32k", "present"], ["cc-128k", "present"], ["ds-missing", "missing"]]);
+    assert.equal((await host.current.run("保留切换前的对话", { memoryConsolidation: "exclude" })).ok, true);
+    await idle(host);
+    await drafts.saveDraft(initial, { text: "未发送的草稿", excludeFromMemory: false });
     const diag32k = await host.current.getContextDiagnostics();
     assert.equal(diag32k.ok && diag32k.value.budget.contextWindowTokens, 32_768);
     assert.equal(diag32k.ok && contextInputBudget(diag32k.value.budget), 26_624);
@@ -432,6 +441,9 @@ it("switches model presets only while idle, scales 32K vs 128K context budgets, 
     await host.setModelPreset({ presetId: "cc-128k", expectedPresetId: "cc-32k" });
     assert.equal(host.info().models?.activePreset, "cc-128k");
     assert.equal(host.info().thinking, "high");
+    assert.equal(host.info().threadId, initial.threadId);
+    assert.equal((await drafts.load(host.info())).draft.text, "未发送的草稿");
+    assert.ok((await host.current.history()).some(m => m.role === "user" && m.parts.some(p => p.type === "text" && p.text === "保留切换前的对话")));
     const diag128k = await host.current.getContextDiagnostics();
     assert.equal(diag128k.ok && diag128k.value.budget.contextWindowTokens, 128_000);
     assert.equal(diag128k.ok && contextInputBudget(diag128k.value.budget), 91_136);
@@ -440,11 +452,15 @@ it("switches model presets only while idle, scales 32K vs 128K context budgets, 
     await assert.rejects(host.setModelPreset({ presetId: "ds-missing", expectedPresetId: "cc-128k" }), /DEEPSEEK_API_KEY is required/);
     assert.equal(host.info().models?.activePreset, "cc-128k");
     assert.equal(JSON.parse(await readFile(configPath, "utf8")).models.activePreset, "cc-128k");
+    assert.ok(events.some(e => e.type === "identity-changed" && e.reason === "models" && e.configurationError?.includes("DEEPSEEK_API_KEY")));
 
-    holdStream = () => {};
-    assert.equal((await host.current.run("测试运行中锁定", { memoryConsolidation: "exclude" })).ok, true);
+    askShell = true;
+    assert.equal((await host.current.run("测试审批等待中锁定", { memoryConsolidation: "exclude" })).ok, true);
+    const waitDeadline = Date.now() + 5_000;
+    while (!host.current.snapshot().pendingApproval && Date.now() < waitDeadline) await new Promise(r => setTimeout(r, 10));
+    assert.ok(host.current.snapshot().pendingApproval, "must block preset switches while awaiting tool approval");
     await assert.rejects(host.setModelPreset({ presetId: "cc-32k", expectedPresetId: "cc-128k" }), /等待当前执行/);
-    holdStream?.(); holdStream = undefined;
+    await host.current.confirm({ approvalId: host.current.snapshot().pendingApproval!.approvalId, decision: "deny" });
     await idle(host);
-  } finally { holdStream?.(); await host.shutdown(); await rm(root, { recursive: true, force: true }); }
+  } finally { await host.shutdown(); await rm(root, { recursive: true, force: true }); }
 });

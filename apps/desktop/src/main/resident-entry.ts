@@ -6,6 +6,7 @@ import { createDemoModel } from "@serika/assistant";
 import { resolveAssistantModel } from "@serika/assistant";
 import { resolveTuiModuleConfig } from "@serika/assistant";
 import { DesktopRuntime } from "./desktop-runtime.js";
+import { isDesktopTestMock } from "./desktop-config.js";
 import { createTelegramApi } from "./telegram-api.js";
 import { TelegramStore } from "./telegram-store.js";
 import { TelegramGateway } from "./telegram-gateway.js";
@@ -27,8 +28,7 @@ async function main() {
   process.chdir(startup.cwd);
   const config = await resolveTuiModuleConfig({ dataDirectory: join(startup.applicationHome, "data"), configPath: startup.env.RUNLOOM_CONFIG! }, { cwd: startup.cwd });
   if (!config.configPath) throw new Error("常驻助手需要固定工作区与配置");
-  const desktopTestMock = process.env.RUNLOOM_DESKTOP_TEST === "1" && !process.env.RUNLOOM_MODEL;
-  const { modelAlias, model, modelId } = resolveAssistantModel(createDemoModel, process.env, { ...(config.models ? { models: config.models } : {}), useMock: desktopTestMock });
+  const { modelAlias, model, modelId } = resolveAssistantModel(createDemoModel, process.env, { ...(config.models ? { models: config.models } : {}), useMock: isDesktopTestMock(process.env) });
   const worker = (workspace: string, configPath?: string) => createDesktopRssWorker({ applicationHome: startup.applicationHome, workspace, ...(configPath ? { configPath } : {}), home: homedir(), env: process.env,
     workerEntry: fileURLToPath(import.meta.resolve("@serika/assistant/task-worker-entry")), todoist: !!process.env.TODOIST_API_TOKEN?.trim() });
   const server = await startResidentServer({ paths: { directory: dirname(identityPath), token: join(dirname(identityPath), "auth-token"), socket },

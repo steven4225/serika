@@ -9,7 +9,7 @@ import type { LanguageModel } from "ai";
 import { createRuntimeApp, type TaskAutomationHost } from "@serika/assistant";
 import { createAssistantController } from "@serika/assistant";
 import { inspectModelPresets, resolveAssistantModel, resolveTuiModuleConfig } from "@serika/assistant";
-import { enableDesktopMemory, resolveDesktopConfig } from "./desktop-config.js";
+import { enableDesktopMemory, isDesktopTestMock, resolveDesktopConfig } from "./desktop-config.js";
 import { createDesktopThread, listDesktopThreads, resolveDesktopIdentity, selectDesktopThread, type DesktopIdentityResolution } from "./desktop-identity.js";
 import { inspectThread } from "./thread-history.js";
 import { RuntimeBridge, TeeOutput, type Send } from "./runtime-bridge.js";
@@ -155,7 +155,7 @@ export class DesktopRuntime {
   async #make(identity: DesktopIdentityResolution): Promise<RuntimeBridge> {
     const config = await resolveTuiModuleConfig({ dataDirectory: join(this.#options.applicationHome, "data"), configPath: identity.configPath }, { cwd: this.#options.cwd });
     if (config.workspaceRoot !== identity.workspaceRoot) throw new Error("配置工作区已变化，请恢复原工作区配置后重新连接；不会混入其他工作区");
-    const useMock = this.#options.env.RUNLOOM_MODEL === "mock" || (this.#options.env.RUNLOOM_DESKTOP_TEST === "1" && !this.#options.env.RUNLOOM_MODEL);
+    const useMock = isDesktopTestMock(this.#options.env);
     const selectedModel = config.models !== undefined && !useMock && (config.models.activePreset != null || this.#options.env.RUNLOOM_MODEL !== undefined)
       ? resolveAssistantModel(() => this.#options.model, this.#options.env, {
           models: config.models,
@@ -247,7 +247,7 @@ export class DesktopRuntime {
     } finally { this.#changing = false; }
   }
 
-  async #replace(select: () => Promise<DesktopIdentityResolution>, reuseUnchanged = false, settings?: { rollback: () => Promise<void>; reason?: "modules" | "context" | "directories" }, activate?: () => Promise<void>): Promise<void> {
+  async #replace(select: () => Promise<DesktopIdentityResolution>, reuseUnchanged = false, settings?: { rollback: () => Promise<void>; reason?: "modules" | "context" | "directories" | "models" }, activate?: () => Promise<void>): Promise<void> {
     this.#assertIdle();
     this.#changing = true;
     this.#options.send({ type: "state", state: { kind: "command", name: "thread-switch" } });
@@ -301,6 +301,7 @@ export class DesktopRuntime {
         throw error;
       } finally {
         this.#changing = false;
+        if (this.#available) this.#options.send({ type: "state", state: this.#bridge.snapshot().state });
         this.#options.send({ type: "identity-changed", info: this.info(), ...(settings ? { reason: settings.reason ?? "modules", ...(configurationError ? { configurationError } : {}) } : {}) });
       }
     })();
@@ -359,13 +360,11 @@ export class DesktopRuntime {
     if (input.id === "pomodoro" && !input.enabled) this.#pomodoroService.cancel();
   }
   async setModelPreset(input: ModelPresetSelectionInput) {
-    if (!this.#available) throw new Error(this.#recoveryError ?? "助手连接未恢复，请重新连接");
-    if (this.#changing || this.#bridge.snapshot().state.kind !== "idle") throw new Error("请先等待当前执行或整理结束，再切换模型");
     let undo: (() => Promise<void>) | undefined;
     await this.#replace(async () => {
       undo = await changeModelPresetSetting(this.#identity.configPath, input, { cwd: this.#options.cwd, dataDirectory: join(this.#options.applicationHome, "data") });
       return this.#identity;
-    }, false, { rollback: async () => { await undo?.(); } });
+    }, false, { reason: "models", rollback: async () => { await undo?.(); } });
   }
   #computerConnection() { return new ComputerConnection({ configPath: this.#identity.configPath, cwd: this.#options.cwd, env: this.#options.env, directory: this.current.info().projectDirectory, dataDirectory: join(this.#options.applicationHome, "data") }); }
   getComputerConnection() { return this.#computerConnection().view(); }

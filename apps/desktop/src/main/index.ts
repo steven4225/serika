@@ -4,11 +4,11 @@ import { createDesktopSmokeModel } from "./smoke-model.js";
 import { resolveApplicationHome, assertExperimentalDataPaths } from "@serika/assistant";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { userDataPathFromEnv } from "./user-data-path.js";
 import { app, BrowserWindow, ipcMain, Notification, shell, dialog } from "electron";
-import { createDemoModel } from "@serika/assistant";
-import { resolveAssistantModel, inspectCliModelConfig } from "@serika/assistant";
+import { createDemoModel, readTuiModuleConfig, resolveAssistantModel } from "@serika/assistant";
+import { isDesktopTestMock } from "./desktop-config.js";
 import { IPC, type MainToRenderer } from "../shared/ui-contract.js";
 import { moduleNotificationCopy } from "../shared/human-title.js";
 import { RuntimeOwnership } from "./runtime-ownership.js";
@@ -172,15 +172,20 @@ async function main(): Promise<void> {
   try {
     await loadDesktopEnvironment();
     await configureBundledNotifications({ resourcesPath: process.resourcesPath, desktopRoot: join(here, "../.."), packaged: app.isPackaged, env: process.env });
-    const desktopTestMock = process.env.RUNLOOM_DESKTOP_TEST === "1" && !process.env.RUNLOOM_MODEL;
-    const { modelAlias, model } = resolveAssistantModel(process.env.RUNLOOM_DESKTOP_TEST === "1" ? createDesktopSmokeModel : createDemoModel, process.env, { useMock: desktopTestMock });
+    const initialConfigPath = resolve(process.cwd(), process.env.RUNLOOM_CONFIG?.trim() || join(applicationHome, "config.json"));
+    const initialConfig = await readTuiModuleConfig(initialConfigPath).catch(() => undefined);
+    const { modelAlias, model, modelId } = resolveAssistantModel(
+      process.env.RUNLOOM_DESKTOP_TEST === "1" ? createDesktopSmokeModel : createDemoModel,
+      process.env,
+      { ...(initialConfig?.models ? { models: initialConfig.models } : {}), useMock: isDesktopTestMock(process.env) },
+    );
     const taskWorkerFor = (workspace: string, configPath?: string) => createDesktopRssWorker({ applicationHome: host?.applicationHome ?? applicationHome, workspace, ...(configPath ? { configPath } : {}), home: app.getPath("home"), env: process.env,
       workerEntry: fileURLToPath(import.meta.resolve("@serika/assistant/task-worker-entry")),
       todoist: !!process.env.TODOIST_API_TOKEN?.trim() });
     host = await RuntimeOwnership.create({
       env: process.env, applicationHome, cwd: process.cwd(),
       home: app.getPath("home"), hostEntry: join(here, "resident-entry.js"),
-      modelAlias, model, modelId: inspectCliModelConfig(process.env, undefined, { useMock: desktopTestMock }).modelId, send,
+      modelAlias, model, modelId, send,
       taskAutomation: { status: (workspace, configPath) => taskWorkerFor(workspace, configPath).automationStatus(), enable: (workspace, configPath) => taskWorkerFor(workspace, configPath).enableArrangement() },
     });
     frontmostHint = installDesktopFrontmostHint(window, () => join(host.applicationHome, "data"));

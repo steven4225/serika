@@ -120,12 +120,10 @@ export async function changeModelPresetSetting(
   input: ModelPresetSelectionInput,
   options: { cwd: string; dataDirectory?: string },
 ): Promise<() => Promise<void>> {
-  const validId = (value: unknown): value is string | null =>
-    value === null || (typeof value === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(value));
   if (
     !input || typeof input !== "object" || Array.isArray(input) ||
     Object.keys(input).some(key => !["presetId", "expectedPresetId"].includes(key)) ||
-    !validId(input.presetId) ||
+    typeof input.presetId !== "string" || input.presetId.trim().length === 0 ||
     !(input.expectedPresetId === null || typeof input.expectedPresetId === "string")
   ) {
     throw new Error("模型预设参数无效");
@@ -140,7 +138,7 @@ export async function changeModelPresetSetting(
     if (actualPresetId !== input.expectedPresetId) {
       throw new Error("模型预设已变化，请刷新后再切换");
     }
-    if (input.presetId !== null && !current.models.presets.some(item => item.id === input.presetId)) {
+    if (!current.models.presets.some(item => item.id === input.presetId)) {
       throw new Error("未找到所选模型预设");
     }
     const config = JSON.parse(text!);

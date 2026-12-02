@@ -46,10 +46,11 @@ export function modulesForSettingsRoute<Module extends { id: string }>(route: Se
   return (modules ?? []).filter(module => settingsRouteForModule(module.id) === route);
 }
 
-export function settingsRouteForInitial(initial: false | "modules" | "context" | "directories"): SettingsRoute {
+export function settingsRouteForInitial(initial: false | "modules" | "context" | "directories" | "models"): SettingsRoute {
   if (initial === "context") return "context";
   if (initial === "directories") return "files";
   if (initial === "modules") return "advanced";
+  if (initial === "models") return "general";
   return "home";
 }
 
@@ -58,7 +59,8 @@ export function settingsRouteForInitial(initial: false | "modules" | "context" |
  * cleanly must not: remounting drops unsaved drafts on every page and lands the
  * user on whichever category the change's reason maps to.
  */
-export function settingsRefreshNeedsRemount(message: { reason?: string; configurationError?: string }): boolean {
+export function settingsRefreshNeedsRemount(message: { reason?: string; configurationError?: string; info?: { runtimeRecovery?: unknown } }): boolean {
+  if (message.reason === "models" && !message.info?.runtimeRecovery) return false;
   return message.reason === undefined || message.configurationError !== undefined;
 }
 

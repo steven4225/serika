@@ -85,7 +85,7 @@ import "./personal/conversation.css";
 export function App({ initialLayout }: { initialLayout?: DesktopLayout } = {}) {
   const layout = initialLayout ?? desktopLayout(window.location.search);
   const [identityGeneration, setIdentityGeneration] = useState(0);
-  const [initialSettings, setInitialSettings] = useState<false | "modules" | "context" | "directories">(false);
+  const [initialSettings, setInitialSettings] = useState<false | "modules" | "context" | "directories" | "models">(false);
   const [initialSettingsError, setInitialSettingsError] = useState<string | null>(null);
   const drafts = useRef(new Map<string, ConversationDraft>());
   const [appearance, setAppearance] = useState<"dark" | "light">(() => localStorage.getItem("serika:personal-appearance") === "dark" ? "dark" : "light");
@@ -105,7 +105,7 @@ export function App({ initialLayout }: { initialLayout?: DesktopLayout } = {}) {
   return <div className={`serika-personal-shell personal-theme-${appearance}`}><DesktopWindowFrame title="Serika" isDesktop={true} isMacDesktop={document.documentElement.dataset.nativeWindowControls === "macos"}>{page}</DesktopWindowFrame></div>;
 }
 
-function AssistantPage({ drafts, layout, initialSettings = false, initialSettingsError = null, appearance, onAppearance }: { drafts: Map<string, ConversationDraft>; layout: DesktopLayout; initialSettings?: false | "modules" | "context" | "directories"; initialSettingsError?: string | null; appearance: "dark" | "light"; onAppearance: () => void }) {
+function AssistantPage({ drafts, layout, initialSettings = false, initialSettingsError = null, appearance, onAppearance }: { drafts: Map<string, ConversationDraft>; layout: DesktopLayout; initialSettings?: false | "modules" | "context" | "directories" | "models"; initialSettingsError?: string | null; appearance: "dark" | "light"; onAppearance: () => void }) {
   const [runtime] = useState(() => createRuntimeStore({ bridge: () => window.runloom }));
   const error = useRuntime(runtime, runtimeState => runtimeState.error);
   const { setError } = runtime;

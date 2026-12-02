@@ -88,7 +88,7 @@ export type ComputerConnectionCheck = { executable: string; permissions: "not_ch
 
 export type DirectoryAuthorization = Awaited<ReturnType<typeof import("@serika/assistant").resolveTuiModuleConfig>>["authorizedDirectories"][number];
 export interface DirectorySettingsInput { directories: readonly DirectoryAuthorization[]; expectedDirectories: readonly DirectoryAuthorization[] }
-export interface ModelPresetSelectionInput { presetId: string | null; expectedPresetId: string | null }
+export interface ModelPresetSelectionInput { presetId: string; expectedPresetId: string | null }
 
 export interface AppInfo {
   terminalTarget?: HerdrTarget;
@@ -157,7 +157,7 @@ export interface UiSnapshot {
 
 export type MainToRenderer =
   | { type: "task-result-available" }
-  | { type: "identity-changed"; info: AppInfo; reason?: "modules" | "context" | "directories"; configurationError?: string }
+  | { type: "identity-changed"; info: AppInfo; reason?: "modules" | "context" | "directories" | "models"; configurationError?: string }
   | { type: "state"; state: UiState }
   | { type: "output"; text: string }
   /** Structured Home; `null` clears the panel while a fresh snapshot is read. */
