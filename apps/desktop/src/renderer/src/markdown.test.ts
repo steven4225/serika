@@ -10,6 +10,8 @@ it("renders readable headings, lists, code and GFM tables", () => {
   assert.match(html, /<strong>明确<\/strong>/);
   assert.match(html, /<li>步骤一<\/li>/);
   assert.match(html, /<pre><code class="language-ts">/);
+  assert.match(html, /<span>TypeScript<\/span>/);
+  assert.match(html, /class="tok-keyword">const<\/span>/);
   assert.match(html, /class="table-scroll"><table>/);
 });
 

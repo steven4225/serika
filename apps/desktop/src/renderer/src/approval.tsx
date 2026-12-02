@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect } from "react";
 import type { PendingApproval } from "../../shared/ui-contract.js";
 import { describeComputerApproval } from "../../shared/computer.js";
 import { userWaitLabel } from "@serika/assistant/browser";
@@ -26,6 +26,17 @@ export function ApprovalCard({ approval, deciding, onDecision }: {
   const preview = approval.preview.replace(/(?:Allow this call\?|允许这次[^\n]*？)\s*\[y\/n\]\s*$/i, "").trim();
   const allowDisabled = deciding || invalidComputer || !approval.preview.trim() || (!computer && !reminder && !preview);
   const heading = reminder?.title ?? humanFacingTitle(TOOL_LABELS[approval.toolName], "确认这次操作");
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.defaultPrevented) return;
+      if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && !allowDisabled) {
+        event.preventDefault();
+        onDecision("allow");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [allowDisabled, onDecision]);
   return (
     <section className="card approval" aria-label={reminder ? "提醒确认" : "工具调用确认"} aria-live="polite">
       <div className="card-head"><strong>{userWaitLabel({ toolName: approval.toolName }) ?? "等待你确认"}</strong><span className="hint">{approval.remember ? "可选：本次对话内记住" : "不写入本次对话记住；沿用范围以下方说明为准"}</span></div>

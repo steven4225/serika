@@ -1,4 +1,4 @@
-import { AttachmentChooser, AttachmentPreview } from "./chat-attachments.js";
+import { AttachmentChooser, AttachmentPreview, clipboardImageFiles, mergeChatAttachments, readAttachmentFiles } from "./chat-attachments.js";
 import { SkillsPanel } from "./skills-panel.js";
 import { AutomationPanel } from "./automation-panel.js";
 import { commandError } from "./app/command-error.js";
@@ -54,6 +54,7 @@ import { MemorySetup } from "./daily-setup-panel.js";
 import { desktopLayout, type DesktopLayout } from "./ui-kit/layout.js";
 import { PersonalConversation, PersonalBackToBottom } from "./personal/conversation.js";
 import { PersonalPromptEditor, PersonalPromptOptions } from "./personal/composer.js";
+import { ConversationSwitcher, WorkspaceContextStrip } from "./personal/header-controls.js";
 import { TodayPanel } from "./personal/today.js";
 import { TasksHome } from "./personal/tasks-page.js";
 import { nextComposerText, nextTaskInstruction, type TaskComposerHandoff } from "./personal/tasks-model.js";
@@ -495,13 +496,35 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
     setInput(current => current ? `${current}\n${text}` : text);
     requestAnimationFrame(() => inputRef.current?.focus());
   };
+  const attachmentsLocked = busy || sending || composingTask || creatingTask || info?.attachments !== true;
+  const addAttachments = (picked: Parameters<typeof mergeChatAttachments>[1]) => {
+    setAttachments(current => {
+      const merged = mergeChatAttachments(current, picked);
+      if (!merged.ok) { setError(merged.message); return current; }
+      return merged.attachments;
+    });
+  };
+  const handleDroppedOrPastedFiles = (files: File[]) => {
+    if (!files.length) return;
+    if (attachmentsLocked) { setError("请先在空闲的普通对话中添加附件。"); return; }
+    void readAttachmentFiles(files).then(addAttachments).catch(cause => setError(cause instanceof Error ? cause.message : "附件读取失败，请重新选择"));
+  };
 
   return (
     <div ref={splitRoot} className={`app personal-layout${compact ? " is-compact" : ""}${compact && mobileDashboard ? " show-dashboard" : ""}${!compact && !sidebarOpen ? " sidebar-collapsed" : ""}`} style={{ "--chat-fraction": actualFraction } as CSSProperties}>
       <div className="main-shell">
         <header className="header">
-          <span className="personal-name"><SerikaPersona size={52} /></span>
-          <span className="personal-conversation-title">{conversationTitle}</span>
+          <span className="personal-name"><SerikaPersona size={42} /></span>
+          <ConversationSwitcher
+            title={conversationTitle}
+            currentThreadId={info?.threadId}
+            threads={threads}
+            drafts={threadDrafts}
+            busy={busy || sending || switchingThread}
+            onSelect={id => void selectConversation(id)}
+            onNew={() => void newConversation()}
+            onOpenAll={() => openDetails("threads")}
+          />
           <span className={`run-state ${status.tone}`} role="status"><span className={`state-dot ${status.tone}`} />{stageLabel}</span>
           <span className="spacer" />
           <button className="personal-mobile-today" type="button" onClick={() => setMobileDashboard(true)}>手札<Icon name="chevron" size={14} /></button>
@@ -510,6 +533,7 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
           <button className="personal-sidebar-toggle" type="button" aria-pressed={dashboardOpen} aria-label={dashboardOpen ? "收起侧栏" : "展开侧栏"} title={dashboardOpen ? "收起侧栏，对话占满窗口" : "展开侧栏"} onClick={toggleSidebar}><Icon name="panel" size={16} /></button>
           <button className="icon-button personal-new-chat" type="button" aria-label="新对话" title="新对话；保留当前草稿" disabled={busy || sending || switchingThread || !info} onClick={() => void newConversation()}><Icon name="new-chat" /></button>
         </header>
+        <WorkspaceContextStrip info={info} onOpenProject={() => openSettings("advanced")} onOpenAutonomy={() => openSettings("shell")} />
         {isMockModel(info?.modelAlias) || info?.entryMode === "test" ? <div className="model-mode-notice" role="status">{info?.entryMode === "test" ? "隔离测试 · 会话和记忆不属于日用工作区。" : ""}{isMockModel(info?.modelAlias) ? "模拟模型，不会调用真实模型。" : ""}</div> : null}
         {info ? <SavedTaskNotice key={`${info.configPath}:${info.workspaceRoot}`} enabled={!!info.workspaceRoot} workspaceRoot={info.workspaceRoot ?? ""} refreshSequence={automationRefresh} onDismiss={() => runtime.refreshAutomation()} onOpen={taskId => {
           const workspaceRoot = info.workspaceRoot;
@@ -574,13 +598,20 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
               disabled={initializing || sending || switchingThread || info === null || !draftReady || !!info.runtimeRecovery || (composingTask && !composerTask)}
               placeholder={initializing ? "正在连接…" : creatingTask ? "想让 Serika 完成什么？" : composingTask && !composerTask ? "重新选择任务，或切回对话…" : approval && !steering ? "先确认上方操作，再发送…" : !composerReady ? "可以先写，结束后再发送…" : "和 Serika 聊天"}
               onChange={event => { if (!composingTask) setInput(event.target.value); else if (composerTask) workTasks.setInstruction(event.target.value); }}
+              onPaste={event => {
+                const pastedImages = clipboardImageFiles(event.clipboardData);
+                if (!pastedImages.length) return;
+                event.preventDefault();
+                handleDroppedOrPastedFiles(pastedImages);
+              }}
+              onDropFiles={handleDroppedOrPastedFiles}
               onKeyDown={event => {
                 if (composerReady && shouldSubmitComposer({ key: event.key, shiftKey: event.shiftKey, isComposing: event.nativeEvent.isComposing })) {
                   event.preventDefault(); followConversation.current = true; void submit();
                 }
               }}
               leadingActions={<PersonalPromptOptions>
-                <AttachmentChooser key={`${info?.workspaceRoot}:${info?.threadId}`} disabled={busy || sending || composingTask || creatingTask || info?.attachments !== true} onError={setError} onPicked={files => { if (files.length + attachments.length > 4 || [...attachments, ...files].reduce((sum, file) => sum + file.data.length * 3 / 4 - (file.data.endsWith("==") ? 2 : file.data.endsWith("=") ? 1 : 0), 0) > 10 * 1024 * 1024) { setError("每条最多 4 个附件，总大小不超过 10 MiB"); return; } setAttachments(items => [...items, ...files]); }} />
+                <AttachmentChooser key={`${info?.workspaceRoot}:${info?.threadId}`} disabled={attachmentsLocked} onError={setError} onPicked={addAttachments} />
                 {info?.memory.enabled && !composingTask && !creatingTask ? <label className="memory-exclusion" title="这条消息不进入现在或以后的记忆整理；不会删除对话记录。已有记忆仍通过固定快照和按需读取提供。"><input type="checkbox" checked={excludeFromMemory} disabled={sending} onChange={event => setExcludeFromMemory(event.target.checked)} />本条不存入记忆</label> : null}
                 {info?.workTasks && !composingTask && !creatingTask ? <button type="button" className="ghost" disabled={busy || workTasks.acting || sending} onClick={event => { event.currentTarget.closest("details")?.removeAttribute("open"); setTaskDraft(input.trim()); setTaskFocused(true); openDetails("tasks"); setCreateTaskRequest(value => value + 1); }}><Icon name="activity" size={15} />{input.trim() ? "作为工作任务…" : "创建工作任务"}</button> : null}
 
@@ -596,7 +627,11 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
                   disabled={!composerReady || sending || switchingThread || !info || (steering ? !composerText.trim() : composingTask ? workTasks.locked || !composerTask || !taskActions(composerTask).run : !input.trim() && !attachments.length)}
                   onClick={() => { followConversation.current = true; void submit(); }}>
                   {creatingTask ? "创建并开始" : composingTask && !steering ? composerTask && workTaskPhase(composerTask) === "ready" ? "开始任务" : "继续此任务" : <ArrowUp size={18} />}
-                </Button> : null}
+                </Button> : <Button type="button" size="icon" className="send-button" disabled
+                  aria-label="暂时不可发送"
+                  title={approval && !steering ? "请先处理上方确认" : "当前处理中，结束后可发送"}>
+                  <ArrowUp size={18} />
+                </Button>}
               </>}
           />
         </div>

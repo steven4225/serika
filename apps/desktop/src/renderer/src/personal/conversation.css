@@ -18,6 +18,16 @@
 .personal-layout .personal-message .message-content :is(pre, code, th), .personal-layout .personal-message .code-block-head { background: var(--sunken); color: var(--text); }
 .personal-layout .personal-message .message-content pre code { background: transparent; }
 .personal-layout .personal-message .code-block-head button { color: var(--muted); border: 0; background: transparent; }
+.personal-layout .tok-keyword { color: #8c3455; font-weight: 550; }
+.personal-layout .tok-string { color: #2b6f4a; }
+.personal-layout .tok-comment { color: #847b8c; font-style: italic; }
+.personal-layout .tok-number { color: #9a5216; }
+.personal-layout .tok-property { color: #365c8a; }
+.personal-theme-dark .personal-layout .tok-keyword { color: #e895b0; }
+.personal-theme-dark .personal-layout .tok-string { color: #83d2a4; }
+.personal-theme-dark .personal-layout .tok-comment { color: #8e8aa6; }
+.personal-theme-dark .personal-layout .tok-number { color: #eab27d; }
+.personal-theme-dark .personal-layout .tok-property { color: #90bdf0; }
 .personal-layout .personal-work { color: var(--muted); background: #ffffff5c; border-radius: 12px; padding: 0 12px; min-width: 0; }
 .personal-layout .personal-work > summary, .personal-layout .personal-tool > summary { display: flex; align-items: center; gap: 8px; min-width: 0; cursor: pointer; list-style: none; }
 .personal-layout .personal-work > summary { min-height: 40px; padding: 7px 0; font-size: 12px; }
@@ -67,6 +77,8 @@
 .personal-layout .personal-new-output { position: absolute; top: 0; right: 0; width: 6px; height: 6px; background: var(--accent); border: 1px solid white; border-radius: 50%; }
 .personal-layout .personal-composer { width: 100%; min-width: 0; }
 .personal-layout .personal-composer[hidden] { display: none; }
+.personal-layout .personal-composer.is-drag-over .personal-composer-pill { box-shadow: 0 0 0 2px var(--personal-brand), -4px 8px 28px #68686812; }
+.personal-layout .personal-composer-drop-hint { margin: 0; font-size: 12px; color: var(--personal-brand); font-weight: 550; }
 .personal-layout .personal-composer-feedback { display: flex; flex-direction: column; gap: 8px; padding: 0 12px 10px; }
 .personal-layout .personal-composer-notice { margin: 0; font-size: 12px; color: #8a5931; line-height: 1.5; }
 .personal-layout .personal-composer-pill { display: flex; align-items: flex-end; gap: 12px; min-width: 0; padding: 9px 12px; border-radius: 30px; background: var(--surface); box-shadow: -4px 8px 28px #6868680a, 0 2px 8px #6464640f; }
