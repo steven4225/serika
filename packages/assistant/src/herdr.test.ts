@@ -65,6 +65,16 @@ it("Herdr fixed actions verify the selected Pi identity, strip credentials and u
   } finally { await rm(f.root, { recursive: true, force: true }); }
 });
 
+it("Herdr prompt text is one literal argv slot, including text that starts with '-'", async () => {
+  const f = await fixture();
+  try {
+    const texts = ["normal task", "-x", "--help", "--", "- list item"];
+    for (const text of texts) assert.equal((await f.client.execute(f.target, { action: "prompt", text })).ok, true);
+    const prompts = (await f.calls()).filter(argv => argv[3] === "prompt");
+    assert.deepEqual(prompts, texts.map(text => ["--session", "offline", "agent", "prompt", "w1:p1", text]));
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
 it("Herdr rejects replacement, foreign directory, non-Pi and working prompt before reading or sending", async () => {
   const f = await fixture();
   try {

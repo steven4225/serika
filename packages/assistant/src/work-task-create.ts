@@ -100,13 +100,14 @@ function proposal(input: unknown): { goal: string; constraints: string[]; checks
       const criterion = item as Record<string, unknown>;
       const verification = criterion.verification !== null && typeof criterion.verification === "object"
         ? criterion.verification as Record<string, unknown> : {};
+      const requirement = criterion.required === true ? "【必需】" : criterion.required === false ? "【可选】" : "";
       const description = textOf(criterion.description);
       if (verification.kind === "artifact_exists") {
-        checks.push(`文件 ${textOf(verification.path)} 存在${verification.requireReadback === true ? "，并在写入后完整回读" : ""}。${description}`);
+        checks.push(`${requirement}文件 ${textOf(verification.path)} 的当前内容须与本任务的写入或编辑回执匹配${verification.requireReadback === true ? "，并在写入后完整回读" : ""}。${description}`);
       } else if (verification.kind === "shell_exit_zero") {
-        checks.push(`命令 ${textOf(verification.command)} ，目录 ${textOf(verification.cwd)} ，退出码为 0。${description}`);
+        checks.push(`${requirement}命令 ${textOf(verification.command)} ，目录 ${textOf(verification.cwd)} ，退出码为 0。${description}`);
       } else if (verification.kind === "human" || criterion.method === "human") {
-        human.push(description || "（没有说明）");
+        human.push(`${requirement}${description || "（没有说明）"}`);
       }
     }
   }
