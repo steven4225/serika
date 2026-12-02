@@ -3079,3 +3079,114 @@ it("a second overflow or an overflow after visible output fails without another 
     assert.equal(calls, started ? 1 : 2); assert.equal(recovered, started ? 0 : 1);
   }
 });
+
+it("replays reasoning across same-turn tool steps, omits prior-turn reasoning from prompts, and keeps visible text clean", async () => {
+  const prompts: unknown[] = [];
+  let calls = 0, ids = 0;
+  const model = new MockLanguageModelV3({ doStream: async request => {
+    calls++;
+    prompts.push(request.prompt);
+    if (calls === 1) {
+      return { stream: simulateReadableStream({ chunks: [
+        { type: "stream-start" as const, warnings: [] },
+        { type: "reasoning-start" as const, id: "r1" },
+        { type: "reasoning-delta" as const, id: "r1", delta: "step-1 internal thought" },
+        { type: "reasoning-end" as const, id: "r1" },
+        { type: "tool-call" as const, toolCallId: "call-1", toolName: "double", input: JSON.stringify({ value: 3 }),
+          providerMetadata: { google: { thoughtSignature: "sig-1" } } },
+        { type: "finish" as const, finishReason: { unified: "tool-calls" as const, raw: undefined }, usage },
+      ] }) };
+    }
+    return { stream: simulateReadableStream({ chunks: [
+      { type: "stream-start" as const, warnings: [] },
+      { type: "reasoning-start" as const, id: "r2" },
+      { type: "reasoning-delta" as const, id: "r2", delta: "step-2 final thought" },
+      { type: "reasoning-end" as const, id: "r2" },
+      { type: "text-start" as const, id: "t2" },
+      { type: "text-delta" as const, id: "t2", delta: "6" },
+      { type: "text-end" as const, id: "t2" },
+      { type: "finish" as const, finishReason: { unified: "stop" as const, raw: undefined }, usage },
+    ] }) };
+  } });
+  const events: AgentEvent[] = [];
+  const priorMessages = [
+    { id: "u0", role: "user" as const, parts: [{ type: "text" as const, text: "earlier" }] },
+    { id: "a0", role: "assistant" as const, parts: [{ type: "reasoning" as const, text: "old-turn secret thought" }, { type: "text" as const, text: "earlier reply" }] },
+    userMessage("double 3"),
+  ];
+  const loop = new AiSdkAgentLoop({ models: new InMemoryModelRegistry({ test: model }), tools: doubleTool(() => ({ value: 6 })) });
+  const outcome = await loop.execute({ definition: { ...definition, tools: ["double"] }, messages: priorMessages,
+    signal: new AbortController().signal, generateId: () => `reason-${++ids}`, emit: createEmit(events) });
+  assert.equal(outcome.stopReason, "completed");
+  assert.equal(outcome.text, "6");
+  assert.deepEqual(events.filter(event => event.type === "message.delta").map(event => event.data.text), ["6"]);
+  assert.equal(JSON.stringify(prompts[0]).includes("old-turn secret thought"), false);
+  assert.equal(JSON.stringify(prompts[1]).includes("old-turn secret thought"), false);
+  assert.equal(JSON.stringify(prompts[1]).includes("step-1 internal thought"), true);
+  assert.equal(JSON.stringify(prompts[1]).includes("sig-1"), true);
+  assert.equal(outcome.messages[1]!.parts.some(part => part.type === "reasoning" && part.text === "old-turn secret thought"), true);
+  assert.equal(outcome.messages[3]!.parts[0]?.type, "reasoning");
+  assert.equal(outcome.messages[4]!.parts[0]?.type, "reasoning");
+});
+
+it("executes contiguous auto-approved read+idempotent calls concurrently up to limit 4, falls back to serial on approval/write, and preserves order and steer bounds", async () => {
+  let active = 0, peak = 0, step = 0, ids = 0, prompted = 0;
+  const order: string[] = [];
+  const gates = Array.from({ length: 5 }, () => { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; });
+  let startedFour!: () => void;
+  const fourRunning = new Promise<void>(r => { startedFour = r; });
+  const tools = new ToolRegistry([
+    { metadata: { name: "fast_read", version: "1", risk: "read", timeoutMs: 2_000, idempotent: true },
+      tool: tool({ inputSchema: z.object({ index: z.number(), ask: z.boolean().optional() }), execute: async ({ index }) => {
+        active += 1; peak = Math.max(peak, active); order.push(`read:${index}:start`);
+        if (active === 4) startedFour();
+        await gates[index]?.promise;
+        order.push(`read:${index}:end`); active -= 1;
+        return { index };
+      } }) },
+    { metadata: { name: "write_item", version: "1", risk: "write", timeoutMs: 2_000, idempotent: false },
+      tool: tool({ inputSchema: z.object({ value: z.string() }), execute: async ({ value }) => {
+        assert.equal(active, 0); order.push(`write:${value}`); return { written: value };
+      } }) },
+  ]);
+  const model = new MockLanguageModelV3({ doStream: async () => {
+    if (++step > 1) return textResponse("all done");
+    return { stream: simulateReadableStream({ chunks: [
+      { type: "stream-start" as const, warnings: [] },
+      ...Array.from({ length: 5 }, (_, i) => ({ type: "tool-call" as const, toolCallId: `r-${i}`, toolName: "fast_read", input: JSON.stringify({ index: i }) })),
+      { type: "tool-call" as const, toolCallId: "r-ask", toolName: "fast_read", input: JSON.stringify({ index: 0, ask: true }) },
+      { type: "tool-call" as const, toolCallId: "w-1", toolName: "write_item", input: JSON.stringify({ value: "v1" }) },
+      { type: "tool-call" as const, toolCallId: "r-after", toolName: "fast_read", input: JSON.stringify({ index: 0 }) },
+      { type: "finish" as const, finishReason: { unified: "tool-calls" as const, raw: undefined }, usage },
+    ] }) };
+  } });
+  const events: AgentEvent[] = [];
+  const runPromise = new AiSdkAgentLoop({ models: new InMemoryModelRegistry({ test: model }), tools }).execute({
+    definition: { ...definition, tools: ["fast_read", "write_item"] }, messages: [userMessage()],
+    signal: new AbortController().signal, generateId: () => `batch-${++ids}`, emit: createEmit(events),
+    beforeToolExecute: async call => {
+      const parsed = call.input as { ask?: boolean };
+      if (parsed.ask) {
+        if (call.onlyAutoApprove) return { allow: false, reason: "approval_required", approvalRequired: true };
+        assert.equal(active, 0, "interactive approval must not open while batch tools are running");
+        prompted += 1;
+        return { allow: true };
+      }
+      return { allow: true };
+    },
+  });
+  await fourRunning;
+  assert.equal(peak, 4);
+  assert.deepEqual(order, ["read:0:start", "read:1:start", "read:2:start", "read:3:start"]);
+  gates[2]!.resolve(); gates[1]!.resolve();
+  await new Promise(r => setTimeout(r, 15));
+  gates[4]!.resolve(); gates[0]!.resolve(); gates[3]!.resolve();
+  const outcome = await runPromise;
+  assert.equal(outcome.stopReason, "completed");
+  assert.equal(peak, 4);
+  assert.equal(prompted, 1);
+  const completedIds = events.filter(e => e.type === "tool.call.completed").map(e => e.data.toolCallId);
+  assert.deepEqual(completedIds, ["r-0", "r-1", "r-2", "r-3", "r-4", "r-ask", "w-1", "r-after"]);
+  assert.ok(order.indexOf("write:v1") > order.indexOf("read:4:end"));
+  assert.equal(order.at(-1), "read:0:end");
+});

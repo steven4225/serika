@@ -46,6 +46,8 @@ export interface ToolMetadata {
   redact?: readonly string[];
   /** Same-step calls with a lower rank run first. Equal ranks keep model order. */
   batchRank?: number;
+  /** Stateful read tools (e.g. single-slot UI/terminal observation) opt out of parallel read batches. */
+  serial?: boolean;
 }
 
 export interface RegisteredTool {

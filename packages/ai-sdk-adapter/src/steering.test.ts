@@ -124,3 +124,33 @@ it("cancellation retains an accepted not_applied receipt without dispatch or sec
   assert.ok(events.some(e => e.type === "run.steer.not_applied" && e.data.reason === "cancelled"));
   assert.equal((await f.store.getMessages("thread")).length, 0);
 });
+
+it("steer mid-concurrent-read-batch settles the 4 in-flight reads and supersedes queued slot 5 without dispatch", async () => {
+  const fourStarted = gate(), release = gate();
+  let calls = 0, running = 0, dispatched = 0;
+  const store = new InMemoryAgentStore();
+  const model = new MockLanguageModelV3({ doStream: async () => ++calls === 1 ? { stream: simulateReadableStream({ chunks: [
+    { type: "stream-start" as const, warnings: [] },
+    ...Array.from({ length: 5 }, (_, i) => ({ type: "tool-call" as const, toolCallId: `r-${i}`, toolName: "read_item", input: JSON.stringify({ i }) })),
+    { type: "finish" as const, finishReason: { unified: "tool-calls" as const, raw: undefined }, usage },
+  ] }) } : response() });
+  const tools = new ToolRegistry([{ metadata: { name: "read_item", version: "1", risk: "read", idempotent: true, timeoutMs: 2000 },
+    tool: tool({ inputSchema: z.object({ i: z.number() }), execute: async ({ i }) => {
+      dispatched++; if (++running === 4) fourStarted.resolve();
+      await release.promise; running--; return { i };
+    } }) }]);
+  const runtime = new DefaultAgentRuntime({ catalog: new InMemoryAgentCatalog([{ id: "test", version: "1", model: "test", instructions: "test", tools: ["read_item"],
+    limits: { maxSteps: 4, totalTimeoutMs: 5000, stepTimeoutMs: 2000 } }]), store,
+    loop: new AiSdkAgentLoop({ models: new InMemoryModelRegistry({ test: model }), tools }),
+    beforeToolExecute: () => ({ allow: true }) });
+  const handle = await runtime.run({ agentId: "test", threadId: "thread-read-steer", enableSteering: true,
+    messages: [{ id: "user", role: "user", parts: [{ type: "text", text: "read 5 items" }] }] });
+  await fourStarted.promise;
+  assert.equal((await handle.steer!({ id: "steer-read", text: "stop reading more" })).status, "accepted");
+  release.resolve();
+  assert.equal((await handle.result).status, "completed");
+  assert.equal(dispatched, 4);
+  const events = await store.list(handle.runId);
+  assert.deepEqual(events.filter(e => e.type === "tool.call.completed").map(e => e.data.toolCallId), ["r-0", "r-1", "r-2", "r-3"]);
+  assert.deepEqual(events.filter(e => e.type === "tool.call.superseded").map(e => e.data.toolCallId), ["r-4"]);
+});
