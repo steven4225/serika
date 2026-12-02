@@ -4,7 +4,7 @@ import { createDesktopSmokeModel } from "./smoke-model.js";
 import { resolveApplicationHome, assertExperimentalDataPaths } from "@serika/assistant";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { userDataPathFromEnv } from "./user-data-path.js";
 import { app, BrowserWindow, ipcMain, Notification, shell, dialog } from "electron";
 import { createDemoModel } from "@serika/assistant";
@@ -222,6 +222,13 @@ async function main(): Promise<void> {
   ipcMain.handle(IPC.taskDraftSave, (_event, scope, update) => drafts.saveTask(scope, update));
   ipcMain.handle(IPC.steerAcknowledge, (_event, scope, id) => drafts.acknowledge(scope, id));
   ipcMain.handle(IPC.steerRelease, (_event, scope, id) => drafts.release(scope, id));
+  ipcMain.handle(IPC.pickDirectory, async (_event, raw: unknown) => {
+    const options = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as { title?: unknown; defaultPath?: unknown } : {};
+    const title = typeof options.title === "string" && options.title.trim() ? options.title.trim().slice(0, 120) : "选择文件夹";
+    const defaultPath = typeof options.defaultPath === "string" && isAbsolute(options.defaultPath.trim()) ? options.defaultPath.trim() : undefined;
+    const selected = await dialog.showOpenDialog(window, { title, properties: ["openDirectory"], ...(defaultPath ? { defaultPath } : {}) });
+    return selected.canceled || !selected.filePaths[0] ? null : selected.filePaths[0];
+  });
   ipcMain.handle(IPC.backupData, async () => {
     if (host.current.snapshot().state.kind !== "idle") throw new Error("请等待当前执行或整理结束，再备份");
     const selected = await dialog.showSaveDialog(window, { title: "备份 Serika 数据", defaultPath: `Serika-${new Date().toISOString().replace(/[:.]/g, "-")}.serika-backup`, filters: [{ name: "Serika 数据备份", extensions: ["serika-backup"] }] });

@@ -49,12 +49,64 @@
   background: var(--personal-chat-background); padding: 0; overflow: hidden; border-radius: 0;
 }
 .personal-layout .header {
-  height: auto; min-height: 108px; padding: 36px 24px 12px;
+  position: relative; z-index: 12;
+  height: auto; min-height: 76px; padding: 26px 22px 8px;
   border: 0; gap: 10px; background: transparent; -webkit-app-region: drag;
 }
-.personal-layout .header button, .personal-layout .personal-dashboard-header button { -webkit-app-region: no-drag; }
+.personal-layout .header button, .personal-layout .header input, .personal-layout .personal-dashboard-header button { -webkit-app-region: no-drag; }
 .personal-layout .personal-name { display: inline-flex; align-items: center; flex: none; -webkit-app-region: no-drag; }
+.personal-layout .personal-thread-switcher { position: relative; min-width: 0; max-width: 44%; -webkit-app-region: no-drag; }
 .personal-layout .personal-conversation-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 550; color: var(--muted); }
+.personal-layout .personal-thread-trigger { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; height: 32px; padding: 0 11px; border: 0; background: #ffffff4d; color: var(--text); cursor: pointer; }
+.personal-layout .personal-thread-trigger:hover { background: var(--surface); }
+.personal-layout .personal-thread-trigger > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.personal-layout .personal-thread-trigger > svg { flex: none; color: var(--muted); transition: transform 140ms ease; }
+.personal-layout .personal-thread-popover {
+  position: absolute; top: calc(100% + 8px); left: 0; z-index: 30;
+  width: min(340px, calc(100vw - 44px)); max-height: min(440px, 68vh);
+  display: flex; flex-direction: column; overflow: hidden;
+  border-radius: 20px; background: var(--surface); border: 1px solid var(--line);
+  box-shadow: 0 16px 44px #39354224, 0 2px 10px #39354212; backdrop-filter: blur(22px);
+}
+.personal-layout .personal-thread-popover-head { padding: 10px 12px 8px; border-bottom: 1px solid var(--line); }
+.personal-layout .personal-thread-popover-head input {
+  width: 100%; height: 34px; padding: 0 12px; border: 1px solid var(--line); border-radius: 99px;
+  background: var(--sunken); color: var(--text); font: inherit; font-size: 13px; outline: none;
+}
+.personal-layout .personal-thread-popover-head input:focus { border-color: var(--line-strong); background: var(--surface); }
+.personal-layout .personal-thread-popover-hint { margin: 6px 4px 0; font-size: 11px; color: var(--orange); }
+.personal-layout .personal-thread-popover-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+.personal-layout .personal-thread-popover-empty { margin: 18px 12px; text-align: center; font-size: 12px; color: var(--muted); }
+.personal-layout .personal-thread-option {
+  display: flex; flex-direction: column; align-items: stretch; gap: 3px; width: 100%;
+  padding: 9px 11px; border: 0; border-radius: 12px; background: transparent; color: var(--text); text-align: left; cursor: pointer;
+}
+.personal-layout .personal-thread-option:hover:not(:disabled) { background: var(--sunken); }
+.personal-layout .personal-thread-option.current { background: var(--accent-soft); }
+.personal-layout .personal-thread-option:disabled { opacity: .6; cursor: default; }
+.personal-layout .personal-thread-option-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.personal-layout .personal-thread-option-head strong { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.personal-layout .personal-thread-option-head small { flex: none; font-size: 11px; color: var(--muted); }
+.personal-layout .personal-thread-option-meta { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.personal-layout .personal-thread-option-preview { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); }
+.personal-layout .personal-thread-badge { flex: none; padding: 1px 6px; border-radius: 99px; font-size: 10px; font-weight: 600; }
+.personal-layout .personal-thread-badge.current { background: var(--accent); color: #fff; }
+.personal-layout .personal-thread-badge.draft { background: #8a593120; color: var(--orange); }
+.personal-layout .personal-thread-badge.warn { background: #a0444420; color: var(--red); }
+.personal-layout .personal-thread-popover-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-top: 1px solid var(--line); }
+.personal-layout .personal-thread-popover-foot button { font-size: 12px; padding: 5px 10px; }
+.personal-layout .personal-context-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 24px 8px; flex: none; }
+.personal-layout .personal-context-chip {
+  display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 10px;
+  border: 0; border-radius: 99px; background: #ffffff5c; color: var(--muted);
+  font-size: 11.5px; font-weight: 500; cursor: pointer;
+}
+.personal-layout .personal-context-chip:hover { background: var(--surface); color: var(--text); }
+.personal-layout .personal-context-chip.is-active { background: #a94d651a; color: var(--personal-brand); }
+.personal-theme-dark .personal-layout .personal-thread-trigger,
+.personal-theme-dark .personal-layout .personal-context-chip { background: #ffffff0f; color: var(--text); }
+.personal-theme-dark .personal-layout .personal-thread-popover { background: #24233bf5; }
+.personal-theme-dark .personal-layout .personal-context-chip.is-active { background: #de9db426; color: var(--personal-brand); }
 .personal-layout .personal-create-task { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 14px; background: #ffffff5c; border: 0; color: var(--text); font-size: 13px; font-weight: 550; flex: none; }
 .personal-layout .personal-sidebar-toggle { width: 36px; height: 36px; flex: none; padding: 0; border: 0; border-radius: 50%; background: #ffffff5c; color: var(--text); }
 .personal-layout.app.sidebar-collapsed { grid-template-columns: minmax(0, 1fr); padding-right: 0; }
@@ -93,7 +145,7 @@
 .personal-layout button.allow { background: #655c70; border-color: transparent; color: white; }
 .personal-layout button.allow:hover:not(:disabled) { background: #51495c; }
 .personal-layout :is(.error-banner, .approval-card, .pending-memory) { border-radius: 16px; }
-.personal-layout .approval-content { max-height: 190px; }
+.personal-layout .approval-content { max-height: min(42vh, 360px); }
 .personal-layout .personal-divider {
   position: absolute; z-index: 8; left: calc((100% - 6px) * var(--chat-fraction) - 3px); top: 0; bottom: 0;
   width: 6px; cursor: col-resize; touch-action: none; -webkit-app-region: no-drag;

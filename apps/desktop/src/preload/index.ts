@@ -21,6 +21,7 @@ const api: RendererApi = {
   openNotificationSettings: () => ipcRenderer.invoke(IPC.notificationSettings),
   info: () => ipcRenderer.invoke(IPC.info),
   backupData: () => ipcRenderer.invoke(IPC.backupData),
+  pickDirectory: options => ipcRenderer.invoke(IPC.pickDirectory, options),
   restoreData: id => ipcRenderer.invoke(IPC.restoreData, id),
   previewRestoreData: () => ipcRenderer.invoke(IPC.previewRestoreData),
   activateRestoreData: id => ipcRenderer.invoke(IPC.activateRestoreData, id),
