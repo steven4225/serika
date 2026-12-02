@@ -1,14 +1,17 @@
 import { reportedContextOverflow } from "./model-errors.js";
-import { asSchema, convertToModelMessages, stepCountIs, streamText, type LanguageModelUsage, type UIMessage } from "ai";
+import { asSchema, convertToModelMessages, stepCountIs, streamText, type LanguageModelUsage, type ProviderMetadata, type UIMessage } from "ai";
 import { AgentError, type AfterToolCallInput, type AgentLoop, type AgentLoopInput, type LoopOutcome, type TokenUsage } from "@serika/core";
 import { abortReason, awaitWithSignal, invocationDeadline, modelStreamWithSignal, sleepWithSignal, throwIfAborted } from "./abort.js";
 import { isStartedModelOutput, modelFailureError, validateStepOutcome } from "./model-errors.js";
 import type { ModelRegistry, ToolRegistry } from "./registries.js";
+import { tryExecuteReadBatch } from "./read-batch.js";
 import { normalizeTokenUsage, sumTokenUsage } from "./token-usage.js";
 import {
   invalidInputHint, toolError, toolOutcomeUnknown, toolPrecheckError, toolResultError, validateToolExecutionDecision,
   type PendingToolCall,
 } from "./tool-errors.js";
+
+export const DEFAULT_MAX_CONCURRENT_READ_TOOLS = 4;
 
 export interface AiSdkAgentLoopOptions {
   models: ModelRegistry;
@@ -17,6 +20,8 @@ export interface AiSdkAgentLoopOptions {
   modelRetryDelaysMs?: readonly number[];
   /** Host-owned one-shot workflows may opt out without changing other Agents' policy. */
   modelRetryDisabledAgentIds?: readonly string[];
+  /** Upper bound for contiguous auto-approved read+idempotent batches (default 4). */
+  maxConcurrentReadTools?: number;
 }
 
 const completionStopReasons = ["delivered", "needs_confirmation", "needs_information", "budget_exhausted", "needs_review"];
@@ -27,6 +32,21 @@ function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
 
 function contextPrepareFailed(message: string, cause?: unknown): AgentError {
   return new AgentError({ code: "CONTEXT_PREPARE_FAILED", message, retryable: false, phase: "runtime" }, { cause });
+}
+
+/** Replay reasoning only within the active user turn; completed turns omit chain-of-thought. */
+export function projectActiveTurnReasoning(messages: readonly UIMessage[]): UIMessage[] {
+  let lastUserIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === "user") { lastUserIndex = i; break; }
+  }
+  return messages.map((message, index) => {
+    if (index >= lastUserIndex || message.role !== "assistant" || !message.parts.some(part => part.type === "reasoning")) {
+      return message;
+    }
+    const parts = message.parts.filter(part => part.type !== "reasoning");
+    return { ...message, parts: parts.length > 0 ? parts : [{ type: "text", text: "" }] };
+  });
 }
 
 /**
@@ -40,12 +60,18 @@ export class AiSdkAgentLoop implements AgentLoop {
   readonly #tools: ToolRegistry;
   readonly #modelRetryDelaysMs: readonly number[];
   readonly #modelRetryDisabledAgentIds: ReadonlySet<string>;
+  readonly #maxConcurrentReadTools: number;
 
   constructor(options: AiSdkAgentLoopOptions) {
     this.#models = options.models;
     this.#tools = options.tools;
     this.#modelRetryDisabledAgentIds = new Set(options.modelRetryDisabledAgentIds ?? []);
     this.#modelRetryDelaysMs = options.modelRetryDelaysMs ? [...options.modelRetryDelaysMs] : [];
+    const concurrency = options.maxConcurrentReadTools ?? DEFAULT_MAX_CONCURRENT_READ_TOOLS;
+    if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
+      throw new Error("maxConcurrentReadTools must be a positive safe integer");
+    }
+    this.#maxConcurrentReadTools = concurrency;
   }
 
   async execute<TContext>(input: AgentLoopInput<TContext>): Promise<LoopOutcome> {
@@ -80,13 +106,14 @@ export class AiSdkAgentLoop implements AgentLoop {
       const toolNames = definition.tools;
       const executableTools = this.#tools.resolve(toolNames);
       const modelTools = this.#tools.definitions(toolNames);
-      let modelMessages = await convertToModelMessages(modelInput, { tools: modelTools });
+      let modelMessages = await convertToModelMessages(projectActiveTurnReasoning(modelInput), { tools: modelTools });
       // Internal feedback belongs only to this model request, never the
       // assistant transcript, emitted chat text or persisted user-fact sources.
       const instructions = toolFeedback === undefined ? definition.instructions : `${definition.instructions}\n\n${toolFeedback}`;
       toolFeedback = undefined;
       throwIfAborted(signal);
       let pendingCalls: PendingToolCall[] = [];
+      let stepReasoning: Extract<UIMessage["parts"][number], { type: "reasoning" }>[] = [];
       let stepText = "";
       let stepUsage!: TokenUsage;
       let finishReason!: string;
@@ -98,6 +125,9 @@ export class AiSdkAgentLoop implements AgentLoop {
         const deadline = invocationDeadline(timeoutMs);
         const stepSignal = AbortSignal.any([signal, deadline.signal]);
         const attemptCalls: PendingToolCall[] = [];
+        type ReasoningBlock = { text: string; providerMetadata?: ProviderMetadata | undefined };
+        const attemptReasoning: ReasoningBlock[] = [];
+        const activeReasoning = new Map<string, ReasoningBlock>();
         let attemptText = "";
         let attemptHasOutput = false;
         try {
@@ -115,10 +145,29 @@ export class AiSdkAgentLoop implements AgentLoop {
               attemptHasOutput = true;
               attemptText += part.text;
               await input.emit("message.delta", { text: part.text });
+            } else if (part.type === "reasoning-start") {
+              const block: ReasoningBlock = { text: "", ...(part.providerMetadata ? { providerMetadata: part.providerMetadata } : {}) };
+              attemptReasoning.push(block);
+              activeReasoning.set(part.id, block);
+            } else if (part.type === "reasoning-delta") {
+              if (part.text.length > 0 || part.providerMetadata !== undefined) attemptHasOutput = true;
+              let block = activeReasoning.get(part.id);
+              if (!block) {
+                block = { text: "" };
+                attemptReasoning.push(block);
+                activeReasoning.set(part.id, block);
+              }
+              block.text += part.text;
+              if (part.providerMetadata !== undefined) block.providerMetadata = part.providerMetadata;
+            } else if (part.type === "reasoning-end") {
+              const block = activeReasoning.get(part.id);
+              if (block && part.providerMetadata !== undefined) block.providerMetadata = part.providerMetadata;
+              activeReasoning.delete(part.id);
             } else if (part.type === "tool-call") {
               attemptHasOutput = true;
               const call: PendingToolCall = { toolCallId: part.toolCallId, toolName: part.toolName, input: part.input,
-                invalid: part.invalid === true, ...(part.invalid === true ? { validationError: part.error } : {}) };
+                invalid: part.invalid === true, ...(part.invalid === true ? { validationError: part.error } : {}),
+                ...(part.providerMetadata ? { providerMetadata: part.providerMetadata } : {}) };
               attemptCalls.push(call);
               await input.emit("tool.call.requested", { toolCallId: call.toolCallId, toolName: call.toolName, input: call.input });
             } else if (part.type === "abort") {
@@ -133,6 +182,9 @@ export class AiSdkAgentLoop implements AgentLoop {
           stepUsage = normalizeTokenUsage((await awaitWithSignal(() => result.usage, stepSignal)) as LanguageModelUsage);
           finishReason = await awaitWithSignal(() => result.finishReason, stepSignal);
           pendingCalls = attemptCalls;
+          stepReasoning = attemptReasoning
+            .filter(block => block.text.length > 0 || block.providerMetadata !== undefined)
+            .map(block => ({ type: "reasoning" as const, text: block.text, ...(block.providerMetadata ? { providerMetadata: block.providerMetadata } : {}) }));
           stepText = attemptText;
           break;
         } catch (error) {
@@ -141,7 +193,7 @@ export class AiSdkAgentLoop implements AgentLoop {
           if (overflow) {
             contextRetried = true;
             const smaller = await this.#prepareContext(input, messages, overflow);
-            modelMessages = await convertToModelMessages(smaller, { tools: modelTools });
+            modelMessages = await convertToModelMessages(projectActiveTurnReasoning(smaller), { tools: modelTools });
             continue;
           }
           const failure = modelFailureError(error, { signal: deadline.signal, timeoutMs,
@@ -164,7 +216,7 @@ export class AiSdkAgentLoop implements AgentLoop {
       throwIfAborted(signal);
       validateStepOutcome(finishReason, pendingCalls.length);
 
-      const assistantParts: UIMessage["parts"] = [];
+      const assistantParts: UIMessage["parts"] = [...stepReasoning];
       if (stepText.length > 0) assistantParts.push({ type: "text", text: stepText });
 
       let supersededBatch = false;
@@ -173,6 +225,7 @@ export class AiSdkAgentLoop implements AgentLoop {
         supersededBatch = true;
         assistantParts.push({ type: "dynamic-tool", toolName: call.toolName, toolCallId: call.toolCallId,
           state: "output-error", input: call.input,
+          ...(call.providerMetadata ? { callProviderMetadata: call.providerMetadata } : {}),
           errorText: "STEER_SUPERSEDED: This proposed call was not dispatched because the user changed direction. Replan; no effect occurred." });
         await input.emit("tool.call.superseded", { toolCallId: call.toolCallId, toolName: call.toolName, reason: "steer" });
         return true;
@@ -185,7 +238,23 @@ export class AiSdkAgentLoop implements AgentLoop {
       // Dependent calls in one step must see state an earlier call commits before they are prechecked.
       const orderedCalls = [...pendingCalls].sort((left, right) =>
         (this.#tools.metadata(left.toolName)?.batchRank ?? 0) - (this.#tools.metadata(right.toolName)?.batchRank ?? 0));
-      for (const call of orderedCalls) {
+      let callIndex = 0;
+      while (callIndex < orderedCalls.length) {
+        const batched = await tryExecuteReadBatch({
+          input, orderedCalls, startIndex: callIndex, maxConcurrent: this.#maxConcurrentReadTools,
+          executableTools, tools: this.#tools, modelMessages, assistantParts, messages, runStart,
+          isSuperseded: () => supersededBatch,
+          markSuperseded: () => { supersededBatch = true; },
+          superseded, failCall,
+          runAfterToolCall: build => this.#afterToolCall(input, build),
+        });
+        if (batched.handled) {
+          toolFeedback = batched.toolFeedback;
+          callIndex = batched.nextIndex;
+          continue;
+        }
+        const call = orderedCalls[callIndex]!;
+        callIndex += 1;
         throwIfAborted(signal);
         // Feedback describes the latest call; any later call (even a denied one) replaces it.
         toolFeedback = undefined;
@@ -252,7 +321,8 @@ export class AiSdkAgentLoop implements AgentLoop {
           }), toolSignal);
           if (isAsyncIterable(output)) throw new Error("Streaming tool output is not supported");
           assistantParts.push({ type: "dynamic-tool", toolName: call.toolName, toolCallId: call.toolCallId,
-            state: "output-available", input: call.input, output });
+            state: "output-available", input: call.input, output,
+            ...(call.providerMetadata ? { callProviderMetadata: call.providerMetadata } : {}) });
           await input.emit("tool.call.completed", { toolCallId: call.toolCallId, toolName: call.toolName, output });
           completed = { output };
         } catch (error) {

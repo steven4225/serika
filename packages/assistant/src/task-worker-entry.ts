@@ -19,7 +19,7 @@ import {
   ToolRegistry,
 } from "@serika/ai-sdk-adapter";
 import { resolveWorkspace } from "./resolve-workspace.js";
-import { configureCliModel } from "./model-config.js";
+import { resolveAssistantModel } from "./model-config.js";
 import { createModuleHost } from "./module-host.js";
 import {
   createTodoistModule,
@@ -407,9 +407,9 @@ export async function startTaskWorker(args: readonly string[]): Promise<void> {
   const { home, workspace, todoist = false, notify = false, notificationHelperPath, workspaceContext = false, safeRetry = false, rss = false, configPath } = parseTaskWorkerArgs(args);
   const applicationHome = resolveApplicationHome({ home, env: process.env, cwd: process.cwd() });
   const workspaceRoot = workspace === undefined ? undefined : await resolveWorkspace(workspace);
-  if (configPath !== undefined && workspaceRoot === undefined) {
-    const config = await readTuiModuleConfig(configPath);
-    if ((config.authorizedDirectories?.length ?? 0) > 0 || config.projectDirectory !== undefined || (config.automation?.skills?.length ?? 0) > 0) throw new Error("Worker project and Skills require explicit --workspace");
+  const workerConfig = configPath === undefined ? undefined : await readTuiModuleConfig(configPath);
+  if (workerConfig !== undefined && workspaceRoot === undefined) {
+    if ((workerConfig.authorizedDirectories?.length ?? 0) > 0 || workerConfig.projectDirectory !== undefined || (workerConfig.automation?.skills?.length ?? 0) > 0) throw new Error("Worker project and Skills require explicit --workspace");
   }
   const automation = configPath === undefined || workspaceRoot === undefined ? undefined : await loadScheduledSkillAutomation({ configPath, directory: workspaceRoot });
   let notificationHelper: string | undefined;
@@ -420,7 +420,10 @@ export async function startTaskWorker(args: readonly string[]): Promise<void> {
   }
   // Validate the model configuration before creating or acquiring the worker
   // lock, so a bad environment cannot temporarily claim a workspace.
-  const { modelAlias, model } = configureCliModel(createScheduledDemoModel);
+  const { modelAlias, model } = resolveAssistantModel(createScheduledDemoModel, process.env, {
+    ...(workerConfig?.models ? { models: workerConfig.models } : {}),
+    disableThinking: true,
+  });
   let todoistOptions: TodoistModuleOptions | undefined;
   let todoistTimeZone: string | undefined;
   if (todoist) {

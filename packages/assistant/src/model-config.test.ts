@@ -4,7 +4,9 @@ import { streamText, tool } from "ai";
 import { z } from "zod";
 import { DefaultAgentRuntime, InMemoryAgentCatalog, InMemoryAgentStore } from "@serika/core";
 import { AiSdkAgentLoop, InMemoryModelRegistry, ToolRegistry } from "@serika/ai-sdk-adapter";
-import { configureCliModel, inspectCliModelConfig } from "./model-config.js";
+import { configureCliModel, inspectCliModelConfig, inspectModelPresets, resolveAssistantModel, resolveModelContextWindow } from "./model-config.js";
+import { availableInputTokens, defaultContextBudget, effectiveContextBudget } from "./context-budget.js";
+import { parseTuiModuleConfig } from "./tui-module-config.js";
 import { createDemoModel } from "./demo-model.js";
 import { createScheduledDemoModel } from "./task-worker-entry.js";
 
@@ -143,4 +145,93 @@ describe("CLI model configuration", () => {
     assert.ok(transcript.some((message) => message.parts.some((part) => part.type === "text" && part.text === "4")));
   });
   }
+
+  it("resolves named thinking presets, replays reasoning_content across tool steps, keeps background non-thinking, and scales 32K vs large windows", async () => {
+    assert.throws(() => parseTuiModuleConfig({
+      version: 2, modules: {},
+      models: { activePreset: "leak", presets: [{ id: "leak", provider: "deepseek", modelId: "deepseek-chat", contextWindowTokens: 128_000, apiKey: "sk-secret" }] },
+    }), /Invalid TUI config schema/);
+    assert.throws(() => parseTuiModuleConfig({
+      version: 2, modules: {},
+      models: { activePreset: "missing", presets: [{ id: "fast", provider: "deepseek", modelId: "deepseek-chat", contextWindowTokens: 128_000 }] },
+    }), /Invalid TUI config schema/);
+
+    const parsed = parseTuiModuleConfig({
+      version: 2,
+      modules: {},
+      models: {
+        activePreset: "cc-think",
+        presets: [
+          { id: "ds-32k", label: "DeepSeek 32K", provider: "deepseek", modelId: "deepseek-chat", contextWindowTokens: 32_768, thinking: "on" },
+          { id: "cc-think", label: "DeepSeek 深度思考", provider: "command-code", modelId: "deepseek/deepseek-v4.1-flash", contextWindowTokens: 128_000, thinking: "high" },
+        ],
+      },
+    });
+    const inspected = inspectModelPresets(parsed.models, { COMMAND_CODE_API_KEY: "test-cc-key" });
+    assert.deepEqual(inspected?.presets.map(item => [item.id, item.label, item.credential, item.thinking]), [
+      ["ds-32k", "DeepSeek 32K", "missing", "on"],
+      ["cc-think", "DeepSeek 深度思考", "present", "high"],
+    ]);
+
+    const requests: { thinking?: unknown; reasoning_effort?: unknown; messages: { role: string; reasoning_content?: string; content: unknown }[] }[] = [];
+    const resolved = resolveAssistantModel(createDemoModel, { COMMAND_CODE_API_KEY: "test-cc-key" }, {
+      models: parsed.models!,
+      fetch: async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        requests.push(body);
+        if (requests.length === 1) {
+          return response({
+            role: "assistant",
+            reasoning_content: "need to double 5 first",
+            tool_calls: [{ index: 0, id: "call-1", type: "function", function: { name: "double", arguments: '{"value":5}' } }],
+          }, "tool_calls");
+        }
+        return response({ role: "assistant", reasoning_content: "got 10", content: "10" });
+      },
+    });
+    assert.equal(resolved.modelAlias, "command-code/cc-think");
+    assert.equal(resolved.thinking, "high");
+
+    const store = new InMemoryAgentStore();
+    const runtime = new DefaultAgentRuntime({
+      store,
+      catalog: new InMemoryAgentCatalog([{
+        id: "think-test", version: "1", instructions: "Use double", model: resolved.modelAlias, tools: ["double"],
+        limits: { maxSteps: 3, totalTimeoutMs: 5_000, stepTimeoutMs: 2_000 },
+      }]),
+      loop: new AiSdkAgentLoop({
+        models: new InMemoryModelRegistry({ [resolved.modelAlias]: resolved.model }),
+        tools: new ToolRegistry([{
+          metadata: { name: "double", version: "1", risk: "read", timeoutMs: 1_000, idempotent: true },
+          tool: tool({ inputSchema: z.object({ value: z.number() }), execute: ({ value }) => ({ value: value * 2 }) }),
+        }]),
+      }),
+    });
+    const handle = await runtime.run({
+      agentId: "think-test", threadId: "think-thread",
+      messages: [{ id: "u1", role: "user", parts: [{ type: "text", text: "Double 5" }] }],
+    });
+    const runResult = await handle.result;
+    assert.equal(runResult.status, "completed");
+    assert.equal(runResult.text, "10");
+    assert.deepEqual(requests[0]!.thinking, { type: "enabled" });
+    assert.equal(requests[0]!.reasoning_effort, "high");
+    const step1Assistant = requests[1]!.messages.find(message => message.role === "assistant");
+    assert.equal(step1Assistant?.reasoning_content, "need to double 5 first");
+
+    await streamText({ model: resolved.backgroundModel, prompt: "summarize", maxRetries: 0 }).text;
+    assert.deepEqual(requests[2]!.thinking, { type: "disabled" });
+    assert.equal(requests[2]!.reasoning_effort, "off");
+
+    const smallPreset = parsed.models!.presets[0]!;
+    const smallModel = resolveAssistantModel(createDemoModel, { DEEPSEEK_API_KEY: "test-ds-key" }, {
+      models: { activePreset: "ds-32k", presets: parsed.models!.presets },
+    });
+    const smallBudget = effectiveContextBudget(defaultContextBudget(), resolveModelContextWindow(smallModel.model, {}, { activePreset: smallPreset }));
+    const largeBudget = effectiveContextBudget(defaultContextBudget(), resolveModelContextWindow(resolved.model, {}, { activePreset: resolved.activePreset }));
+    assert.equal(smallBudget.contextWindowTokens, 32_768);
+    assert.equal(availableInputTokens(smallBudget), 26_624);
+    assert.equal(largeBudget.contextWindowTokens, 128_000);
+    assert.equal(availableInputTokens(largeBudget), 91_136);
+  });
 });

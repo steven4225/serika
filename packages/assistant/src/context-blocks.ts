@@ -123,6 +123,7 @@ export function fitMessageProjection(message: UIMessage, maxTokens: number): { m
       return chars.length <= perPart ? text : chars.slice(0, Math.ceil(perPart / 2)).join("") + marker + chars.slice(chars.length - Math.floor(perPart / 2)).join("");
     };
     if (part.type === "text") return { ...part, text: clip(part.text) };
+    if (part.type === "reasoning") return { ...part, text: clip(part.text) };
     if (part.type === "dynamic-tool" && part.state === "output-available") return { ...part, input: { excerpt: clip(JSON.stringify(part.input)) }, output: clip(JSON.stringify(part.output)) };
     if (part.type === "dynamic-tool" && part.state === "output-error") return { ...part, input: { excerpt: clip(JSON.stringify(part.input)) }, errorText: clip(part.errorText) };
     return part;

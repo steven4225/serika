@@ -1,4 +1,4 @@
-import { identifyProject, configureCliModel, createDemoModel, createRuntimeApp, readinessExitCode, type RuntimeApp } from "@serika/assistant";
+import { identifyProject, createDemoModel, createRuntimeApp, readTuiModuleConfig, readinessExitCode, resolveAssistantModel, type RuntimeApp } from "@serika/assistant";
 import { checkTuiStartup } from "./startup-check.js";
 import { runTui } from "./tui.js";
 import { resolveCliHome } from "./application-home.js";
@@ -11,16 +11,24 @@ if (args.includes("--check")) {
   process.stdout.write(`${JSON.stringify(snapshot, null, 2)}\n`);
   process.exit(readinessExitCode(snapshot));
 }
-const { modelAlias, model } = configureCliModel(createDemoModel);
+const parsedTui = args[0] === "--tui" ? parseTuiArgs(args.slice(1)) : undefined;
+const previewTui = parsedTui ? await resolveCliHome(parsedTui, { cwd: process.cwd(), env: process.env, initialize: false }) : undefined;
+const configuredModels = previewTui?.configPath ? (await readTuiModuleConfig(previewTui.configPath)).models : undefined;
+const { modelAlias, model, backgroundModel } = resolveAssistantModel(
+  createDemoModel,
+  process.env,
+  configuredModels ? { models: configuredModels } : undefined,
+);
 // `--tui [directory] [flags]` assembles the full assistant; anything else runs
 // the offline demo, whose optional first argument is the transcript directory.
-const tuiArgs = args[0] === "--tui" ? await resolveCliHome(parseTuiArgs(args.slice(1)), { cwd: process.cwd(), env: process.env, initialize: true }) : undefined;
+const tuiArgs = parsedTui ? await resolveCliHome(parsedTui, { cwd: process.cwd(), env: process.env, initialize: true }) : undefined;
 const { directory, ...assistant } = tuiArgs ?? { directory: args[0] };
 const app = await createRuntimeApp({
   ...(directory !== undefined ? { directory } : {}),
   ...(tuiArgs ? { assistant } : {}),
   modelAlias,
   model,
+  backgroundModel,
   output: process.stdout,
   env: process.env,
   cwd: process.cwd(),

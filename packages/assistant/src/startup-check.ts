@@ -48,7 +48,7 @@ export async function checkAssistantStartup(
 ): Promise<ReadinessSnapshot> {
   const cwd = options.cwd ?? process.cwd();
   const env = options.env ?? process.env;
-  const inspected = inspectCliModelConfig(env);
+  let inspected = inspectCliModelConfig(env);
   const checks: ReadinessCheck[] = [];
   const identity: ReadinessSnapshot["identity"] = {
     workspace: null,
@@ -57,11 +57,10 @@ export async function checkAssistantStartup(
     temporaryDirectoryOnLaunch: true,
     temporaryThreadOnLaunch: true,
   };
-  if (inspected.error) {
-    checks.push({ id: "model", level: "error", message: inspected.error, blocking: true });
-  } else {
-    checks.push({ id: "model", level: "ok", message: `Model ${inspected.alias}/${inspected.modelId}; credential ${inspected.credential}`, blocking: false });
-  }
+  const modelCheck = (current: typeof inspected): ReadinessCheck => current.error
+    ? { id: "model", level: "error", message: current.error, blocking: true }
+    : { id: "model", level: "ok", message: `Model ${current.alias}/${current.modelId}; credential ${current.credential}`, blocking: false };
+  checks.push(modelCheck(inspected));
   checks.push({ id: "model-connectivity", level: "unchecked", message: "Model connectivity not checked (no network request)", blocking: false });
 
   try {
@@ -75,6 +74,10 @@ export async function checkAssistantStartup(
       cwd,
       todoistTimeZone: env.RUNLOOM_TODOIST_TIMEZONE?.trim() || undefined,
     });
+    if (config.models?.activePreset) {
+      inspected = inspectCliModelConfig(env, config.models);
+      checks[0] = modelCheck(inspected);
+    }
     identity.workspace = config.workspaceRoot;
     const registrations = config.automation?.skills ?? [];
     if (registrations.length && config.workspaceRoot === null) throw new Error("External Skills require an explicit workspace identity");

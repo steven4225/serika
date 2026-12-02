@@ -1,4 +1,4 @@
-import { InvalidToolInputError, JSONParseError, TypeValidationError, type DynamicToolUIPart } from "ai";
+import { InvalidToolInputError, JSONParseError, TypeValidationError, type DynamicToolUIPart, type ProviderMetadata } from "ai";
 import { AgentError, type AgentErrorData } from "@serika/core";
 
 export interface PendingToolCall {
@@ -7,6 +7,7 @@ export interface PendingToolCall {
   input: unknown;
   invalid: boolean;
   validationError?: unknown;
+  providerMetadata?: ProviderMetadata | undefined;
 }
 
 export function invalidInputHint(call: PendingToolCall, schemaFields: readonly string[]): string {
@@ -94,7 +95,17 @@ export function toolOutcomeUnknown(
 export function validateToolExecutionDecision(
   value: unknown,
   toolName: string,
-): { allow: true } | { allow: false; reason: string } {
+): { allow: true } | { allow: false; reason: string };
+export function validateToolExecutionDecision(
+  value: unknown,
+  toolName: string,
+  options: { allowApprovalDeferred: true },
+): { allow: true } | { allow: false; reason: string; approvalRequired?: true };
+export function validateToolExecutionDecision(
+  value: unknown,
+  toolName: string,
+  options?: { allowApprovalDeferred?: boolean },
+): { allow: true } | { allow: false; reason: string; approvalRequired?: true } {
   if (typeof value !== "object" || value === null) {
     throw toolPrecheckError(
       toolName,
@@ -102,7 +113,7 @@ export function validateToolExecutionDecision(
     );
   }
 
-  const decision = value as { allow?: unknown; reason?: unknown };
+  const decision = value as { allow?: unknown; reason?: unknown; approvalRequired?: unknown };
   if (typeof decision.allow !== "boolean") {
     throw toolPrecheckError(
       toolName,
@@ -110,6 +121,9 @@ export function validateToolExecutionDecision(
     );
   }
   if (decision.allow) return { allow: true };
+  if (options?.allowApprovalDeferred && decision.approvalRequired === true) {
+    return { allow: false, reason: "approval_required", approvalRequired: true };
+  }
   if (typeof decision.reason !== "string" || decision.reason.trim().length === 0) {
     throw toolPrecheckError(
       toolName,
@@ -130,5 +144,6 @@ export function toolResultError(
     state: "output-error",
     input: call.input,
     errorText: `${error.code}: ${error.message}`,
+    ...(call.providerMetadata ? { callProviderMetadata: call.providerMetadata } : {}),
   };
 }

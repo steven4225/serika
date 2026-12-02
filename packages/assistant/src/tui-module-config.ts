@@ -13,6 +13,7 @@ import {
 import { z } from "zod";
 import type { DirectoryAuthorization } from "./directory-access.js";
 import { resolveConfiguredTodoistTimeZone, resolveShorthandTodoistTimeZone, todoistModuleConfigSchema } from "./modules/todoist-module.js";
+import { MODEL_PROVIDERS, MODEL_THINKING_MODES, type ModelsConfig } from "./model-config.js";
 import { validModelPrice, type ModelPrice } from "./model-usage.js";
 import { herdrTargetSchema, type HerdrTarget } from "./herdr.js";
 import { computerConfigSchema, type ComputerConfig } from "./modules/computer-module.js";
@@ -101,6 +102,7 @@ export interface ResolvedTuiModuleConfig {
   automation?: AutomationConfig;
   modelPricing?: readonly ModelPrice[];
   modelContextWindows?: readonly import("./context-budget.js").ModelContextWindow[];
+  models?: ModelsConfig;
 }
 
 export interface AutomationConfig {
@@ -208,6 +210,24 @@ const tuiModuleConfigSchema = z
       contextWindowTokens: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }).strict()).max(16).refine(windows =>
       new Set(windows.map(item => JSON.stringify([item.provider, item.modelId]))).size === windows.length,
       "Duplicate provider/model context window").optional(),
+    models: z.object({
+      activePreset: nonEmptyString.nullable().optional(),
+      presets: z.array(z.object({
+        id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
+        label: nonEmptyString.max(64).optional(),
+        provider: z.enum(MODEL_PROVIDERS),
+        modelId: nonEmptyString.max(128),
+        contextWindowTokens: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+        thinking: z.enum(MODEL_THINKING_MODES).optional(),
+      }).strict()).max(16),
+    }).strict().superRefine((models, ctx) => {
+      if (new Set(models.presets.map(preset => preset.id)).size !== models.presets.length) {
+        ctx.addIssue({ code: "custom", message: "Duplicate model preset id" });
+      }
+      if (models.activePreset !== undefined && models.activePreset !== null && !models.presets.some(preset => preset.id === models.activePreset)) {
+        ctx.addIssue({ code: "custom", message: "activePreset must reference an existing preset id" });
+      }
+    }).optional(),
     automation: automationConfigSchema.optional(),
     run: z
       .object({
@@ -261,6 +281,7 @@ export interface TuiModuleConfig {
   automation?: AutomationConfig | undefined;
   modelPricing?: ModelPrice[] | undefined;
   modelContextWindows?: import("./context-budget.js").ModelContextWindow[] | undefined;
+  models?: ModelsConfig | undefined;
 }
 
 function configPathFromArgs(args: AssistantAssembly): string | undefined {
@@ -618,6 +639,7 @@ async function resolveConfiguredMode(
     ...(config.automation ? { automation: config.automation } : {}),
     ...(config.modelPricing ? { modelPricing: config.modelPricing } : {}),
     ...(config.modelContextWindows ? { modelContextWindows: config.modelContextWindows } : {}),
+    ...(config.models ? { models: config.models } : {}),
   };
 }
 

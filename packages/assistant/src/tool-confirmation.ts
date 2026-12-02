@@ -430,6 +430,9 @@ export function createToolConfirmation(
     if (trustDecision(input.toolName, input.input, false)) {
       return Promise.resolve({ allow: true });
     }
+    if (input.onlyAutoApprove === true) {
+      return Promise.resolve({ allow: false, reason: "Interactive approval required", approvalRequired: true });
+    }
     if (pending !== undefined) {
       throw new Error("Tool confirmation is already pending");
     }

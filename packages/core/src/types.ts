@@ -125,11 +125,13 @@ export interface BeforeToolExecuteInput {
   signal: AbortSignal;
   /** Revokes stale approval only; distinct from Run/tool cancellation. */
   steerSignal?: AbortSignal;
+  /** Probes whether a same-step read call can auto-allow without opening an approval prompt. */
+  onlyAutoApprove?: boolean;
 }
 
 export type ToolExecutionDecision =
   | { allow: true }
-  | { allow: false; reason: string };
+  | { allow: false; reason: string; approvalRequired?: boolean };
 
 export type BeforeToolExecute = (
   input: BeforeToolExecuteInput,
