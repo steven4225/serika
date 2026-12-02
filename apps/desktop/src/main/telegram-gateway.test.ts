@@ -149,6 +149,35 @@ const callback = (id: number, data: string, messageId: number, userId = 42): Tel
   callback_query: { id: `callback-${id}`, data, from: { id: userId, is_bot: false, first_name: "Owner" },
     message: { message_id: messageId, chat: { id: userId, type: "private" }, from: { id: 100, is_bot: true, first_name: "Serika" } } } });
 
+it("Telegram long WorkTask approval previews identify omitted terms and show where to read them", async () => {
+  const tail = "须本人验收 [y/n] 的说明";
+  for (const count of [1, 3, 10]) {
+    const f = await fixture(async n => response(n === 1 ? { name: "work_task_create", input: {
+      goal: "整理项目", constraints: Array.from({ length: count }, (_, i) => `${i}:${"a".repeat(895)}`),
+      acceptance: [{ id: "review", description: tail, method: "human", required: true, verification: { kind: "human" } }],
+    } } : undefined));
+    try {
+      await f.bind(); await f.gateway.receive(update(2, "保存工作任务：整理项目"));
+      await until(() => f.store.snapshot().deliveries.some(x => x.key.startsWith("approval:") && x.state === "submitted"));
+      const card = f.store.snapshot().deliveries.find(x => x.key.startsWith("approval:"))!;
+      assert.doesNotMatch(card.text, /允许保存这条尚未开始的任务？/);
+      const keyboard = f.keyboards[0]!.markup as { inline_keyboard: { text: string }[][] };
+      assert.equal(keyboard.inline_keyboard[0]![0]!.text, "确认保存");
+      if (count === 1) { assert.ok(card.text.includes(tail)); assert.doesNotMatch(card.text, /截断|省略|仅显示/); }
+      else { assert.ok(!card.text.includes(tail)); assert.match(card.text, /\/details/); }
+      await f.gateway.receive(update(3, "/details"));
+      const details = f.store.snapshot().deliveries.find(x => x.key === "input:42:3")!;
+      assert.doesNotMatch(details.text, /允许保存这条尚未开始的任务？/);
+      if (count === 10) { assert.ok(!details.text.includes(tail)); assert.match(details.text, /桌面.*待确认/); }
+      else { assert.ok(details.text.includes(tail)); }
+      assert.equal(f.calls(), 1);
+      assert.ok(f.host.current.snapshot().pendingApproval);
+      const code = /允许 ([A-F0-9]{10})/.exec(card.text)![1]!;
+      await f.gateway.receive(update(4, `拒绝 ${code}`));
+    } finally { await f.cleanup(); }
+  }
+});
+
 it("package2: phone button saves one reminder, emits host readback, and delivers its due result once", async () => {
   const f = await fixture(async n => response(n === 1 ? { name: "task_create", input: { prompt: "手机按钮提醒", runAt: new Date(Date.now() + 120_000).toISOString(), arrangement: reminder } } : undefined, "模型乱说：保存失败，请去电脑批准。"));
   try {
