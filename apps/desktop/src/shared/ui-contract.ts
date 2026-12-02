@@ -25,7 +25,8 @@ import type { ContextBudgetConfig } from "@serika/assistant";
 import type { RssAction, RssInbox, RssResult, RssView } from "@serika/assistant";
 import type { WorkTask, WorkTaskInputs, WorkTaskResult, WorkTaskReadInput, WorkTaskArtifactInput, WorkTaskReadResult, WorkTaskDeliveryDraft, WorkTaskArtifactPreview } from "./work-tasks.js";
 import type { WorkTaskContinuation } from "./work-tasks.js";
-import type { MemoryResult } from "@serika/assistant";
+import type { MemoryResult, InspectedModelPreset, InspectedModelsView, ModelThinkingMode } from "@serika/assistant";
+export type { InspectedModelPreset, InspectedModelsView, ModelThinkingMode } from "@serika/assistant";
 
 /**
  * The only surface between the Electron main process and the renderer.
@@ -87,6 +88,7 @@ export type ComputerConnectionCheck = { executable: string; permissions: "not_ch
 
 export type DirectoryAuthorization = Awaited<ReturnType<typeof import("@serika/assistant").resolveTuiModuleConfig>>["authorizedDirectories"][number];
 export interface DirectorySettingsInput { directories: readonly DirectoryAuthorization[]; expectedDirectories: readonly DirectoryAuthorization[] }
+export interface ModelPresetSelectionInput { presetId: string; expectedPresetId: string | null }
 
 export interface AppInfo {
   terminalTarget?: HerdrTarget;
@@ -106,6 +108,8 @@ export interface AppInfo {
   configPath?: string | null;
   modelAlias: string;
   modelId?: string;
+  thinking?: ModelThinkingMode;
+  models?: InspectedModelsView;
   computer: { enabled: boolean; allowedBundleIds: string[] };
   identitySource?: "saved" | "explicit";
   threadId: string;
@@ -153,7 +157,7 @@ export interface UiSnapshot {
 
 export type MainToRenderer =
   | { type: "task-result-available" }
-  | { type: "identity-changed"; info: AppInfo; reason?: "modules" | "context" | "directories"; configurationError?: string }
+  | { type: "identity-changed"; info: AppInfo; reason?: "modules" | "context" | "directories" | "models"; configurationError?: string }
   | { type: "state"; state: UiState }
   | { type: "output"; text: string }
   /** Structured Home; `null` clears the panel while a fresh snapshot is read. */
@@ -245,6 +249,7 @@ export interface RendererApi {
   setAuthorizedDirectories?(input: DirectorySettingsInput): Promise<void>;
   pickDirectory?(options?: { title?: string; defaultPath?: string }): Promise<string | null>;
   setModuleEnabled?(input: { id: string; enabled: boolean; expectedEnabled: boolean }): Promise<void>;
+  setModelPreset?(input: ModelPresetSelectionInput): Promise<void>;
   getRssSubscriptions(): Promise<RssResult<RssView>>;
   updateRssSubscriptions(input: RssAction): Promise<RssResult<RssView>>;
   getRssInbox(): Promise<RssResult<RssInbox>>;

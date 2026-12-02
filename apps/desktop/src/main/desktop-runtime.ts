@@ -8,13 +8,13 @@ import { assistantDataPaths, assertExperimentalDataPaths, selectProject } from "
 import type { LanguageModel } from "ai";
 import { createRuntimeApp, type TaskAutomationHost } from "@serika/assistant";
 import { createAssistantController } from "@serika/assistant";
-import { resolveTuiModuleConfig } from "@serika/assistant";
-import { enableDesktopMemory, resolveDesktopConfig } from "./desktop-config.js";
+import { inspectModelPresets, resolveAssistantModel, resolveTuiModuleConfig } from "@serika/assistant";
+import { enableDesktopMemory, isDesktopTestMock, resolveDesktopConfig } from "./desktop-config.js";
 import { createDesktopThread, listDesktopThreads, resolveDesktopIdentity, selectDesktopThread, type DesktopIdentityResolution } from "./desktop-identity.js";
 import { inspectThread } from "./thread-history.js";
 import { RuntimeBridge, TeeOutput, type Send } from "./runtime-bridge.js";
-import { changeDirectorySettings, changeModuleSetting, changeAutonomySetting, changeTelegramAutonomySetting, type AutonomySettingInput, ConfigCommitUncertainError, type ModuleSettingInput } from "./module-settings.js";
-import { AppInfo, type DirectorySettingsInput } from "../shared/ui-contract.js";
+import { changeDirectorySettings, changeModelPresetSetting, changeModuleSetting, changeAutonomySetting, changeTelegramAutonomySetting, type AutonomySettingInput, ConfigCommitUncertainError, type ModuleSettingInput } from "./module-settings.js";
+import { AppInfo, type DirectorySettingsInput, type ModelPresetSelectionInput } from "../shared/ui-contract.js";
 import { readLoadedBuild } from "./build-identity.js";
 import { createPomodoroService, type PomodoroService } from "@serika/assistant";
 import { ExecutionRecordStore } from "@serika/assistant";
@@ -26,7 +26,7 @@ import { exportBackup } from "./backup.js";
 import { ConversationDraftStore } from "./conversation-draft-store.js";
 import { MAX_CONVERSATION_DRAFT_BYTES } from "../shared/conversation-drafts.js";
 
-interface Options { applicationHome: string; cwd: string; env: NodeJS.ProcessEnv; modelAlias: string; modelId?: string; model: LanguageModel; send: Send; taskAutomation?: TaskAutomationHost; /** Ownership transfers to this host, including final disposal. */ pomodoroService?: PomodoroService }
+interface Options { applicationHome: string; cwd: string; env: NodeJS.ProcessEnv; modelAlias: string; modelId?: string; model: LanguageModel; modelFetch?: typeof fetch; send: Send; taskAutomation?: TaskAutomationHost; /** Ownership transfers to this host, including final disposal. */ pomodoroService?: PomodoroService }
 
 /** Owns desktop selection only. Each selected Thread still uses the original controller/loop. */
 export class DesktopRuntime {
@@ -155,10 +155,26 @@ export class DesktopRuntime {
   async #make(identity: DesktopIdentityResolution): Promise<RuntimeBridge> {
     const config = await resolveTuiModuleConfig({ dataDirectory: join(this.#options.applicationHome, "data"), configPath: identity.configPath }, { cwd: this.#options.cwd });
     if (config.workspaceRoot !== identity.workspaceRoot) throw new Error("配置工作区已变化，请恢复原工作区配置后重新连接；不会混入其他工作区");
+    const useMock = isDesktopTestMock(this.#options.env);
+    const selectedModel = config.models !== undefined && !useMock && (config.models.activePreset != null || this.#options.env.RUNLOOM_MODEL !== undefined)
+      ? resolveAssistantModel(() => this.#options.model, this.#options.env, {
+          models: config.models,
+          ...(this.#options.modelFetch ? { fetch: this.#options.modelFetch } : {}),
+        })
+      : {
+          modelAlias: this.#options.modelAlias,
+          modelId: this.#options.modelId,
+          model: this.#options.model,
+          backgroundModel: undefined as LanguageModel | undefined,
+          thinking: "off" as const,
+        };
+    const inspectedModels = inspectModelPresets(config.models, this.#options.env);
     const output = new TeeOutput(this.#send);
     const app = await createRuntimeApp({
       directory: identity.transcriptDirectory, assistant: { threadId: identity.threadId, configPath: identity.configPath, dataDirectory: join(this.#options.applicationHome, "data") },
-      modelAlias: this.#options.modelAlias, model: this.#options.model, output, env: this.#options.env, cwd: this.#options.cwd,
+      modelAlias: selectedModel.modelAlias, model: selectedModel.model,
+      ...(selectedModel.backgroundModel ? { backgroundModel: selectedModel.backgroundModel } : {}),
+      output, env: this.#options.env, cwd: this.#options.cwd,
       project: await selectProject({ dataDirectory: join(this.#options.applicationHome, "data"), defaultDirectory: config.configuredProjectDirectory }),
       pomodoroService: this.#pomodoroService,
       allowDirectoryTaskReads: true,
@@ -182,8 +198,11 @@ export class DesktopRuntime {
     try {
       // Await lease acquisition/recovery before publishing the new identity.
       await controller.runs.list();
-      return new RuntimeBridge(app, controller, { modelAlias: this.#options.modelAlias,
-        ...(this.#options.modelId === undefined ? {} : { modelId: this.#options.modelId }), temporaryThread: false, temporaryDirectory: false,
+      return new RuntimeBridge(app, controller, { modelAlias: selectedModel.modelAlias,
+        ...(selectedModel.modelId === undefined ? {} : { modelId: selectedModel.modelId }),
+        ...(selectedModel.thinking !== "off" ? { thinking: selectedModel.thinking } : {}),
+        ...(inspectedModels === undefined ? {} : { models: inspectedModels }),
+        temporaryThread: false, temporaryDirectory: false,
         identitySource: identity.identitySource, entryMode: this.#options.env.RUNLOOM_DESKTOP_TEST === "1" ? "test" : "daily" }, output, this.#send);
     } catch (error) { await controller.shutdown(); throw error; }
   }
@@ -228,7 +247,7 @@ export class DesktopRuntime {
     } finally { this.#changing = false; }
   }
 
-  async #replace(select: () => Promise<DesktopIdentityResolution>, reuseUnchanged = false, settings?: { rollback: () => Promise<void>; reason?: "modules" | "context" | "directories" }, activate?: () => Promise<void>): Promise<void> {
+  async #replace(select: () => Promise<DesktopIdentityResolution>, reuseUnchanged = false, settings?: { rollback: () => Promise<void>; reason?: "modules" | "context" | "directories" | "models" }, activate?: () => Promise<void>): Promise<void> {
     this.#assertIdle();
     this.#changing = true;
     this.#options.send({ type: "state", state: { kind: "command", name: "thread-switch" } });
@@ -282,6 +301,7 @@ export class DesktopRuntime {
         throw error;
       } finally {
         this.#changing = false;
+        if (this.#available) this.#options.send({ type: "state", state: this.#bridge.snapshot().state });
         this.#options.send({ type: "identity-changed", info: this.info(), ...(settings ? { reason: settings.reason ?? "modules", ...(configurationError ? { configurationError } : {}) } : {}) });
       }
     })();
@@ -338,6 +358,13 @@ export class DesktopRuntime {
     }, false, { rollback: async () => { await undo?.(); } });
     // Unrelated adapter disposal and failed/rolled-back changes never cancel.
     if (input.id === "pomodoro" && !input.enabled) this.#pomodoroService.cancel();
+  }
+  async setModelPreset(input: ModelPresetSelectionInput) {
+    let undo: (() => Promise<void>) | undefined;
+    await this.#replace(async () => {
+      undo = await changeModelPresetSetting(this.#identity.configPath, input, { cwd: this.#options.cwd, dataDirectory: join(this.#options.applicationHome, "data") });
+      return this.#identity;
+    }, false, { reason: "models", rollback: async () => { await undo?.(); } });
   }
   #computerConnection() { return new ComputerConnection({ configPath: this.#identity.configPath, cwd: this.#options.cwd, env: this.#options.env, directory: this.current.info().projectDirectory, dataDirectory: join(this.#options.applicationHome, "data") }); }
   getComputerConnection() { return this.#computerConnection().view(); }

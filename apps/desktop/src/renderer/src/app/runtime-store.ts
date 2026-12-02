@@ -6,6 +6,7 @@ import { draftScope, type ConversationDraftState, type UncertainSteer } from "..
 import type { RecordDetailState, RecordsState } from "../records.js";
 import { mergeSteerRecords } from "../../../shared/steer.js";
 import { humanFacingTitle } from "../../../shared/human-title.js";
+import { settingsRefreshNeedsRemount } from "../personal/settings-model.js";
 import { commandError } from "./command-error.js";
 import { ShellProgressBuffer } from "../../../shared/shell-progress.js";
 import {
@@ -561,7 +562,9 @@ export function createRuntimeStore({ bridge }: RuntimeStoreOptions, initial: Run
         window.addEventListener("focus", refreshVisible);
         document.addEventListener("visibilitychange", refreshVisible);
       }
-      const refreshTimer = typeof window === "undefined" ? undefined : setInterval(() => { if (current.state.kind !== "idle") refreshVisible(); }, 1000);
+      const refreshTimer = typeof window === "undefined" ? undefined : setInterval(() => {
+        if (current.state.kind !== "idle" && !(current.state.kind === "command" && current.state.name === "thread-switch")) refreshVisible();
+      }, 1000);
       const onMessage = (message: MainToRenderer): void => {
         generation += 1;
         store.receive(message);
@@ -571,7 +574,10 @@ export function createRuntimeStore({ bridge }: RuntimeStoreOptions, initial: Run
             return;
           case "identity-changed":
             observeLifecycle("identity-changed");
-            return; // The outer App remounts this view for the new controller.
+            if (!settingsRefreshNeedsRemount(message)) {
+              store.setInfo(message.info);
+            }
+            return; // Thread/workspace switches and failed module saves remount via App.
           case "state":
             {
               observeLifecycle(lifecycleKey(message.state));

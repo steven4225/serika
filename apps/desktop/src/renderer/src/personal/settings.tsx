@@ -8,6 +8,7 @@ import { BuildIdentityPanel } from "../build-identity-panel.js";
 import { BackupPanel } from "../backup-panel.js";
 import { ResidentServicePanel } from "../resident-service-panel.js";
 import { DailyAutomation } from "../daily-automation-panel.js";
+import { ModelPresetSetting } from "../model-preset-picker.js";
 import { readWhenHostReady, settingsBackTarget, settingsCopy, SETTINGS_CONNECTION_ROWS, SETTINGS_OTHER_ROWS, takeHostRead, type HostReadResult, type SettingsListTarget, type SettingsRoute } from "./settings-model.js";
 
 export function SettingsFrame({ route, onBack, children }: { route: SettingsRoute; onBack: () => void; children: ReactNode }) {
@@ -32,13 +33,14 @@ export function SettingsHome({ info, busy, onOpen }: {
   </>;
 }
 
-export function SettingsGeneral({ appearance, busy, onAppearance }: { appearance: "dark" | "light"; busy: boolean; onAppearance: () => void }) {
+export function SettingsGeneral({ info = null, appearance, busy, onAppearance }: { info?: AppInfo | null; appearance: "dark" | "light"; busy: boolean; onAppearance: () => void }) {
   return <section className="settings-detail" aria-label="通用">
     <RowGroup>
       <div className="settings-row" role="group"><span className="settings-row-copy"><strong>外观</strong><small>{appearance === "dark" ? "深色" : "浅色"}</small></span>
         <button type="button" className="ghost" aria-label={appearance === "dark" ? "切换为浅色外观" : "切换为深色外观"} onClick={onAppearance}>{appearance === "dark" ? "浅色" : "深色"}</button>
       </div>
     </RowGroup>
+    {info ? <ModelPresetSetting info={info} busy={busy} /> : null}
   </section>;
 }
 

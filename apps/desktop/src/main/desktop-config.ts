@@ -7,6 +7,10 @@ import { updateDesktopConfig } from "./module-settings.js";
 export const DESKTOP_DEFAULT_TOTAL_TIMEOUT_MS = 600_000;
 export const DESKTOP_DEFAULT_SHELL_TIMEOUT_MS = 300_000;
 
+export function isDesktopTestMock(env: NodeJS.ProcessEnv): boolean {
+  return env.RUNLOOM_MODEL === "mock" || (env.RUNLOOM_DESKTOP_TEST === "1" && !env.RUNLOOM_MODEL);
+}
+
 export interface DesktopConfigResolution {
   configPath: string;
   generated: boolean;
