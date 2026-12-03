@@ -189,3 +189,11 @@ it("a settings save that applied keeps the page mounted and the user on the same
   const app = await readAppSource();
   assert.match(app, /if \(settingsRefreshNeedsRemount\(message\)\) setIdentityGeneration/);
 });
+
+it("settings scroll children do not flex-shrink and base button exclusions use zero-specificity :where", async () => {
+  const css = await readFile(new URL("./settings.css", import.meta.url), "utf8");
+  assert.match(css, /\.personal-settings-body > \*[\s\S]*?\{\s*flex-shrink:\s*0;\s*\}/);
+  assert.match(css, /\.settings-group\s*\{[^}]*flex-shrink:\s*0;/);
+  assert.doesNotMatch(css, /button:not\(/);
+  assert.match(css, /button:where\(:not\(/);
+});

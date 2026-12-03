@@ -1,5 +1,7 @@
 .personal-settings { display: flex; flex-direction: column; gap: 16px; min-width: 0; padding: 4px 0 28px; color: var(--text); }
 .personal-settings-body { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.personal-settings-body > *,
+.personal-settings :is(.settings-detail, .skills-page, .capability-page) > * { flex-shrink: 0; }
 .personal-settings h1, .personal-settings h2, .personal-settings h3, .personal-settings p { margin: 0; }
 .personal-settings :is(p, small, dd, li, code, strong, summary) { min-width: 0; overflow-wrap: anywhere; }
 .personal-settings button { font: inherit; color: inherit; cursor: pointer; }
@@ -63,7 +65,7 @@
 .settings-mode strong { font-size: 16px; }
 .settings-mode-mark { position: absolute; top: 16px; right: 16px; width: 18px; height: 18px; border-radius: 50%; border: 1.5px solid #b7b1bc; }
 .settings-mode[aria-checked="true"] .settings-mode-mark { border-color: var(--text); background: radial-gradient(circle, var(--text) 0 5px, transparent 6px); }
-.settings-group { display: flex; flex-direction: column; overflow: hidden; }
+.settings-group { display: flex; flex-direction: column; flex-shrink: 0; overflow: hidden; }
 .personal-layout .settings-row { display: flex; align-items: center; gap: 12px; width: 100%; min-width: 0; padding: 14px 20px; border: 0; border-radius: 0; background: transparent; text-align: left; box-shadow: none; }
 .personal-layout .settings-row + .settings-row { box-shadow: inset 0 1px 0 var(--line); }
 .settings-row:hover:not(:disabled) { background: #ffffffb3; }
@@ -112,16 +114,16 @@
  * 1. Primary (.btn-primary / .allow / .settings-manage-button): solid brand charcoal pill, legible when disabled
  * 2. Secondary (default action button / .btn-secondary / legacy .ghost): soft-bordered capsule
  * 3. Danger (.btn-danger / .deny): subtle bordered/text capsule with soft red hover feedback */
-.personal-layout .personal-settings button:not(.settings-row):not(.page-back):not(.settings-mode):not(.personal-entry-card):not(.capability-switch):not(.memory-row) {
+.personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .settings-mode, .personal-entry-card, .capability-switch, .memory-row)) {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; max-width: 100%;
   min-height: 32px; padding: 5px 14px; border-radius: 99px; border: 1px solid var(--line-strong);
   background: #ffffff73; color: var(--text); font-size: 13px; font-weight: 500; line-height: 1.35;
   white-space: normal; overflow-wrap: anywhere; text-align: center; transition: background-color .15s, border-color .15s, color .15s, opacity .15s;
 }
-.personal-layout .personal-settings button:not(.settings-row):not(.page-back):not(.settings-mode):not(.personal-entry-card):not(.capability-switch):not(.memory-row):hover:not(:disabled) {
+.personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .settings-mode, .personal-entry-card, .capability-switch, .memory-row)):where(:hover:not(:disabled)) {
   background: var(--sunken); border-color: var(--muted);
 }
-.personal-layout .personal-settings button:not(.settings-row):not(.page-back):not(.settings-mode):not(.personal-entry-card):not(.capability-switch):not(.memory-row):disabled {
+.personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .settings-mode, .personal-entry-card, .capability-switch, .memory-row)):where(:disabled) {
   opacity: .5; cursor: not-allowed;
 }
 .personal-layout .personal-settings button:is(.btn-primary, .allow, .settings-manage-button) {
@@ -208,10 +210,10 @@
 .personal-theme-dark .personal-settings select {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23bbb8d1' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2.5 4.5 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E");
 }
-.personal-theme-dark .personal-layout .personal-settings button:not(.settings-row):not(.page-back):not(.settings-mode):not(.personal-entry-card):not(.capability-switch):not(.memory-row) {
+.personal-theme-dark .personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .settings-mode, .personal-entry-card, .capability-switch, .memory-row)) {
   background: #ffffff0f; border-color: var(--line-strong); color: var(--text);
 }
-.personal-theme-dark .personal-layout .personal-settings button:not(.settings-row):not(.page-back):not(.settings-mode):not(.personal-entry-card):not(.capability-switch):not(.memory-row):hover:not(:disabled) {
+.personal-theme-dark .personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .settings-mode, .personal-entry-card, .capability-switch, .memory-row)):where(:hover:not(:disabled)) {
   background: #ffffff1c; border-color: var(--muted);
 }
 .personal-theme-dark .personal-layout .personal-settings button:is(.btn-primary, .allow, .settings-manage-button) {
