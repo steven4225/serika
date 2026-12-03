@@ -116,7 +116,7 @@ export function useWorkTasks(enabled: boolean, busy: boolean, refreshToken: numb
   }, [enabled, refreshToken, refresh, remember]);
 
   const select = (id: string) => {
-    if (id === selected.current) return;
+    if (inFlight.current || id === selected.current) return;
     ++request.current; remember(id); setTask(null); setNotice(null); reread();
   };
   const hydrated = draftReady && draftIdentity.current === scopeIdentity;
