@@ -42,6 +42,16 @@ function textStream(text: string) {
   };
 }
 
+const REAL_FILESYSTEM_MCP_PACKAGE = "@modelcontextprotocol/server-filesystem@2.4.1";
+
+async function resolveNpmCache(root: string): Promise<string> {
+  const configured = process.env.SERIKA_MCP_NPM_CACHE?.trim() || process.env.NPM_CONFIG_CACHE?.trim();
+  if (configured) return configured;
+  const localCache = join(root, "npm-cache");
+  await mkdir(localCache, { recursive: true });
+  return localCache;
+}
+
 async function waitForPendingApproval(app: Awaited<ReturnType<typeof createRuntimeApp>>, timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -53,13 +63,14 @@ async function waitForPendingApproval(app: Awaited<ReturnType<typeof createRunti
 }
 
 describe("opt-in real MCP server acceptance", { skip: process.env.SERIKA_REAL_MCP_ACCEPTANCE !== "1" }, () => {
-  it("drives official @modelcontextprotocol/server-filesystem with allowlist filtering, per-call approval, and built-in read_file coexistence", async () => {
+  it("drives official @modelcontextprotocol/server-filesystem@2.4.1 with allowlist filtering, programmatic approval via the real confirmation hook, and built-in read_file coexistence", async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "serika-real-mcp-")));
     try {
       const workspace = join(root, "workspace");
       const mcpFsDir = join(root, "mcp-fs-sandbox");
       await mkdir(workspace, { recursive: true });
       await mkdir(mcpFsDir, { recursive: true });
+      const npmCache = await resolveNpmCache(root);
 
       const marker = `REAL-MCP-FS-${randomUUID()}`;
       const probePath = join(mcpFsDir, "probe.txt");
@@ -78,7 +89,7 @@ describe("opt-in real MCP server acceptance", { skip: process.env.SERIKA_REAL_MC
               id: "fs",
               enabled: true,
               command: "npx",
-              args: ["-y", "@modelcontextprotocol/server-filesystem", mcpFsDir],
+              args: ["-y", REAL_FILESYSTEM_MCP_PACKAGE, mcpFsDir],
               envKeys: ["NPM_CONFIG_CACHE"],
               allowedTools: ["read_file", "list_directory"],
               timeoutMs: 20_000,
@@ -109,7 +120,7 @@ describe("opt-in real MCP server acceptance", { skip: process.env.SERIKA_REAL_MC
         cwd: root,
         env: {
           PATH: process.env.PATH ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-          NPM_CONFIG_CACHE: process.env.NPM_CONFIG_CACHE ?? "/Users/a1-6/.npm",
+          NPM_CONFIG_CACHE: npmCache,
         },
       });
       app.enableExecutionRecords();
@@ -195,7 +206,7 @@ describe("opt-in real MCP server acceptance", { skip: process.env.SERIKA_REAL_MC
   });
 
   it(
-    "completes a live-model + real-MCP end-to-end turn with human confirmation",
+    "completes a live-model + real-MCP end-to-end turn with programmatic approval via the real confirmation hook",
     { skip: process.env.SERIKA_REAL_MCP_LIVE_MODEL !== "1" },
     async () => {
       const inspected = inspectCliModelConfig(process.env);
@@ -208,6 +219,7 @@ describe("opt-in real MCP server acceptance", { skip: process.env.SERIKA_REAL_MC
         const mcpFsDir = join(root, "mcp-fs-live");
         await mkdir(workspace, { recursive: true });
         await mkdir(mcpFsDir, { recursive: true });
+        const npmCache = await resolveNpmCache(root);
 
         const nonce = `SERIKA-MCP-NONCE-${randomUUID().slice(0, 12)}`;
         const probePath = join(mcpFsDir, "token.txt");
@@ -225,7 +237,7 @@ describe("opt-in real MCP server acceptance", { skip: process.env.SERIKA_REAL_MC
                 id: "fs",
                 enabled: true,
                 command: "npx",
-                args: ["-y", "@modelcontextprotocol/server-filesystem", mcpFsDir],
+                args: ["-y", REAL_FILESYSTEM_MCP_PACKAGE, mcpFsDir],
                 envKeys: ["NPM_CONFIG_CACHE"],
                 allowedTools: ["read_file"],
                 timeoutMs: 20_000,
@@ -247,7 +259,7 @@ describe("opt-in real MCP server acceptance", { skip: process.env.SERIKA_REAL_MC
           env: {
             ...process.env,
             PATH: process.env.PATH ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-            NPM_CONFIG_CACHE: process.env.NPM_CONFIG_CACHE ?? "/Users/a1-6/.npm",
+            NPM_CONFIG_CACHE: npmCache,
           },
         });
         app.enableExecutionRecords();
