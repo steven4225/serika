@@ -14,9 +14,16 @@ import { readWhenHostReady, settingsBackTarget, settingsCopy, SETTINGS_CONNECTIO
 export function SettingsFrame({ route, onBack, children }: { route: SettingsRoute; onBack: () => void; children: ReactNode }) {
   const copy = settingsCopy(route);
   const back = settingsBackTarget(route);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const scrollPositions = useRef(new Map<SettingsRoute, number>());
+  useEffect(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = scrollPositions.current.get(route) ?? 0;
+  }, [route]);
   return <div className="personal-settings">
     <PageHeader key={route} title={copy.title} description={copy.description} back={{ label: back === "hand" ? "回到手札" : "返回设置", onBack }} />
-    {children}
+    <div ref={bodyRef} className="personal-settings-body" onScroll={() => { if (bodyRef.current) scrollPositions.current.set(route, bodyRef.current.scrollTop); }}>
+      {children}
+    </div>
   </div>;
 }
 
@@ -37,7 +44,7 @@ export function SettingsGeneral({ info = null, appearance, busy, onAppearance }:
   return <section className="settings-detail" aria-label="通用">
     <RowGroup>
       <div className="settings-row" role="group"><span className="settings-row-copy"><strong>外观</strong><small>{appearance === "dark" ? "深色" : "浅色"}</small></span>
-        <button type="button" className="ghost" aria-label={appearance === "dark" ? "切换为浅色外观" : "切换为深色外观"} onClick={onAppearance}>{appearance === "dark" ? "浅色" : "深色"}</button>
+        <button type="button" className="btn-secondary" aria-label={appearance === "dark" ? "切换为浅色外观" : "切换为深色外观"} onClick={onAppearance}>{appearance === "dark" ? "浅色" : "深色"}</button>
       </div>
     </RowGroup>
     {info ? <ModelPresetSetting info={info} busy={busy} /> : null}

@@ -10,6 +10,7 @@ test("version details display frozen loaded identity and separate it from differ
       frontendSource: { revision: "a".repeat(40), dirty: true }, backendSource: { revision: "b".repeat(40), dirty: false }, backendDistFingerprint: "c".repeat(64) },
     backendDistAtStartup: "c".repeat(64), backendMatchesBuild: true, diskBuild: "different", diskBuildId: "fedcba9876543210",
   } }));
+  assert.match(markup, /Serika 0\.1\.0/);
   assert.match(markup, /已加载主进程/);
   assert.match(markup, /0123456789abcdef/);
   assert.match(markup, /磁盘桌面构建/);
@@ -17,7 +18,7 @@ test("version details display frozen loaded identity and separate it from differ
   assert.match(markup, /刷新页面不会更新主进程/);
   assert.match(markup, /含未提交修改/);
   assert.match(markup, /不是已编译证明/);
-  assert.match(markup, /核对磁盘构建/);
+  assert.match(markup, /核对构建/);
 });
 
 test("older preview without identity is unknown rather than assumed current", () => {

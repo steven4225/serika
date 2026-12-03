@@ -28,14 +28,17 @@ export function ProjectSelection({ info, busy }: { info: AppInfo; busy: boolean 
   };
   return <section className="setting-block" aria-label="当前项目">
     <strong>当前项目</strong>
-    <p>{info.project ? `${info.project.name} · ${info.project.directory}` : "无项目"}</p>
-    <p className="hint">按选中目录的最近 Git 根识别，普通文件夹直接作为项目。移动项目后请按提示离线重绑。文件访问仍使用目录授权。</p>
+    <p className="setting-status">{info.project ? `${info.project.name} · ${info.project.directory}` : "无项目"}</p>
+    <p className="hint">切换当前工作项目目录；文件读写范围仍以「持久目录授权」为准。</p>
     <SettingPaths>
       <div className="setting-path-row">
         <input aria-label="项目目录" placeholder="绝对目录路径，留空表示无项目" value={directory} disabled={locked} onChange={event => setDirectory(event.target.value)} />
-        {canPick ? <button type="button" className="ghost" disabled={locked} onClick={() => void pick()}>{picking ? "选择中…" : "选择文件夹…"}</button> : null}
+        {canPick ? <button type="button" className="btn-secondary" disabled={locked} onClick={() => void pick()}>{picking ? "选择中…" : "选择文件夹…"}</button> : null}
       </div>
     </SettingPaths>
+    <details className="capability-technical"><summary>技术详情</summary>
+      <p className="hint">按选中目录的最近 Git 根识别，普通文件夹直接作为项目。移动项目目录后请按提示离线重绑。</p>
+    </details>
     <SettingSaveBar changed={changed} unsaved="有未保存的项目更改。" error={error}
       save={{ label: saving ? "正在切换…" : "选择项目", disabled: locked || !changed, onSave: () => void apply() }} />
   </section>;

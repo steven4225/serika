@@ -32,7 +32,7 @@ export function ContextPanel({ controllerIdle, refreshToken, initialError = null
   const overview = value ? contextOverview(value) : null;
   return (
     <section className="context-page">
-      <div className="context-status-head"><h2>{state.error ? "对话状态暂时不可用" : overview?.title ?? "正在读取对话状态…"}</h2><button className="ghost" disabled={state.loading} onClick={() => void refresh()}>刷新状态</button></div>
+      <div className="context-status-head"><h2>{state.error ? "对话状态暂时不可用" : overview?.title ?? "正在读取对话状态…"}</h2><button type="button" className="btn-secondary" disabled={state.loading} onClick={() => void refresh()}>刷新状态</button></div>
       {state.error ? <div className="error">读取失败：{state.error}{value ? "（以下为上次成功读取，可能已过时）" : ""}</div> : null}
       {overview ? <p className="context-explanation">{overview.description}</p> : null}
       {preparation?.error ? <div className="error" role="alert">{contextErrorText(preparation.error)}</div> : null}

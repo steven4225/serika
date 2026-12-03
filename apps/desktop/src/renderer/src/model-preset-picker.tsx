@@ -108,7 +108,7 @@ export function ModelPresetSetting({ info, busy }: { info: AppInfo; busy: boolea
               </span>
               <button
                 type="button"
-                className="ghost"
+                className="btn-secondary"
                 disabled={locked || active || missingKey}
                 aria-pressed={active}
                 aria-label={active ? `当前使用 ${preset.label}` : `切换为 ${preset.label}`}

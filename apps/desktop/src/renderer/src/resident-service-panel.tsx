@@ -35,20 +35,20 @@ export function ResidentServicePanel({ status, busy, refresh, setEnabled }: {
   };
   const registered = status?.ok === true && status.registered;
   return <section className="card" aria-label="退出桌面后继续工作">
-    <div className="card-head"><span>常驻助手</span><button className="ghost" disabled={working} onClick={() => void act()}>刷新状态</button></div>
+    <div className="card-head"><span>常驻助手</span><button type="button" className="btn-secondary" disabled={working} onClick={() => void act()}>刷新状态</button></div>
     <p role="status">{residentServiceLabel(status)}</p>
-    {status?.message ? <><p className="hint">{status.ok && !status.compatible ? "运行配置尚未就绪，请查看配置诊断。" : "请查看配置诊断，核对当前状态。"}</p><details><summary>配置诊断</summary><p className="hint">{status.message}</p></details></> : null}
-    <p className="hint">启用后由独立助手处理聊天和 Telegram，退出桌面后继续运行。与上面的后台提醒服务分别控制。</p>
-    <details><summary>运行条件</summary><p className="hint">Mac 需保持运行与联网。工具按当前入口的授权执行；切换或停止前请先结束番茄钟，不会自动结束或转移计时。不保证崩溃后计时恢复或睡眠期间准点提醒。</p></details>
+    {status?.message ? <><p className="hint">{status.ok && !status.compatible ? "运行配置尚未就绪，请查看配置诊断。" : "请查看配置诊断，核对当前状态。"}</p><details className="capability-technical"><summary>配置诊断</summary><p className="hint">{status.message}</p></details></> : null}
+    <p className="hint">退出桌面窗口后继续在后台处理对话与 Telegram 连接。</p>
+    <details className="capability-technical"><summary>运行条件</summary><p className="hint">Mac 需保持运行与联网。工具按当前入口的授权执行；切换或停止前请先结束番茄钟，不会自动结束或转移计时。不保证崩溃后计时恢复或睡眠期间准点提醒。与上方后台提醒服务分别控制。</p></details>
     <div className="memory-actions">
-      <button className="ghost" disabled={busy || working || status?.ok !== true || registered || !status.compatible} onClick={() => setPreview(true)}>启用常驻助手…</button>
-      <button className="ghost" disabled={busy || working || !registered} onClick={() => setPreview(false)}>停止常驻助手…</button>
+      <button type="button" className="btn-secondary" disabled={busy || working || status?.ok !== true || registered || !status.compatible} onClick={() => setPreview(true)}>启用常驻助手…</button>
+      <button type="button" className="btn-danger" disabled={busy || working || !registered} onClick={() => setPreview(false)}>停止常驻助手…</button>
     </div>
     {busy ? <p className="hint">请先结束当前执行、确认或整理，再切换常驻模式。</p> : null}
     {preview !== null ? <div className="memory-setup-preview" role="group" aria-label="常驻助手授权预览">
       <strong>{preview ? "启用当前工作区的常驻助手" : "停止当前工作区的常驻助手"}</strong>
       <p>{preview ? "请先结束当前番茄钟。允许助手退出桌面后继续运行，并由 macOS 登录服务启动。已有模型、工具权限和预算保持不变，网络与模型使用可能产生费用。不会自动注册 Telegram 或更改后台提醒服务。" : "请先结束当前番茄钟和执行，再停止常驻助手；不会替你结束计时。停止成功后界面恢复桌面内运行。未知副作用不会自动重做，任务、历史、记忆和独立后台安排不会删除。"}</p>
-      <div className="memory-actions"><button disabled={busy || working} onClick={() => void act(preview)}>确认{preview ? "启用" : "停止"}</button><button className="ghost" disabled={working} onClick={() => setPreview(null)}>取消</button></div>
+      <div className="actions"><button type="button" className="btn-primary" disabled={busy || working} onClick={() => void act(preview)}>确认{preview ? "启用" : "停止"}</button><button type="button" className="btn-secondary" disabled={working} onClick={() => setPreview(null)}>取消</button></div>
     </div> : null}
     {notice ? <p role="status">{notice}</p> : null}
   </section>;
