@@ -15,6 +15,7 @@ import { telegramRunResult } from "./telegram-run-result.js";
 import { TelegramDirectoryAuthorization } from "./telegram-directory-authorization.js";
 
 type Host = Pick<DesktopRuntime, "channelTelegramAutonomyEnabled" | "channelSubscribe" | "channelSnapshot" | "channelCreateThread" | "channelRun" | "channelReceipt" | "channelScheduledTask" | "channelRecurringTask" | "channelScheduledTasks" | "current" | "setAuthorizedDirectories">;
+const isControlDelivery = (key: string) => /^(?:approval|selection|directory|proposal|review):/.test(key);
 function code() { return randomBytes(5).toString("hex").toUpperCase(); }
 function approvalHash(value: PendingApproval) {
   // Preview is asynchronous presentation, not authority; hash the actual operation.
@@ -29,7 +30,8 @@ export class TelegramGateway {
   #approval: { code: string; runId: string; threadId: string; userId: number; chatId: number; hash: string; approvalId: string; expires: number } | undefined;
   readonly #herdrSelection: TelegramHerdrSelection;
   readonly #directoryAuthorization: TelegramDirectoryAuthorization;
-  #taskProposal: { code: string; goal: string; expires: number } | undefined;
+  #taskProposal: { code: string; goal: string; chatId: number; userId: number; threadId: string; expires: number } | undefined;
+  #unknownReview: { code: string; keys: string[]; chatId: number; userId: number; threadId: string; expires: number } | undefined;
   #abort: AbortController | undefined;
   #poll: Promise<void> | undefined;
   #starting: Promise<void> | undefined;
@@ -127,7 +129,8 @@ export class TelegramGateway {
   }
   matchesAutonomyGrant(grant: import("@serika/assistant").TelegramAutonomyGrant) {
     const binding = this.autonomyBinding();
-    return !this.autonomyPaused && !!binding && Object.keys(binding).every(key => binding[key as keyof typeof binding] === grant[key as keyof typeof grant]);
+    const active = this.#activeKey ? this.store.snapshot().inputs.find(x => x.key === this.#activeKey) : undefined;
+    return !this.autonomyPaused && !active?.forwarded && !!binding && Object.keys(binding).every(key => binding[key as keyof typeof binding] === grant[key as keyof typeof grant]);
   }
   status(): TelegramStatus {
     const data = this.store.snapshot();
@@ -280,6 +283,7 @@ export class TelegramGateway {
       if (saved.state !== "unknown") throw new Error("核对记录已变化");
       saved.state = "reviewed"; saved.reviewReport = input.note.trim();
     });
+    await this.#discardStaleApprovals();
     return this.status(); // A human report, never success evidence or permission restoration.
   }
   async initialize() {
@@ -288,7 +292,7 @@ export class TelegramGateway {
       for (const input of data.inputs) if (["reserved", "bound"].includes(input.state)) input.state = "unknown";
       for (const delivery of data.deliveries) {
         if (delivery.state === "sending") delivery.state = "unknown";
-        else if (/^(?:approval|selection|directory):/.test(delivery.key) && ["pending", "failed"].includes(delivery.state)) delivery.state = "cancelled";
+        else if (isControlDelivery(delivery.key) && ["pending", "failed"].includes(delivery.state)) delivery.state = "cancelled";
         for (const part of delivery.parts ?? []) if (part.state === "sending") part.state = "unknown";
       }
     });
@@ -392,11 +396,11 @@ export class TelegramGateway {
     if (!Number.isSafeInteger(update?.update_id) || update.update_id < 0 || !this.store.snapshot().enabled) return;
     if (update.update_id < this.store.snapshot().offset) return;
     const message = update.message;
-    const privateText = message?.chat?.type === "private" && message.from?.is_bot === false &&
-      message.forward_origin === undefined && message.via_bot === undefined &&
+    const privateHuman = message?.chat?.type === "private" && message.from?.is_bot === false &&
       Number.isSafeInteger(message.from.id) && message.from.id > 0 && Number.isSafeInteger(message.chat.id) && message.chat.id > 0 &&
-      Number.isSafeInteger(message.message_id) && message.message_id > 0 && typeof message.text === "string" && message.text.length <= 16_384;
+      Number.isSafeInteger(message.message_id) && message.message_id > 0;
     const owner = this.store.snapshot().owner;
+    const ownerMessage = privateHuman && !!owner && owner.userId === message!.from!.id && owner.chatId === message!.chat.id;
     const callback = update.callback_query;
     let input: TelegramInbound | undefined;
     if (callback && owner && typeof callback.id === "string" && callback.id.length > 0 && callback.id.length <= 256 &&
@@ -405,19 +409,32 @@ export class TelegramGateway {
         Number.isSafeInteger(callback.message.message_id) && callback.message.message_id > 0) {
       const key = `callback:${callback.id}`;
       // Unknown payloads stay control messages: they must never become model input.
-      const command = /^(allow|deny|directory_allow|directory_deny):([A-F0-9]{10})$/.exec(callback.data ?? "");
+      const command = /^(allow|deny|directory_allow|directory_deny|task_start|task_cancel|ack_unknown):([A-F0-9]{10})$/.exec(callback.data ?? "");
+      const callbackText = !command ? "允许"
+        : command[1] === "allow" ? `允许 ${command[2]}`
+        : command[1] === "deny" ? `拒绝 ${command[2]}`
+        : command[1] === "task_start" ? `开始 ${command[2]}`
+        : command[1] === "task_cancel" ? `取消任务 ${command[2]}`
+        : command[1] === "ack_unknown" ? `继续 ${command[2]}`
+        : `${command[1]} ${command[2]}`;
       if (!await this.store.hasInput(key)) input = { key, updateId: update.update_id, receivedAt, state: "received", runId: null, taskId: null,
-        text: command ? `${command[1]!.startsWith("directory_") ? command[1] : command[1] === "allow" ? "允许" : "拒绝"} ${command[2]}` : "允许",
-        callback: { id: callback.id, messageId: callback.message.message_id } };
-    } else if (!callback && privateText && message) {
-      const text = message.text!.trim();
-      const pairing = this.status().pairing;
-      if (!owner && pairing && text === `/start ${pairing.code}` && !pairing.proposed) {
-        this.#pairing!.proposed = { userId: message.from!.id, chatId: message.chat.id, name: String(message.from!.first_name ?? "Telegram 用户").slice(0, 100) };
-      } else if (owner && owner.userId === message.from!.id && owner.chatId === message.chat.id && text) {
-        const key = `${message.chat.id}:${message.message_id}`;
-        if (!await this.store.hasInput(key)) input = { key, updateId: update.update_id, text, receivedAt, state: "received", runId: null, taskId: null };
+        text: callbackText, callback: { id: callback.id, messageId: callback.message.message_id } };
+    } else if (!callback && !owner && privateHuman && message!.forward_origin === undefined && message!.via_bot === undefined &&
+        typeof message!.text === "string" && message!.text.length <= 16_384) {
+      const text = message!.text.trim(), pairing = this.status().pairing;
+      if (pairing && text === `/start ${pairing.code}` && !pairing.proposed) {
+        this.#pairing!.proposed = { userId: message!.from!.id, chatId: message!.chat.id, name: String(message!.from!.first_name ?? "Telegram 用户").slice(0, 100) };
       }
+    } else if (!callback && ownerMessage && message!.via_bot === undefined && typeof message!.text === "string" && message!.text.length <= 16_384) {
+      const text = message!.text.trim();
+      if (text) {
+        const key = `${message!.chat.id}:${message!.message_id}`;
+        if (!await this.store.hasInput(key)) input = { key, updateId: update.update_id, text, receivedAt,
+          ...(message!.forward_origin !== undefined ? { forwarded: true as const } : {}), state: "received", runId: null, taskId: null };
+      }
+    } else if (!callback && ownerMessage && (typeof message!.text !== "string" || message!.via_bot !== undefined)) {
+      const key = `${message!.chat.id}:${message!.message_id}`;
+      if (!await this.store.hasInput(key)) input = { key, updateId: update.update_id, text: "", receivedAt, nonText: true, state: "received", runId: null, taskId: null };
     }
     // Offset acknowledgement is committed alongside accepted text, before next getUpdates.
     await this.store.update(data => { if (input) data.inputs.push(input); data.offset = Math.max(data.offset, update.update_id + 1); });
@@ -444,17 +461,45 @@ export class TelegramGateway {
     const permit = this.#liveApproval();
     return permit && chatId === permit.chatId && key === `approval:${permit.approvalId}:${permit.code}`;
   }
+  #liveTaskProposal() {
+    const proposal = this.#taskProposal, owner = this.store.snapshot().owner;
+    return proposal && owner && proposal.expires > this.now() && owner.chatId === proposal.chatId &&
+      owner.userId === proposal.userId && owner.threadId === proposal.threadId &&
+      !this.#activeKey && this.host.channelSnapshot().snapshot.state.kind === "idle" ? proposal : undefined;
+  }
+  #liveUnknownReview() {
+    const permit = this.#unknownReview, data = this.store.snapshot(), owner = data.owner;
+    const keys = data.inputs.filter(x => x.state === "unknown").map(x => x.key);
+    return permit && owner && permit.expires > this.now() && keys.length > 0 &&
+      JSON.stringify(keys) === JSON.stringify(permit.keys) &&
+      owner.chatId === permit.chatId && owner.userId === permit.userId && owner.threadId === permit.threadId &&
+      !this.#activeKey && this.host.channelSnapshot().snapshot.state.kind === "idle" ? permit : undefined;
+  }
   #liveControlDelivery(key: string, chatId: number): boolean {
     if (key.startsWith("directory:")) return this.#directoryAuthorization.deliveryIsLive(key, chatId);
-    return key.startsWith("selection:") ? this.#herdrSelection.deliveryIsLive(key, chatId) : !!this.#liveApprovalDelivery(key, chatId);
+    if (key.startsWith("selection:")) return this.#herdrSelection.deliveryIsLive(key, chatId);
+    if (key.startsWith("proposal:")) { const p = this.#liveTaskProposal(); return !!p && chatId === p.chatId && key === `proposal:${p.code}`; }
+    if (key.startsWith("review:")) { const r = this.#liveUnknownReview(); return !!r && chatId === r.chatId && key === `review:${r.code}`; }
+    return !!this.#liveApprovalDelivery(key, chatId);
   }
   async #discardStaleApprovals() {
     await this.store.update(data => {
       for (const delivery of data.deliveries) {
-        if (/^(?:approval|selection|directory):/.test(delivery.key) && ["pending", "failed"].includes(delivery.state) &&
+        if (isControlDelivery(delivery.key) && ["pending", "failed"].includes(delivery.state) &&
             !this.#liveControlDelivery(delivery.key, delivery.chatId)) delivery.state = "cancelled";
       }
     });
+  }
+  async #promptUnknownReview(input: TelegramInbound, chatId: number, unknownInputs: readonly TelegramInbound[]) {
+    const owner = this.store.snapshot().owner!;
+    const permit = { code: code(), keys: unknownInputs.map(x => x.key), chatId: owner.chatId, userId: owner.userId, threadId: owner.threadId, expires: this.now() + 5 * 60_000 };
+    this.#unknownReview = permit;
+    await this.store.update(data => { data.inputs.find(x => x.key === input.key)!.state = "rejected"; });
+    await this.#discardStaleApprovals();
+    const previews = unknownInputs.slice(0, 3).map(x => `• ${(x.text || "历史请求").slice(0, 60)}${x.taskId ? "（关联工作任务仍需在桌面核对任务状态）" : ""}`).join("\n");
+    await this.#reply(`review:${permit.code}`, chatId,
+      `此前有 ${unknownInputs.length} 条 Telegram 执行效果待核对，本条未启动执行，也不会自动重做旧操作：\n${previews}\n\n若你已知晓并确认不重做旧操作，请点下方按钮（备用：发送“继续 ${permit.code} [可选备注]”）记录人工核对备注并恢复后续新对话。`,
+      { inline_keyboard: [[{ text: "已知晓，不重做，继续新对话", callback_data: `ack_unknown:${permit.code}` }]] });
   }
   async #process(input: TelegramInbound) {
     const owner = this.store.snapshot().owner;
@@ -464,111 +509,178 @@ export class TelegramGateway {
       await this.store.update(data => { data.inputs.find(x => x.key === input.key)!.state = "rejected"; });
       await this.#reply(`input:${input.key}`, owner.chatId, reason);
     };
-    if (await this.#directoryAuthorization.handle(input)) {
-      await this.store.update(data => { data.inputs.find(item => item.key === input.key)!.state = "finished"; });
-      await this.#discardStaleApprovals(); return;
-    }
-    const selectionReply = this.#herdrSelection.resolve(text);
-    if (selectionReply !== undefined) return reject(selectionReply);
-    if (text === "/confirm" || text === "当前确认") {
-      const running = this.#ownedRunning();
-      if (running?.current.snapshot.pendingHerdrSelection) {
-        const state = await this.#herdrSelection.publish(running.current.snapshot.pendingHerdrSelection.selectionId, true);
-        await this.#discardStaleApprovals();
-        return reject(state === "submitted" ? "当前目标选择已发送，旧短码失效。选择目标不批准操作。" : "当前目标选择尚未确认送达。请核对手机，不会自动重发。");
-      }
-      if (!running?.current.snapshot.pendingApproval) return reject("当前没有属于 Telegram 的待确认操作；没有批准任何操作。");
-      this.#approval = undefined; // Explicit refresh revokes the previous code.
-      const state = await this.#publishApproval(running.source, running.current.snapshot.pendingApproval);
-      const notice = state === "submitted" ? "Telegram 已接收新的当前确认；不代表你已阅读。" :
-        state === "failed" ? "新确认发送明确失败，未自动重发。请检查连接后再次发送 /confirm。" :
-        state === "unknown" ? "新确认发送结果未知，不会盲目重发。请核对手机；需要新的确认时再发送 /confirm。" :
-        state === "pending" ? "新确认已保存，等待发送；尚未确认 Telegram 已接收。" : "当前确认已变化或失效，没有批准任何操作。";
-      return reject(`${notice}\n旧短码失效，仍需你允许或拒绝同一次操作。`);
-    }
-    if (text === "/details") {
-      const running = this.#ownedRunning();
-      return reject(running?.current.snapshot.pendingApproval
-        ? telegramBoundedText(running.current.snapshot.pendingApproval.preview || JSON.stringify(running.current.snapshot.pendingApproval.input), 8000)
-        : "当前没有属于 Telegram 的待确认操作。");
-    }
-    const approval = /^(允许|拒绝)[\s:：]*([A-F0-9]{10})$/i.exec(text);
-    if (approval) {
-      const pending = this.#liveApproval();
-      const matches = pending && pending.code === approval[2]!.toUpperCase();
-      const envelope = matches ? this.store.snapshot().deliveries.find(x => x.key === `approval:${pending.approvalId}:${pending.code}`) : undefined;
-      // A callback must originate from the exact delivered preview, not a copied payload on another message.
-      const valid = matches && (!input.callback || envelope?.messageId === input.callback.messageId && envelope.state === "submitted");
-      if (valid) this.#approval = undefined; // Consume before dispatch, including competing phone/desktop decisions.
-      const accepted = valid && this.host.current.confirm({ approvalId: pending.approvalId, decision: approval[1] === "允许" ? "allow" : "deny" }).accepted;
-      return reject(accepted ? "已处理这一次确认。批准范围以卡片说明为准，执行结果请看回执。" : "确认已过期、已处理或不属于当前执行；没有批准任何操作。发送 /confirm 获取当前确认的新短码。");
-    }
-    if (/^(允许|拒绝)(?:[\s:：A-Za-z0-9]|$)/.test(text)) return reject("请点当前确认下的按钮，或完整发送“允许 短码 / 拒绝 短码”；发送 /confirm 可刷新确认。");
-    const stopText = text.replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu, "").toLowerCase();
-    if (["停", "停下", "停止", "stop"].includes(stopText)) {
-      const running = this.#ownedRunning();
-      this.#pausing = true;
-      const cancellation = running ? this.host.current.cancel() : Promise.resolve();
-      await Promise.all([this.setAutonomyPaused(true), cancellation]);
-      return reject("已暂停这个私聊的免确认，并请求停止当前执行。已经发生的操作不会撤销；实际结果见回执。发送“恢复自主执行”可恢复原有授权。");
-    }
-    if (text === "恢复自主执行" || text === "/autonomy_resume") {
-      if (this.host.channelSnapshot().snapshot.state.kind !== "idle") return reject("请等待当前执行结束后再恢复自主执行。");
-      await this.setAutonomyPaused(false);
-      return reject((this.host.channelTelegramAutonomyEnabled()
-        ? "已恢复这个私聊的原有自主授权：文件和 Seatbelt 内命令免逐条确认，其他操作仍需确认。"
-        : "已解除暂停，但当前绑定没有有效自主授权；请在桌面明确授权。工具仍需确认。") + this.#readToolNotice());
-    }
-    if (this.#ownedRunning()?.current.snapshot.pendingApproval && /^(?:可以|好|好的|行|同意|确认|yes|y|ok)[。.!！]?$/i.test(text)) {
-      return reject("请点当前确认卡的按钮，或发送“允许 短码 / 拒绝 短码”；本条没有批准或调整任何操作。");
-    }
-    if (/^调整[:：]/.test(text)) {
-      const running = this.#ownedRunning();
-      if (!running) return reject("没有可调整的 Telegram 执行；未改动其他对话。");
-      return this.#acceptCorrection({ input, source: running.source, text: text.replace(/^调整[:：]/, "").trim() });
-    }
-    if (text === "/capabilities") {
-      const info = this.host.channelSnapshot().info;
-      if (info.runtimeRecovery) return reject("助手连接未恢复；缓存配置不能证明当前能力。请先恢复连接，本条未调用模型或执行工具。");
-      const status = info.capabilities;
-      const enabled = this.host.channelTelegramAutonomyEnabled();
-      const channelStatus = status ? { ...status, shell: { ...status.shell, authority: enabled ? "explicit_workspace_telegram_primary; no background inheritance" : "current_run_only",
-        warning: enabled ? "当前绑定私聊的文件操作及 Seatbelt 内命令免逐条确认；默认断网、不可用时拒绝执行。本机联网命令在同一工作目录批准一次后于当前任务内沿用，其他工具仍按各自规则确认。" : status.shell.mode === "docker" ? "沿用配置的挂载与网络限制；工具仍需确认。" : "当前私聊未授权自主执行。文件和本机命令在授权目录内批准一次后于当前任务内沿用；目录外直接拒绝。" } } : undefined;
-      return reject(channelStatus ? formatCapabilityStatus(channelStatus) + "\n" + this.#readToolNotice() : "当前连接未提供能力状态；无法据此判断已注册或可用。");
-    }
-    if (text === "/start" || text === "/help") return reject("直接提问或说“几分钟后提醒我…”；点确认卡下的按钮即可批准或取消。备用：允许 短码 / 拒绝 短码。/confirm 刷新当前确认，/details 查看详情，/capabilities 查看真实能力状态。/directories 查看目录；空闲时发送“授权目录 只读 /绝对路径”或“授权目录 读写 /绝对路径”，点击确认卡后持久保存。执行中直接补充会进入本轮调整，成功不另回复。停止：取消并暂停免确认；恢复自主执行：恢复原授权。工作任务用“任务：目标 → 开始 短码”。");
-    if (/^(?:任务[:：]|\/task\s)/.test(text)) {
-      const goal = text.replace(/^(?:任务[:：]|\/task\s)/, "").trim();
-      if (!goal || goal.length > 8000) return reject("请用 1–8000 字说明任务目标。");
-      if (this.#activeKey || this.host.channelSnapshot().snapshot.state.kind !== "idle") return reject("助手正在处理，请结束后再交办；没有排队或启动任务。");
-      this.#taskProposal = { goal, code: code(), expires: this.now() + 5 * 60_000 };
-      return reject(`任务目标：${goal}\n验收由你确认，不会让模型给自己通过。\n发送“开始 ${this.#taskProposal.code}”创建并执行；${this.host.channelTelegramAutonomyEnabled() ? "文件和 Seatbelt 内命令已授权连续执行，默认断网。发送“停止”会取消执行并暂停免确认；“恢复自主执行”恢复原授权。其他工具仍需批准。" : "工具操作需另行批准，可在桌面 Telegram 设置中开启独立自主执行授权。"}`);
-    }
+    if (input.nonText) return reject("暂不支持图片、语音、文件或贴纸等非文字消息，请直接发送文字。");
     let task = false, goal = text;
-    const begin = /^开始 ([A-F0-9]{10})$/.exec(text);
-    if (begin) {
-      const proposal = this.#taskProposal;
-      this.#taskProposal = undefined;
-      if (!proposal || proposal.code !== begin[1] || proposal.expires <= this.now()) return reject("任务预览已过期或已使用，请重新发送任务目标。");
-      task = true; goal = proposal.goal;
-    } else if (/^(?:开始\s|\/)/.test(text)) return reject("未识别的控制指令，未提交给模型。发送 /help 查看用法。");
+    if (!input.forwarded) {
+      if (await this.#directoryAuthorization.handle(input)) {
+        await this.store.update(data => { data.inputs.find(item => item.key === input.key)!.state = "finished"; });
+        await this.#discardStaleApprovals(); return;
+      }
+      const selectionReply = this.#herdrSelection.resolve(text);
+      if (selectionReply !== undefined) return reject(selectionReply);
+      if (text === "/confirm" || text === "当前确认") {
+        const running = this.#ownedRunning();
+        if (running?.current.snapshot.pendingHerdrSelection) {
+          const state = await this.#herdrSelection.publish(running.current.snapshot.pendingHerdrSelection.selectionId, true);
+          await this.#discardStaleApprovals();
+          return reject(state === "submitted" ? "当前目标选择已发送，旧短码失效。选择目标不批准操作。" : "当前目标选择尚未确认送达。请核对手机，不会自动重发。");
+        }
+        if (!running?.current.snapshot.pendingApproval) return reject("当前没有属于 Telegram 的待确认操作；没有批准任何操作。");
+        this.#approval = undefined; // Explicit refresh revokes the previous code.
+        const state = await this.#publishApproval(running.source, running.current.snapshot.pendingApproval);
+        const notice = state === "submitted" ? "Telegram 已接收新的当前确认；不代表你已阅读。" :
+          state === "failed" ? "新确认发送明确失败，未自动重发。请检查连接后再次发送 /confirm。" :
+          state === "unknown" ? "新确认发送结果未知，不会盲目重发。请核对手机；需要新的确认时再发送 /confirm。" :
+          state === "pending" ? "新确认已保存，等待发送；尚未确认 Telegram 已接收。" : "当前确认已变化或失效，没有批准任何操作。";
+        return reject(`${notice}\n旧短码失效，仍需你允许或拒绝同一次操作。`);
+      }
+      if (text === "/details") {
+        const running = this.#ownedRunning();
+        return reject(running?.current.snapshot.pendingApproval
+          ? telegramBoundedText(running.current.snapshot.pendingApproval.preview || JSON.stringify(running.current.snapshot.pendingApproval.input), 8000)
+          : "当前没有属于 Telegram 的待确认操作。");
+      }
+      const approval = /^(允许|拒绝)[\s:：]*([A-F0-9]{10})$/i.exec(text);
+      if (approval) {
+        const pending = this.#liveApproval();
+        const matches = pending && pending.code === approval[2]!.toUpperCase();
+        const envelope = matches ? this.store.snapshot().deliveries.find(x => x.key === `approval:${pending.approvalId}:${pending.code}`) : undefined;
+        // A callback must originate from the exact delivered preview, not a copied payload on another message.
+        const valid = matches && (!input.callback || envelope?.messageId === input.callback.messageId && envelope.state === "submitted");
+        if (valid) this.#approval = undefined; // Consume before dispatch, including competing phone/desktop decisions.
+        const accepted = valid && this.host.current.confirm({ approvalId: pending.approvalId, decision: approval[1] === "允许" ? "allow" : "deny" }).accepted;
+        return reject(accepted ? "已处理这一次确认。批准范围以卡片说明为准，执行结果请看回执。" : "确认已过期、已处理或不属于当前执行；没有批准任何操作。发送 /confirm 获取当前确认的新短码。");
+      }
+      if (/^(允许|拒绝)(?:[\s:：A-Za-z0-9]|$)/.test(text)) return reject("请点当前确认下的按钮，或完整发送“允许 短码 / 拒绝 短码”；发送 /confirm 可刷新确认。");
+      const stopText = text.replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu, "").toLowerCase();
+      if (["停", "停下", "停止", "stop"].includes(stopText)) {
+        const running = this.#ownedRunning();
+        this.#pausing = true;
+        const cancellation = running ? this.host.current.cancel() : Promise.resolve();
+        await Promise.all([this.setAutonomyPaused(true), cancellation]);
+        return reject("已暂停这个私聊的免确认，并请求停止当前执行。已经发生的操作不会撤销；实际结果见回执。发送“恢复自主执行”可恢复原有授权。");
+      }
+      if (text === "恢复自主执行" || text === "/autonomy_resume") {
+        if (this.host.channelSnapshot().snapshot.state.kind !== "idle") return reject("请等待当前执行结束后再恢复自主执行。");
+        await this.setAutonomyPaused(false);
+        return reject((this.host.channelTelegramAutonomyEnabled()
+          ? "已恢复这个私聊的原有自主授权：文件和 Seatbelt 内命令免逐条确认，其他操作仍需确认。"
+          : "已解除暂停，但当前绑定没有有效自主授权；请在桌面明确授权。工具仍需确认。") + this.#readToolNotice());
+      }
+      if (this.#ownedRunning()?.current.snapshot.pendingApproval && /^(?:可以|好|好的|行|同意|确认|yes|y|ok)[。.!！]?$/i.test(text)) {
+        return reject("请点当前确认卡的按钮，或发送“允许 短码 / 拒绝 短码”；本条没有批准或调整任何操作。");
+      }
+      if (/^调整[:：]/.test(text)) {
+        const running = this.#ownedRunning();
+        if (!running) return reject("没有可调整的 Telegram 执行；未改动其他对话。");
+        return this.#acceptCorrection({ input, source: running.source, text: text.replace(/^调整[:：]/, "").trim() });
+      }
+      if (text === "/capabilities") {
+        const info = this.host.channelSnapshot().info;
+        if (info.runtimeRecovery) return reject("助手连接未恢复；缓存配置不能证明当前能力。请先恢复连接，本条未调用模型或执行工具。");
+        const status = info.capabilities;
+        const enabled = this.host.channelTelegramAutonomyEnabled();
+        const channelStatus = status ? { ...status, shell: { ...status.shell, authority: enabled ? "explicit_workspace_telegram_primary; no background inheritance" : "current_run_only",
+          warning: enabled ? "当前绑定私聊的文件操作及 Seatbelt 内命令免逐条确认；默认断网、不可用时拒绝执行。本机联网命令在同一工作目录批准一次后于当前任务内沿用，其他工具仍按各自规则确认。" : status.shell.mode === "docker" ? "沿用配置的挂载与网络限制；工具仍需确认。" : "当前私聊未授权自主执行。文件和本机命令在授权目录内批准一次后于当前任务内沿用；目录外直接拒绝。" } } : undefined;
+        return reject(channelStatus ? formatCapabilityStatus(channelStatus) + "\n" + this.#readToolNotice() : "当前连接未提供能力状态；无法据此判断已注册或可用。");
+      }
+      if (text === "/start" || text === "/help") return reject("直接提问或说“几分钟后提醒我…”；转发纯文本会标明转发来源进入普通问答，不触发控制或个人记忆。点确认卡下的按钮即可批准或取消（备用：允许 短码 / 拒绝 短码）。/confirm 刷新当前确认，/details 查看详情，/capabilities 查看真实能力状态。/directories 查看目录；空闲时发送“授权目录 只读 /绝对路径”或“授权目录 读写 /绝对路径”，点击确认卡后持久保存。执行中直接补充会进入本轮调整，成功不另回复。停止：取消并暂停免确认；恢复自主执行：恢复原授权。工作任务用“任务：目标”并点“开始任务”按钮（备用：开始 短码 / 取消任务 短码）。遇未知效果阻塞时可核对后点确认按钮恢复后续对话。");
+      const ackUnknown = /^继续[\s:：]*([A-F0-9]{10})(?:\s+([\s\S]+))?$/i.exec(text);
+      if (ackUnknown) {
+        const permit = this.#liveUnknownReview();
+        const matches = !!permit && permit.code === ackUnknown[1]!.toUpperCase();
+        const card = matches ? this.store.snapshot().deliveries.find(x => x.key === `review:${permit.code}`) : undefined;
+        if (input.callback && (!matches || card?.state !== "submitted" || card.messageId !== input.callback.messageId)) {
+          return reject("确认卡已过期、已处理或来源卡片不匹配；未更改待核对记录。请发送新消息重新获取核对提示。");
+        }
+        if (!matches) {
+          this.#unknownReview = undefined;
+          await this.#discardStaleApprovals();
+          return reject("核对确认码已过期或待核对记录已变化；未更改状态。请发送新消息重新获取核对提示。");
+        }
+        const extra = ackUnknown[2]?.trim();
+        if (extra && extra.length > 1800) return reject("核对备注过长（最多 1800 字），未更改待核对记录。");
+        const report = extra
+          ? `手机端确认（已知晓结果未知，不自动重做旧操作）：${extra}`
+          : "手机端确认：已知晓结果未知，不自动重做旧操作，继续新对话";
+        this.#unknownReview = undefined;
+        await this.store.update(data => {
+          for (const key of permit.keys) {
+            const target = data.inputs.find(x => x.key === key);
+            if (!target || target.state !== "unknown") throw new Error("待核对记录已变化");
+            target.state = "reviewed";
+            target.reviewReport = report;
+          }
+          data.inputs.find(x => x.key === input.key)!.state = "finished";
+        });
+        await this.#discardStaleApprovals();
+        await this.#reply(`input:${input.key}`, owner.chatId,
+          `已记录人工核对备注（共 ${permit.keys.length} 条未知记录标记为已核对；底层未知回执保留原样，不会自动重做旧操作）。现在可以继续发送新消息。`);
+        return;
+      }
+      if (/^(?:任务[:：]|\/task\s)/.test(text)) {
+        const taskGoal = text.replace(/^(?:任务[:：]|\/task\s)/, "").trim();
+        if (!taskGoal || taskGoal.length > 8000) return reject("请用 1–8000 字说明任务目标。");
+        if (this.#activeKey || this.host.channelSnapshot().snapshot.state.kind !== "idle") return reject("助手正在处理，请结束后再交办；没有排队或启动任务。");
+        const unknownInputs = this.store.snapshot().inputs.filter(x => x.state === "unknown");
+        if (unknownInputs.length > 0) return this.#promptUnknownReview(input, owner.chatId, unknownInputs);
+        const proposal = { goal: taskGoal, code: code(), chatId: owner.chatId, userId: owner.userId, threadId: owner.threadId, expires: this.now() + 5 * 60_000 };
+        this.#taskProposal = proposal;
+        await this.store.update(data => { data.inputs.find(x => x.key === input.key)!.state = "rejected"; });
+        await this.#discardStaleApprovals();
+        await this.#reply(`proposal:${proposal.code}`, owner.chatId,
+          `任务目标：${taskGoal}\n验收由你确认，不会让模型给自己通过。\n点击下方“开始任务”或发送“开始 ${proposal.code}”创建并执行（取消可点按钮或发“取消任务 ${proposal.code}”）；${this.host.channelTelegramAutonomyEnabled() ? "文件和 Seatbelt 内命令已授权连续执行，默认断网。发送“停止”会取消执行并暂停免确认；“恢复自主执行”恢复原授权。其他工具仍需批准。" : "工具操作需另行批准，可在桌面 Telegram 设置中开启独立自主执行授权。"}`,
+          { inline_keyboard: [[{ text: "开始任务", callback_data: `task_start:${proposal.code}` }, { text: "取消", callback_data: `task_cancel:${proposal.code}` }]] });
+        return;
+      }
+      const cancelTask = /^取消任务[\s:：]*([A-F0-9]{10})$/i.exec(text);
+      if (cancelTask) {
+        const proposal = this.#liveTaskProposal();
+        const matches = !!proposal && proposal.code === cancelTask[1]!.toUpperCase();
+        const card = matches ? this.store.snapshot().deliveries.find(x => x.key === `proposal:${proposal.code}`) : undefined;
+        if (input.callback && (!matches || card?.state !== "submitted" || card.messageId !== input.callback.messageId)) {
+          return reject("请点击实际收到的任务确认卡，或发送“取消任务 短码”；没有更改待确认任务。");
+        }
+        this.#taskProposal = undefined;
+        await this.#discardStaleApprovals();
+        return reject(matches ? "已取消这项任务提案，未创建或执行任务。" : "任务预览已过期或已处理，无需重复取消。");
+      }
+      const begin = /^开始[\s:：]*([A-F0-9]{10})$/i.exec(text);
+      if (begin) {
+        const proposal = this.#liveTaskProposal();
+        const matches = !!proposal && proposal.code === begin[1]!.toUpperCase();
+        const card = matches ? this.store.snapshot().deliveries.find(x => x.key === `proposal:${proposal.code}`) : undefined;
+        if (input.callback && (!matches || card?.state !== "submitted" || card.messageId !== input.callback.messageId)) {
+          return reject("任务确认卡已过期、已处理或来源卡片不匹配；没有创建或启动任务。");
+        }
+        if (!matches) {
+          if (this.#taskProposal && !this.#liveTaskProposal()) { this.#taskProposal = undefined; await this.#discardStaleApprovals(); }
+          return reject("任务预览已过期或已使用，请重新发送任务目标。");
+        }
+        this.#taskProposal = undefined;
+        await this.#discardStaleApprovals();
+        task = true; goal = proposal.goal;
+      } else if (/^(?:开始\s|取消任务(?:\s|$)|\/)/.test(text)) return reject("未识别的控制指令，未提交给模型。发送 /help 查看用法。");
+    }
     if (this.#activeKey || this.host.channelSnapshot().snapshot.state.kind !== "idle") {
-      const running = this.#ownedRunning();
-      if (running && !task) return this.#acceptCorrection({ input, source: running.source, text });
+      const running = !input.forwarded && !task ? this.#ownedRunning() : undefined;
+      if (running) return this.#acceptCorrection({ input, source: running.source, text });
       return reject("助手正在启动、收尾或处理其他消息；本条补充未接收、未排队，也未启动新一轮。");
     }
-    if (this.store.snapshot().inputs.some(x => x.state === "unknown")) return reject("此前 Telegram 执行效果待核对。请先回桌面检查；不会自动重做旧操作。");
+    const unknownInputs = this.store.snapshot().inputs.filter(x => x.state === "unknown");
+    if (unknownInputs.length > 0) return this.#promptUnknownReview(input, owner.chatId, unknownInputs);
     await this.store.update(data => { data.inputs.find(x => x.key === input.key)!.state = "reserved"; });
     this.#activeKey = input.key;
+    const runPrompt = input.forwarded ? `[转发内容，非本人原话]\n${goal}` : goal;
     try {
-      const result = await this.host.channelRun(owner.threadId, goal, task, async (record, taskId) => {
+      const result = await this.host.channelRun(owner.threadId, runPrompt, task, async (record, taskId) => {
         if (record.threadId !== owner.threadId) throw new Error("Source Thread mismatch");
         await this.store.update(data => {
           const saved = data.inputs.find(x => x.key === input.key)!;
           if (saved.state !== "reserved" || saved.runId !== null) throw new Error("Source already used");
           saved.state = "bound"; saved.runId = record.id; saved.taskId = taskId;
         });
-      }, input.receivedAt);
+      }, { ...(input.receivedAt ? { receivedAt: input.receivedAt } : {}), ...(input.forwarded ? { memoryConsolidation: "exclude" } : {}) });
       if (!result.ok) {
         const bound = this.store.snapshot().inputs.find(x => x.key === input.key)!;
         if (bound.runId) await this.#finish(bound);
@@ -677,14 +789,14 @@ export class TelegramGateway {
         await this.store.update(data => {
           const saved = data.deliveries.find(x => x.key === delivery.key)!;
           if (!data.enabled || saved.state !== "pending") return;
-          if (/^(?:approval|selection|directory):/.test(saved.key) && !this.#liveControlDelivery(saved.key, saved.chatId)) { saved.state = "cancelled"; return; }
+          if (isControlDelivery(saved.key) && !this.#liveControlDelivery(saved.key, saved.chatId)) { saved.state = "cancelled"; return; }
           if (saved.routeKey && !data.routes.some(x => x.key === saved.routeKey)) { saved.state = "cancelled"; return; }
           saved.state = "sending"; claimed = true;
         });
         if (!claimed) continue;
         // The persisted claim may have awaited a write while desktop/Steer
         // cleared the approval. No request has been sent at this boundary.
-        if (/^(?:approval|selection|directory):/.test(delivery.key) && !this.#liveControlDelivery(delivery.key, delivery.chatId)) {
+        if (isControlDelivery(delivery.key) && !this.#liveControlDelivery(delivery.key, delivery.chatId)) {
           await this.store.update(data => { data.deliveries.find(x => x.key === delivery.key)!.state = "cancelled"; });
           continue;
         }
@@ -701,14 +813,14 @@ export class TelegramGateway {
             const latest = this.store.snapshot();
             if (!latest.enabled || latest.deliveries.find(x => x.key === delivery.key)?.state === "cancelled" ||
               delivery.routeKey && !latest.routes.some(x => x.key === delivery.routeKey) ||
-              /^(?:approval|selection|directory):/.test(delivery.key) && !this.#liveControlDelivery(delivery.key, delivery.chatId)) {
+              isControlDelivery(delivery.key) && !this.#liveControlDelivery(delivery.key, delivery.chatId)) {
               await this.store.update(data => { data.deliveries.find(x => x.key === delivery.key)!.state = "cancelled"; });
               break;
             }
             if (parts) await this.store.update(data => { data.deliveries.find(x => x.key === delivery.key)!.parts![index]!.state = "sending"; });
             const admitted = this.store.snapshot();
             if (!admitted.enabled || delivery.routeKey && !admitted.routes.some(x => x.key === delivery.routeKey) ||
-              /^(?:approval|selection|directory):/.test(delivery.key) && !this.#liveControlDelivery(delivery.key, delivery.chatId)) {
+              isControlDelivery(delivery.key) && !this.#liveControlDelivery(delivery.key, delivery.chatId)) {
               await this.store.update(data => {
                 const saved = data.deliveries.find(x => x.key === delivery.key)!; saved.state = "cancelled";
                 if (saved.parts) saved.parts[index]!.state = "pending"; // No network dispatch occurred.
@@ -739,6 +851,6 @@ export class TelegramGateway {
     })().finally(() => { this.#sending = undefined; });
     return this.#sending;
   }
-  async #stop() { this.#directoryAuthorization.clear(); this.#abort?.abort(); await this.#starting; await this.#poll; await this.#scanning; await this.#sending; this.#connection = "disabled"; this.#approval = undefined; this.#herdrSelection.clear(); this.#pairing = null; this.#taskProposal = undefined; }
+  async #stop() { this.#directoryAuthorization.clear(); this.#abort?.abort(); await this.#starting; await this.#poll; await this.#scanning; await this.#sending; this.#connection = "disabled"; this.#approval = undefined; this.#herdrSelection.clear(); this.#pairing = null; this.#taskProposal = undefined; this.#unknownReview = undefined; }
   async close() { this.#remove(); await this.#stop(); await this.#events; await this.api?.close?.(); }
 }

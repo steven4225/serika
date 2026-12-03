@@ -162,3 +162,26 @@ it("directory keyboards persist only with matching directory callback namespace"
     assert.deepEqual(reopened.snapshot().deliveries, store.snapshot().deliveries);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+it("proposal/review keyboards and v3 inbound flags enforce exact namespaces and reject illegal flag combinations", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "serika-channel-v3-flags-")));
+  try {
+    const store = new TelegramStore(join(root, "private", "telegram.json"), root); await store.load();
+    await assert.rejects(store.update(data => data.deliveries.push({ key: "proposal:ABCDEF1234", chatId: 42, text: "p", state: "pending", messageId: null,
+      keyboard: { inline_keyboard: [[{ text: "错", callback_data: "allow:ABCDEF1234" }, { text: "错", callback_data: "deny:ABCDEF1234" }]] } })), /无效/);
+    await assert.rejects(store.update(data => data.deliveries.push({ key: "review:ABCDEF1234", chatId: 42, text: "r", state: "pending", messageId: null,
+      keyboard: { inline_keyboard: [[{ text: "多按钮", callback_data: "ack_unknown:ABCDEF1234" }, { text: "取消", callback_data: "ack_unknown:ABCDEF1234" }]] } })), /无效/);
+    await assert.rejects(store.update(data => data.inputs.push({ key: "42:bad", updateId: 1, text: "x", forwarded: true, taskId: "t1", state: "bound", runId: "r1" })), /无效/);
+    await assert.rejects(store.update(data => data.inputs.push({ key: "42:bad2", updateId: 1, text: "", nonText: true, state: "bound", runId: "r1", taskId: null })), /无效/);
+    await store.update(data => {
+      data.inputs.push({ key: "42:1", updateId: 1, text: "fwd", forwarded: true, state: "finished", runId: "r1", taskId: null },
+        { key: "42:2", updateId: 2, text: "", nonText: true, state: "rejected", runId: null, taskId: null });
+      data.deliveries.push({ key: "proposal:ABCDEF1234", chatId: 42, text: "p", state: "pending", messageId: null,
+        keyboard: { inline_keyboard: [[{ text: "开始任务", callback_data: "task_start:ABCDEF1234" }, { text: "取消", callback_data: "task_cancel:ABCDEF1234" }]] } },
+        { key: "review:ABCDEF1234", chatId: 42, text: "r", state: "pending", messageId: null,
+          keyboard: { inline_keyboard: [[{ text: "已知晓，不重做，继续新对话", callback_data: "ack_unknown:ABCDEF1234" }]] } });
+    });
+    const reopened = new TelegramStore(store.path, root); await reopened.load();
+    assert.equal(reopened.snapshot().version, 3); assert.deepEqual(reopened.snapshot(), store.snapshot());
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

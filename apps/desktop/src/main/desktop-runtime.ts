@@ -116,7 +116,7 @@ export class DesktopRuntime {
     if (!thread) throw new Error("Telegram 对话未登记到当前工作区");
     return new ExecutionRecordStore(thread.transcriptDirectory).getRun(threadId, runId);
   }
-  async channelRun(threadId: string, text: string, task: boolean, bind: (record: RunRecord, taskId: string | null) => Promise<void>, receivedAt?: string) {
+  async channelRun(threadId: string, text: string, task: boolean, bind: (record: RunRecord, taskId: string | null) => Promise<void>, options?: { receivedAt?: string; memoryConsolidation?: "exclude" }) {
     let response: Awaited<ReturnType<RuntimeBridge["run"]>> = { ok: false, reason: "starting" };
     await this.#replace(() => selectDesktopThread(this.#scope(), threadId), true, undefined, async () => {
       let taskId: string | null = null;
@@ -127,7 +127,7 @@ export class DesktopRuntime {
           if (!created.ok) throw new Error("工作任务未能保存，未启动执行");
           taskId = created.value.id;
           response = await this.#bridge.runWorkTaskFromChannel({ id: taskId, expectedRevision: created.value.revision });
-        } else response = await this.#bridge.runFromChannel(text, receivedAt);
+        } else response = await this.#bridge.runFromChannel(text, options);
       } finally { this.#sourceBarrier = undefined; }
     });
     return response;
