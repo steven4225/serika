@@ -45,7 +45,7 @@ export function RssPanel({ enabled, busy, showInbox = true }: { enabled: boolean
   if (!enabled) return null;
   const disabled = busy || pending;
   return <section className="card rss-panel">
-    <div className="card-head"><span>资讯订阅</span><button className="ghost" disabled={disabled} onClick={() => { setPreview(null); void reload(); }}>刷新</button></div>
+    <div className="card-head"><span>资讯订阅</span><button className="ghost" disabled={pending} onClick={() => { setPreview(null); void reload(); }}>刷新</button></div>
     <p className="hint">公开 RSS／Atom；后台仅抓取这些订阅。每源每次最多展示 5 条，首次在读取的最多 20 条内建立基线。简报不代表核实了文章原文，也不会自动写入记忆。</p>
     {error ? <p role="alert">{error}</p> : null}
     {view ? <>
@@ -71,13 +71,13 @@ export function RssPanel({ enabled, busy, showInbox = true }: { enabled: boolean
     <details><summary>后台服务与授权</summary>
     <p className="hint">关窗口或退出后继续执行，需要独立 macOS 后台服务。这里不会自动启用；服务会处理当前工作区全部到期任务，但只有已绑定的资讯任务能抓取订阅。</p>
     {worker ? <p role="status">{worker.ok ? `${worker.registered ? "服务已注册" : "服务未注册"} · ${worker.running ? "launchd 报告进程运行中" : "未报告运行 PID"}${worker.registered && !worker.rssEnabled ? "；未确认 RSS 开关，需停用后重新启用" : ""}` : worker.message}</p> : null}
-    <button className="ghost" disabled={disabled} onClick={() => { setPending(true); void window.runloom.rssWorkerStatus().then(setWorker).catch(() => setWorker({ ok: false, message: "后台状态查询失败。" })).finally(() => setPending(false)); }}>查询后台状态</button>
+    <button className="ghost" disabled={pending} onClick={() => { setPending(true); void window.runloom.rssWorkerStatus().then(setWorker).catch(() => setWorker({ ok: false, message: "后台状态查询失败。" })).finally(() => setPending(false)); }}>查询后台状态</button>
     <button className="ghost" disabled={disabled} onClick={() => setWorkerPreview(true)}>启用后台服务…</button>
     <button className="ghost" disabled={disabled} onClick={() => setWorkerPreview(false)}>停用后台服务…</button>
     {workerPreview !== null ? <div className="card"><p>{workerPreview ? "允许独立后台服务抓取已启用订阅，将 feed 快照发送给配置的模型，结果保存在 inbox；开启任务状态通知，但不保证你已看到。" : "停用当前工作区后台服务。这也会停止其他定时任务的后台执行；已有 inbox 结果不会删除。"}</p>
       <button disabled={disabled} onClick={() => { setPending(true); void window.runloom.setRssWorkerEnabled(workerPreview).then(setWorker).catch(() => setWorker({ ok: false, message: "服务操作失败，请查询状态后再决定。" })).finally(() => { setPending(false); setWorkerPreview(null); }); }}>确认</button><button className="ghost" disabled={pending} onClick={() => setWorkerPreview(null)}>取消</button></div> : null}
     </details>
-    {showInbox ? <><div className="card-head"><span>未确认的资讯结果</span><button className="ghost" disabled={disabled} onClick={() => void reloadInbox()}>刷新结果</button></div>
+    {showInbox ? <><div className="card-head"><span>未确认的资讯结果</span><button className="ghost" disabled={pending} onClick={() => void reloadInbox()}>刷新结果</button></div>
     <p className="hint">已排期 ≠ 已执行 ≠ 已收到通知。completed 只表示 Run 正常结束，不保证内容正确。</p>
     {inboxError ? <p role="alert">{inboxError}</p> : null}
     {inbox?.tasks.length === 0 ? <p>没有未确认的资讯结果。</p> : null}

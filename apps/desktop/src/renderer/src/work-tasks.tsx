@@ -116,7 +116,7 @@ export function useWorkTasks(enabled: boolean, busy: boolean, refreshToken: numb
   }, [enabled, refreshToken, refresh, remember]);
 
   const select = (id: string) => {
-    if (id === selected.current) return;
+    if (inFlight.current || id === selected.current) return;
     ++request.current; remember(id); setTask(null); setNotice(null); reread();
   };
   const hydrated = draftReady && draftIdentity.current === scopeIdentity;
@@ -294,7 +294,7 @@ function TaskDetail({ task, view, onRun, onCompose, heading = true }: { task: Wo
     <p className="task-next-step">下一步：{taskNextAction(task)}。{workTaskPhase(task) === "paused" ? "需要继续时另开一轮；本轮结束不代表交付通过。" : ""}</p>
     {taskVerificationSummary(task) ? <p className="work-task-notice" role="status">{taskVerificationSummary(task)}</p> : null}
     {actions.run && onCompose ? <div className="work-task-buttons"><button className="allow" disabled={view.locked} onClick={onCompose}>{workTaskPhase(task) === "ready" ? "回到对话，开始任务" : "回到对话，补充要求并继续"}</button></div> : null}
-    <TaskArtifacts task={task} draft={draft} onRun={onRun} locked={view.locked} />
+    <TaskArtifacts task={task} draft={draft} onRun={onRun} locked={!view.enabled || view.loading || view.error !== null} />
     <section><h3>验收标准</h3><ul className="work-task-criteria">{task.acceptance.map(criterion => <li key={criterion.id}>
       <div><strong>{criterion.description}</strong><span>{criterionStatusLabels[criterion.status]}</span></div>
       <small>{criterion.method === "human" ? "人工判断" : "程序核验"} · {criterion.required ? "必需" : "可选"}{criterion.verification.kind === "artifact_exists" ? ` · ${criterion.verification.path}` : criterion.verification.kind === "shell_exit_zero" ? ` · ${criterion.verification.command} (${criterion.verification.cwd})` : ""}</small>

@@ -46,7 +46,7 @@ export function BackupPanel({ busy }: { busy: boolean }) {
   return <section className="setting-block" aria-label="数据备份与恢复">
     <strong>数据备份与恢复</strong>
     <p className="hint">导出或恢复当前工作区的对话、记忆、任务与回执（不含密钥与项目文件）。</p>
-    {workspaceError ? <p className="error" role="alert">{workspaceError} <button type="button" className="btn-secondary" disabled={busy || working} onClick={() => void readWorkspace()}>重新读取</button></p> : null}
+    {workspaceError ? <p className="error" role="alert">{workspaceError} <button type="button" className="btn-secondary" disabled={working} onClick={() => void readWorkspace()}>重新读取</button></p> : null}
     {originalWorkspace ? <div className="memory-setup-preview">
       <strong>当前是恢复工作区</strong>
       <p>原工作区仍在：{originalWorkspace}。独立后台安排不会因界面切换自动停止；恢复区默认未接通后台服务和 Telegram。</p>

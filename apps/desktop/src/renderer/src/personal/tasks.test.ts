@@ -240,6 +240,21 @@ describe("tasks page", () => {
     assert.equal(handoff.mode, "chat");
     assert.equal(planTaskContinueHandoff({ ...item, status: "pending", acceptanceOpen: false, effectReviewRequired: false }, "继续写完").mode, "task");
   });
+
+  it("keeps task and schedule rows openable while busy, while locking in-flight task mutations and writes", () => {
+    const item = task("task_hidden_wake", "起床提醒", 12);
+    const busyTasks = page({ busy: true, acting: false, tasks: [item] });
+    assert.match(busyTasks, /class="task-create" disabled=""/);
+    assert.doesNotMatch(busyTasks, /class="task-row"[^>]*disabled/);
+    assert.match(page({ busy: true, acting: true, tasks: [item] }), /class="task-row" disabled=""/);
+    assert.match(page({ busy: true, acting: true, tasks: [item], openedTask: item }), /aria-label="返回任务列表"[^>]*disabled=""/);
+    const row = scheduledTaskRows({ scheduled: [{ id: "task_hidden_water", promptPreview: "喝水", status: "pending", runAt: at(12, 20), arrangement: { kind: "reminder" } }], recurring: [] }, { now, timeZone: "Asia/Shanghai" }).rows[0]!;
+    assert.doesNotMatch(page({ busy: true, segment: "scheduled", reminders: [row] }), /class="task-row"[^>]*disabled/);
+    assert.match(page({ busy: true, cancelling: true, segment: "scheduled", reminders: [row] }), /class="task-row" disabled=""/);
+    const busyCancel = page({ busy: true, cancelling: false, segment: "scheduled", reminders: [row], openedReminder: row, pendingCancel: row });
+    assert.match(busyCancel, /disabled="">确认取消<\/button>/);
+    assert.doesNotMatch(busyCancel, /disabled="">先不要<\/button>/);
+  });
 });
 
 describe("conversational create and return chip", () => {

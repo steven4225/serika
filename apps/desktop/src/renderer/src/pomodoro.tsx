@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { PomodoroStatus } from "@serika/assistant";
 import { validPomodoroMinutes } from "./pomodoro-data.js";
 
-export function PomodoroPanel({ enabled, busy, output }: { enabled: boolean; busy: boolean; output: string }) {
+export function PomodoroPanel({ enabled, output }: { enabled: boolean; busy?: boolean; output: string }) {
   const [minutes, setMinutes] = useState("25");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -30,7 +30,7 @@ export function PomodoroPanel({ enabled, busy, output }: { enabled: boolean; bus
     return () => { cancelled = true; window.clearInterval(poll); window.clearInterval(tick); window.removeEventListener("focus", refresh); };
   }, [enabled, output]);
   async function command(action: "start" | "cancel") {
-    if (inFlight.current || busy || !enabled) return;
+    if (inFlight.current || !enabled) return;
     inFlight.current = true; revision.current++; setPending(true); setError(null);
     try {
       if (!window.runloom.pomodoro) throw new Error("请加载当前版本后再使用番茄钟");
@@ -48,10 +48,9 @@ export function PomodoroPanel({ enabled, busy, output }: { enabled: boolean; bus
       <p role="status">{status?.state === "running" ? remaining > 0 ? "专注中" : "正在确认计时结束…" : notice || "当前没有计时"}</p>
       <form className="focus-controls" onSubmit={event => { event.preventDefault(); if (validPomodoroMinutes(minutes)) void command("start"); }}>
         <label htmlFor="focus-minutes">专注时长</label>
-        <div className="focus-duration"><input id="focus-minutes" type="number" min="1" max="180" value={minutes} disabled={busy || pending || status?.state === "running"} onChange={event => setMinutes(event.target.value)} /><span>分钟</span></div>
-        <div className="focus-actions">{status?.state === "running" ? <button type="button" className="ghost" disabled={busy || pending} onClick={() => void command("cancel")}>取消计时</button> : <button type="submit" disabled={busy || pending || !status || !validPomodoroMinutes(minutes)}>开始专注</button>}</div>
+        <div className="focus-duration"><input id="focus-minutes" type="number" min="1" max="180" value={minutes} disabled={pending || status?.state === "running"} onChange={event => setMinutes(event.target.value)} /><span>分钟</span></div>
+        <div className="focus-actions">{status?.state === "running" ? <button type="button" className="ghost" disabled={pending} onClick={() => void command("cancel")}>取消计时</button> : <button type="submit" disabled={pending || !status || !validPomodoroMinutes(minutes)}>开始专注</button>}</div>
       </form>
-      {busy ? <p className="hint">助手正在处理消息，结束后可操作计时。</p> : null}
       <details className="focus-help"><summary>退出应用后会怎样？</summary><p>开启常驻模式后，退出桌面仍可计时。未开启时，完整退出应用会结束计时。常驻服务退出或异常停止后，计时不会恢复。</p></details>
     </>}
     {error ? <p role="alert" className="error">{error}</p> : null}
