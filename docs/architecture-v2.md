@@ -8,10 +8,10 @@
 | 层 | 目录 | 当前职责 |
 |---|---|---|
 | Core | `packages/core` | `Thread -> Run -> Turn -> Action -> Attempt` 类型与生命周期、JSONL transcript 存储、steering、事件、`hashCanonicalJson`（`jcs-sha256:v1`） |
-| Loop & Adapter | `packages/ai-sdk-adapter` | `AgentLoop`（`loop.ts` 439 行）、AI SDK 模型/工具边界转换、Thinking / `reasoning_content` 回放与隔离、wave-bound 免审批只读工具并发（`#223`） |
+| Loop & Adapter | `packages/ai-sdk-adapter` | `AgentLoop`（`loop.ts` 439 行）、AI SDK 模型执行循环与流式/工具协议转换、Thinking / `reasoning_content` 回放与隔离、wave-bound 只读幂等工具并发（`#223`） |
 | 助理领域与扩展 | `packages/assistant` | 五层稳定前缀上下文与后台压缩、v7 `user`/`project` 隔离记忆（`memory-v7-store.ts` 423 行）与失败落盘、四态 `TaskStore` 与 `WorkTask` 交办/产物复核（`#202–#204/#218/#219`）、任务级授权复用（`task-trust`，`#206`）、模型预设、权限与 Seatbelt/Docker 沙箱、Herdr/Pi 及外部模块、结构化 Home 快照 |
 | 终端入口 | `apps/cli` | CLI 与 TUI 入口，仅消费 `@serika/assistant` 公开 API |
-| 桌面与常驻 | `apps/desktop` | Electron 主进程（常驻宿主 + 独立后台 worker + Telegram 网关）与 React 渲染层；IPC 转发表 + 手写 runtime store，对 `@serika/assistant` 内部文件零深度引用；统一导航/设置/柔暖控件、原生目录选择、空闲模型切换、忙时只读浏览与番茄钟（`#215/#221/#224/#226/#227`）；Telegram 转发纯文本/非文本提示/目录授权卡/任务按钮与 `unknown` 显式核对解锁（`#211/#213/#225`） |
+| 桌面与常驻 | `apps/desktop` | Electron 主进程（常驻宿主 + 独立后台 worker + Telegram 网关）与 React 渲染层；IPC 转发表 + 手写 runtime store，桌面源码（`apps/desktop/src/`）对 `@serika/assistant` 内部文件零深度引用；统一导航/设置/柔暖控件、原生目录选择、空闲模型切换、忙时只读浏览与番茄钟（`#215/#221/#224/#226/#227`）；Telegram 转发纯文本/非文本提示/目录授权卡/任务按钮与 `unknown` 显式核对解锁（`#211/#213/#225`） |
 | Eval | `examples/eval` | v7 记忆、压缩保真度与可靠性离线/真实模型评测套件 |
 
 ## 2. 依赖方向与核心边界
@@ -22,14 +22,14 @@ apps/cli ─────┼─> packages/assistant ─> packages/ai-sdk-adapter 
 ```
 
 - `packages/core` 不依赖 AI SDK、助理领域、Electron 或任何数据库引擎。
-- `packages/ai-sdk-adapter` 是唯一接触 AI SDK 类型与调用的边界；最小循环暂留在包内，不单独拆 `packages/agent-loop`。
-- `packages/assistant` 通过显式公开入口（`.`、`./browser`、`./testing`、`./task-worker-entry`）对外提供能力；`apps/desktop` 和 `apps/cli` 通过 `package-boundary.test.ts` 锁定零内部深度引用。
+- `packages/ai-sdk-adapter` 封装 AI SDK 的模型执行循环、provider 请求边界与流式/工具协议转换；最小循环暂留在包内，不单独拆 `packages/agent-loop`。`packages/assistant` 仍直接导入 `ai` 的 `tool`、`LanguageModel`、`UIMessage` 等声明与消息类型。
+- `packages/assistant` 通过显式公开入口（`.`、`./browser`、`./testing`、`./task-worker-entry`）对外提供能力；桌面源码（`apps/desktop/src/`）与 CLI 源码（`apps/cli/src/`）通过 `package-boundary.test.ts` 锁定零内部深度引用（`apps/desktop/scripts/` 冒烟脚本与 `examples/eval` 仍可使用 `./internal/*`）。
 - 桌面渲染层通过结构化事件与快照订阅拿状态，不再解析终端文本流。
 - 单一本地真值：用户级 home（`~/.serika` 或显式 `SERIKA_HOME`）与授权项目工作区下的 JSON/JSONL 文件是唯一本地真值；ADR 0001 已移除 PostgreSQL durable 编排器，不引入第二执行真值。
 
 ## 3. 长期不动的核心底线
 
-- **工具副作用不变量（I1–I5）**：未知外部效果绝不伪装为普通失败、取消或超时；非幂等工具不自动重试，进入显式核对；审批先于执行持久化；只读工具并发严格限定在声明为只读且免审批的批次内，不破坏回执顺序与审计记录。
+- **工具副作用不变量（I1–I5）**：未知外部效果绝不伪装为普通失败、取消或超时；非幂等工具不自动重试，进入显式核对；审批先于执行持久化；只读工具并发严格限定在同时满足 `risk === "read"`、显式声明 `idempotent === true`、未标记 `serial === true`，且本次调用在 `onlyAutoApprove: true` 下自动获准的连续波次内（无挂起 steering、未被取代），并按原调用顺序提交回执、事件与 `afterToolCall`。
 - **回执与 verifier 真相**：完成判定依据宿主落盘回执与结单前必需产物复核，不以模型自述或派发返回冒充成功。
 - **v7 记忆语义**：仅用户原话（含严格校验的相邻确认式来源）可作事实来源；`uncertain` 原话保留；支持撤回与隐私排除；`user`/`project` 作用域隔离；记忆不授予任何工具权限。详见 `docs/context-memory-refactor-plan.md`。
 - **权限边界**：外部能力、目录授权、自主执行、Telegram 信任与 Computer Use 改动须先对照 `docs/legacy/agents-constraints-2026-10-20.md` 对应条目。
@@ -40,7 +40,7 @@ apps/cli ─────┼─> packages/assistant ─> packages/ai-sdk-adapter 
 | 阶段 | 内容 | 状态 | 关键交付 / 依据 |
 |---|---|---|---|
 | 0–2 | 改名 Serika、移除 durable/postgres、清理冗余审核/开关、`loop.ts` 瘦身与 `afterToolCall` hook | **已完成** | `loop.ts` 963 → 439 行 |
-| 3 | 拆出 `packages/assistant` 与 `apps/cli`、权限扩展与记住选择、上下文组装器、模块声明化、IPC 转发表、结构化 Home/事件、拆 `App.tsx` 与 runtime store | **已完成** | 桌面内部深引 45 → 0；`docs/v2-pilot/review.md` |
+| 3 | 拆出 `packages/assistant` 与 `apps/cli`、权限扩展与记住选择、上下文组装器、模块声明化、IPC 转发表、结构化 Home/事件、拆 `App.tsx` 与 runtime store | **已完成** | 桌面源码内部深引 45 → 0；`docs/v2-pilot/review.md` |
 | 4 | 上下文与记忆 0–7 步：五层稳定前缀、30 天调用日志、后台抽取与确认式来源、精简摘要与不可模糊清单、后台分块压缩与隐私排除、迁移与旧结构清理 | **已完成** | `docs/context-memory-refactor-plan.md`、`docs/v2-pilot/cm-step0..7.md` |
 | 4.5 | 用户级 home（`~/.serika`）、项目层、授权目录列表、v7 `user`/`project` 记忆隔离、macOS Seatbelt 默认断网沙箱与日用切换；Linux bubblewrap、S2 域名联网/包管理器兼容、S3 删除 Docker 暂缓 | **基础已交付，沙箱剩余项暂缓** | `docs/architecture-v2-step4.5-plan.md`、`docs/v2-pilot/release-3.md` |
 | 5 | SQLite（`node:sqlite`）存储迁移 | **触发式暂缓** | 仅当日志 > 100 MiB、出现锁冲突或需跨文件事务时重估 |
@@ -94,5 +94,5 @@ apps/cli ─────┼─> packages/assistant ─> packages/ai-sdk-adapter 
 | `apps/desktop` 源码 / 测试 | 18.0k / 13.3k | 17,790 / 14,580 |
 | `assistant-controller.ts` / `app.ts` / 记忆存储 | 1,849 / 1,657 / 2,003（`memory-store.ts`） | **921** / **1,134** / **423**（`memory-v7-store.ts`） |
 | `App.tsx` | 1,324 行（65 个 `useState`） | **763 行** |
-| 桌面端深度引用内部 `dist/*.js` 模块数 | 45 | **0** |
+| 桌面源码（`apps/desktop/src/`）深度引用内部 `dist/*.js` 模块数 | 45 | **0** |
 | `AGENTS.md` 体积 | 58 KB | **9.0 KB** |
