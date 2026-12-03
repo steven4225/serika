@@ -146,4 +146,7 @@ it("the empty overlay shows shortcut hints and does not render engineering ids",
   for (const label of ["消息", "文件", "链接", "图片", "全部"]) assert.match(html, new RegExp(label));
   assert.match(html, /aria-pressed="true"/);
   assert.doesNotMatch(html, /thread_|mem_|task_|runloom-/);
+  const busyHits = renderToStaticMarkup(createElement(SearchResults, { hits: [{ threadId: "current", title: "当前对话", preview: "正在运行" }, { threadId: "other", title: "旧对话", preview: "其他记录" }], notice: "none", index: 0, filter: "message", busy: true, currentThreadId: "current" }));
+  assert.doesNotMatch(busyHits, /aria-selected="true"[^>]*disabled/);
+  assert.match(busyHits, /aria-selected="false" disabled=""/);
 });

@@ -30,6 +30,7 @@ export interface TasksPageProps {
   loading: boolean;
   error: string | null;
   busy: boolean;
+  cancelling?: boolean;
   now?: Date;
   opening?: boolean;
   segment: "tasks" | "scheduled";
@@ -64,7 +65,7 @@ export function TasksPage(props: TasksPageProps) {
   }
   return <div className="personal-tasks">
     {props.segment === "tasks" && props.openedTask ? <WorkTaskThread task={props.openedTask} now={now} busy={props.busy} advanced={props.advanced} onBack={props.onBack} onContinue={props.onContinue} /> : null}
-    {props.segment === "scheduled" && props.openedReminder ? <ReminderThread row={props.openedReminder} now={now} busy={props.busy} error={props.remindersError} pendingCancel={props.pendingCancel} onBack={props.onBack} onContinue={props.onContinue} onCancel={props.onCancelReminder} onConfirmCancel={props.onConfirmCancel} onDismissCancel={props.onDismissCancel} /> : null}
+    {props.segment === "scheduled" && props.openedReminder ? <ReminderThread row={props.openedReminder} now={now} busy={props.busy} cancelling={props.cancelling === true} error={props.remindersError} pendingCancel={props.pendingCancel} onBack={props.onBack} onContinue={props.onContinue} onCancel={props.onCancelReminder} onConfirmCancel={props.onConfirmCancel} onDismissCancel={props.onDismissCancel} /> : null}
     {detail ? null : <>
       <header className="task-topbar">
         <h1>任务</h1>
@@ -88,7 +89,7 @@ function WorkTaskList(props: TasksPageProps & { now: Date }) {
     {!props.loading && !props.error && props.tasksEnabled && groups.length === 0 ? <p className="task-note">还没有任务</p> : null}
     {groups.map(group => <section className="task-group" key={group.bucket} aria-label={group.bucket}>
       <h2>{group.bucket}</h2>
-      {group.items.map(item => <button type="button" className="task-row" key={item.key} disabled={props.busy} onClick={() => props.onOpenTask(item.key)}><span>{item.title}</span><small className={item.status === "效果待核对" ? "task-review" : undefined} role={item.status === "效果待核对" ? "status" : undefined}>{item.status}</small></button>)}
+      {group.items.map(item => <button type="button" className="task-row" key={item.key} onClick={() => props.onOpenTask(item.key)}><span>{item.title}</span><small className={item.status === "效果待核对" ? "task-review" : undefined} role={item.status === "效果待核对" ? "status" : undefined}>{item.status}</small></button>)}
     </section>)}
     <div className="task-examples" aria-label="对话式创建示例">
       {TASK_EXAMPLE_PROMPTS.map(example => <button type="button" key={example.label} disabled={props.busy} onClick={() => props.onCreate(planTaskCreateHandoff(example.prompt))}>{example.label}</button>)}
@@ -104,7 +105,7 @@ function ScheduledTaskList(props: TasksPageProps & { now: Date; clock: ReturnTyp
     {props.remindersError ? <p className="task-warning" role="alert">{props.remindersError}。读取失败不代表没有提醒。</p> : null}
     {groups.map(group => <section className="task-group" key={group.bucket} aria-label={group.bucket}>
       <h2>{group.bucket}</h2>
-      {group.items.map(item => <button type="button" className="task-row" key={`${item.kind}:${item.id}`} disabled={props.busy} onClick={() => props.onOpenReminder(item.id)}><span>{item.title}</span><small>{scheduleRowMeta(item)}</small></button>)}
+      {group.items.map(item => <button type="button" className="task-row" key={`${item.kind}:${item.id}`} onClick={() => props.onOpenReminder(item.id)}><span>{item.title}</span><small>{scheduleRowMeta(item)}</small></button>)}
     </section>)}
     {props.reminderOther > 0 ? <p className="task-note">另有 {props.reminderOther} 条其他定时安排。<button type="button" className="ghost" onClick={props.onOpenArrangements}>在「定时安排与订阅」里查看</button></p> : null}
     {empty || props.remindersError ? <section className="task-template-list" aria-label="为你推荐">
@@ -215,10 +216,11 @@ function scheduleConfirmCopy(row: ScheduledTaskRow): { title: string; body: stri
   }
 }
 
-function ReminderThread({ row, now, busy, error, pendingCancel, onBack, onContinue, onCancel, onConfirmCancel, onDismissCancel }: {
+function ReminderThread({ row, now, busy, cancelling, error, pendingCancel, onBack, onContinue, onCancel, onConfirmCancel, onDismissCancel }: {
   row: ScheduledTaskRow;
   now: Date;
   busy: boolean;
+  cancelling: boolean;
   error: string;
   pendingCancel: ScheduledTaskRow | null;
   onBack: () => void;
@@ -245,7 +247,7 @@ function ReminderThread({ row, now, busy, error, pendingCancel, onBack, onContin
       <p>{confirmCopy.body}</p>
       <div className="task-examples">
         <button type="button" disabled={busy} onClick={onConfirmCancel}>确认取消</button>
-        <button type="button" disabled={busy} onClick={onDismissCancel}>先不要</button>
+        <button type="button" disabled={cancelling} onClick={onDismissCancel}>先不要</button>
       </div>
     </div> : null}
     <form className="task-thread-compose" onSubmit={event => { event.preventDefault(); onContinue(planScheduleContinueHandoff(row, draft)); }}>
@@ -351,7 +353,7 @@ export function TasksHome({
     <PageHeader title="创建任务" back={{ label: "返回任务列表", onBack: () => setShowForm(false) }} description="填写验收后才会创建，不会直接执行。" />
     {advancedForm}
   </div> : <TasksPage
-    tasksEnabled={tasksEnabled} tasks={tasks} openedTask={openedTask} opening={openingTask} loading={loading} error={error} busy={busy || working}
+    tasksEnabled={tasksEnabled} tasks={tasks} openedTask={openedTask} opening={openingTask} loading={loading} error={error} busy={busy || working} cancelling={working}
     segment={segment} reminders={reminders} reminderOther={reminderOther} remindersLoading={remindersLoading} remindersError={remindersError}
     openedReminder={reminders.find(row => row.id === openedReminderId) ?? null} pendingCancel={pendingCancel}
     onSegment={next => { setSegment(next); setOpenedTaskId(null); setOpenedReminderId(null); if (next === "scheduled") void reload(); }}

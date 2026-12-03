@@ -76,6 +76,10 @@ describe("work task controls", () => {
     assert.match(html, /disabled="">此项未通过/);
     assert.match(html, /旧内容，操作已停用/);
     assert.match(html, /重置验收并提交/);
+    const withArtifact = { ...baseTask, acceptance: [{ id: "file", description: "产物", method: "automatic" as const, verification: { kind: "artifact_exists" as const, path: "notes/out.md", requireReadback: true }, required: true, status: "not_run" as const, evidenceRefs: [], note: null }] };
+    const busyHtml = panel(view(withArtifact, { locked: true, loading: false, error: null }));
+    assert.doesNotMatch(busyHtml, /disabled="">查看产物<\/button>/);
+    assert.match(busyHtml, /disabled=""[^>]*>提交交付，核验自动项<\/button>/);
   });
   it("unavailable and empty task lists are not conflated, and chat shows a compact task summary", () => {
     assert.match(panel(view(null)), /还没有工作任务/);

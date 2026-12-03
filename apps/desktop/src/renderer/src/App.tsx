@@ -470,8 +470,9 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
     finally { threadSwitchInFlight.current = false; setSwitchingThread(false); }
   };
   const selectConversation = async (id: string) => {
-    if (busy || sending || threadSwitchInFlight.current || !info) return;
+    if (!info || threadSwitchInFlight.current) return;
     if (id === info.threadId) { setDetailsOpen(false); setMobileDashboard(false); return; }
+    if (busy || sending) return;
     threadSwitchInFlight.current = true;
     setSwitchingThread(true);
     try { await draftSave.current; await workTasks.flushDrafts(); await window.runloom.selectThread(id); }
@@ -756,7 +757,7 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
             </div>
           </section>
       </section>
-      {searchOpen ? <SearchOverlay drafts={threadDrafts} busy={busy || switchingThread} onClose={() => setSearchOpen(false)} onOpenThread={id => { setSearchOpen(false); void selectConversation(id); }} /> : null}
+      {searchOpen ? <SearchOverlay drafts={threadDrafts} busy={busy || switchingThread} currentThreadId={info?.threadId} onClose={() => setSearchOpen(false)} onOpenThread={id => { setSearchOpen(false); void selectConversation(id); }} /> : null}
     </div>
   );
 }

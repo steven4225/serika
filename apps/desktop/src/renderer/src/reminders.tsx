@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import type { AutomationScheduleAction } from "@serika/assistant";
 import { reminderClock, reminderRows, type ReminderDisplayRow } from "./reminder-copy.js";
 
-export function ReminderHome({ rows, other, truncated, loading, error, pendingCancel, working, onCancel, onConfirmCancel, onDismissCancel }: {
+export function ReminderHome({ rows, other, truncated, loading, error, pendingCancel, working, cancelling, onCancel, onConfirmCancel, onDismissCancel }: {
   rows: readonly ReminderDisplayRow[];
   other: number;
   truncated: boolean;
@@ -10,6 +10,7 @@ export function ReminderHome({ rows, other, truncated, loading, error, pendingCa
   error: string;
   pendingCancel: ReminderDisplayRow | null;
   working: boolean;
+  cancelling?: boolean;
   onCancel: (row: ReminderDisplayRow) => void;
   onConfirmCancel: () => void;
   onDismissCancel: () => void;
@@ -34,7 +35,7 @@ export function ReminderHome({ rows, other, truncated, loading, error, pendingCa
       <p>只停止以后的提醒，不会撤回已经弹出的通知，也不会重做已经发生的结果。</p>
       <div className="memory-actions">
         <button type="button" disabled={working} onClick={onConfirmCancel}>确认取消</button>
-        <button type="button" className="ghost" disabled={working} onClick={onDismissCancel}>先不要</button>
+        <button type="button" className="ghost" disabled={cancelling ?? working} onClick={onDismissCancel}>先不要</button>
       </div>
     </div> : null}
   </section>;
@@ -128,6 +129,6 @@ export function RemindersPanel({ enabled, busy, identity, refreshSequence }: {
     }
   };
   return !enabled ? <section className="card" aria-label="我的提醒"><p className="hint">当前没有工作区，还不能查看提醒。</p></section> : <ReminderHome
-    rows={rows} other={other} truncated={truncated} loading={loading} error={error} pendingCancel={pendingCancel} working={busy || working}
+    rows={rows} other={other} truncated={truncated} loading={loading} error={error} pendingCancel={pendingCancel} working={busy || working} cancelling={working}
     onCancel={setPendingCancel} onConfirmCancel={() => void confirmCancel()} onDismissCancel={() => setPendingCancel(null)} />;
 }

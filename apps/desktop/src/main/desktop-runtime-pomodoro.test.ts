@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { simulateReadableStream } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import { createPomodoroService } from "@serika/assistant";
 import { DesktopRuntime } from "./desktop-runtime.js";
@@ -89,4 +90,23 @@ test("host timer survives capability reassembly and Thread switching; only expli
     assert.equal(modelCalls, 0);
     assert.ok(events.some(event => event.type === "identity-changed"));
   } finally { await host.shutdown(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("allows pomodoro start, status and cancel while a primary Run is active, while keeping session mutations idle-locked", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "serika-desktop-timer-busy-"))), workspace = join(root, "workspace"), configPath = join(root, "config.json");
+  await mkdir(workspace);
+  await writeFile(configPath, JSON.stringify({ version: 2, authorizedDirectories: [{ path: workspace, access: "readwrite" }], modules: { pomodoro: { enabled: true }, memory: { enabled: false } } }));
+  let releaseModel = () => {}, notifyStarted = () => {};
+  const started = new Promise<void>(r => { notifyStarted = r; }), gate = new Promise<void>(r => { releaseModel = r; });
+  const usage = { inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 1, text: 1, reasoning: undefined } };
+  const host = await DesktopRuntime.create({ applicationHome: join(root, "profile"), cwd: root, env: { RUNLOOM_CONFIG: configPath }, modelAlias: "mock", send: () => {},
+    model: new MockLanguageModelV3({ doStream: async () => { notifyStarted(); await gate; return { stream: simulateReadableStream({ chunks: [{ type: "stream-start", warnings: [] }, { type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: "好" }, { type: "text-end", id: "t" }, { type: "finish", finishReason: { unified: "stop", raw: undefined }, usage }] }) }; } }) });
+  try {
+    assert.equal((await host.current.run("长任务执行中")).ok, true); await started;
+    assert.equal(host.current.snapshot().state.kind, "running");
+    assert.equal(host.pomodoro("start", 25).status.state, "running"); assert.equal(host.pomodoro("status").status.state, "running");
+    await assert.rejects(host.createThread({ preserveDraft: true }), /等待当前执行/);
+    assert.equal(host.pomodoro("cancel").status.state, "idle"); releaseModel();
+    while (host.current.snapshot().state.kind !== "idle") await new Promise(r => setTimeout(r, 5));
+  } finally { releaseModel(); await host.shutdown(); await rm(root, { recursive: true, force: true }); }
 });

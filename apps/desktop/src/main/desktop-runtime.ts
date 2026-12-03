@@ -136,7 +136,6 @@ export class DesktopRuntime {
     if (!this.#available || this.#changing || !this.info().commands.includes("pomodoro")) throw new Error("番茄钟尚未就绪，请稍后重试");
     if (action !== "status" && action !== "start" && action !== "cancel") throw new Error("番茄钟操作无效");
     if (action === "status") return this.#pomodoroService.status();
-    if (this.#bridge.snapshot().state.kind !== "idle") throw new Error("助手正在处理消息，请结束后操作番茄钟");
     if (action === "cancel") return this.#pomodoroService.cancel();
     if (action === "start" && typeof minutes === "number" && Number.isInteger(minutes) && minutes >= 1 && minutes <= 180) return this.#pomodoroService.start(minutes);
     throw new Error("请选择 1–180 分钟的专注时长");
