@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { lstat, readFile, realpath } from "node:fs/promises";
+import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import {
   dirname,
   isAbsolute,
@@ -75,6 +75,30 @@ export const TUI_DEFAULT_TOTAL_TIMEOUT_MS = 120_000;
 export const TUI_MAX_TOTAL_TIMEOUT_MS = 30 * 60_000;
 export const TUI_DEFAULT_MODEL_TIMEOUT_MS = 30_000;
 
+export const MCP_CONTROLLED_COMMANDS = ["node", "npx", "uvx", "python3"] as const;
+
+export interface McpServerConfig {
+  id: string;
+  enabled: boolean;
+  command: string;
+  args?: readonly string[] | undefined;
+  cwd?: string | undefined;
+  envKeys?: readonly string[] | undefined;
+  allowedTools?: readonly string[] | undefined;
+  timeoutMs?: number | undefined;
+}
+
+export interface ResolvedMcpServerConfig {
+  id: string;
+  enabled: boolean;
+  command: string;
+  args: readonly string[];
+  cwd?: string | undefined;
+  envKeys: readonly string[];
+  allowedTools?: readonly string[] | undefined;
+  timeoutMs: number;
+}
+
 export interface TelegramAutonomyGrant { directory: string; botId: number; userId: number; chatId: number; threadId: string }
 
 export interface ResolvedTuiModuleConfig {
@@ -100,6 +124,7 @@ export interface ResolvedTuiModuleConfig {
   computer?: ComputerConfig;
   terminalTarget?: HerdrTarget;
   automation?: AutomationConfig;
+  mcpServers: readonly ResolvedMcpServerConfig[];
   modelPricing?: readonly ModelPrice[];
   modelContextWindows?: readonly import("./context-budget.js").ModelContextWindow[];
   models?: ModelsConfig;
@@ -180,6 +205,27 @@ const fileAuthorizationSchema = z
   })
   .strict();
 
+const mcpServerConfigSchema = z
+  .object({
+    id: z.string().regex(/^[a-z0-9]+(?:[-_][a-z0-9]+)*$/).max(32),
+    enabled: z.boolean(),
+    command: z.string().min(1).refine(
+      (value) => !/[\0\r\n]/.test(value) && (isAbsolute(value) || (MCP_CONTROLLED_COMMANDS as readonly string[]).includes(value)),
+      "MCP command must be an absolute path or a controlled runner",
+    ),
+    args: z.array(z.string().refine((arg) => !arg.includes("\0"))).optional(),
+    cwd: z.string().min(1).refine((value) => isAbsolute(value) && !/[\0\r\n]/.test(value), "MCP cwd must be an absolute path").optional(),
+    envKeys: z.array(
+      z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).refine(
+        (key) => !/^(?:LD_|DYLD_|NODE_OPTIONS$|ELECTRON_RUN_AS_NODE$)/i.test(key),
+        "Disallowed loader environment variable",
+      ),
+    ).optional(),
+    allowedTools: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,64}$/)).optional(),
+    timeoutMs: z.number().int().min(1).max(SHELL_EXEC_MAX_TIMEOUT_MS).optional(),
+  })
+  .strict();
+
 const tuiModuleConfigSchema = z
   .object({
     version: z.literal(2),
@@ -229,6 +275,11 @@ const tuiModuleConfigSchema = z
       }
     }).optional(),
     automation: automationConfigSchema.optional(),
+    mcpServers: z.array(mcpServerConfigSchema).max(16).superRefine((servers, ctx) => {
+      if (new Set(servers.map((server) => server.id)).size !== servers.length) {
+        ctx.addIssue({ code: "custom", message: "Duplicate MCP server id" });
+      }
+    }).optional(),
     run: z
       .object({
         maxSteps: z.number().int().min(1).max(TUI_MAX_CONFIGURABLE_STEPS).optional(),
@@ -279,6 +330,7 @@ export interface TuiModuleConfig {
   contextCompaction?: ContextBudgetConfig | undefined;
   run?: { maxSteps?: number | undefined; totalTimeoutMs?: number | undefined; modelTimeoutMs?: number | undefined } | undefined;
   automation?: AutomationConfig | undefined;
+  mcpServers?: McpServerConfig[] | undefined;
   modelPricing?: ModelPrice[] | undefined;
   modelContextWindows?: import("./context-budget.js").ModelContextWindow[] | undefined;
   models?: ModelsConfig | undefined;
@@ -595,10 +647,14 @@ async function resolveConfiguredMode(
     projectDirectory,
     enabled,
   );
-  if (enabled.terminal || terminalTarget || config.telegramAutonomy || config.desktopAutonomy || fileAuthorizations.length > 0 || shellSandbox !== null || enabled.computer || config.automation !== undefined) {
+  if (enabled.terminal || terminalTarget || config.telegramAutonomy || config.desktopAutonomy || fileAuthorizations.length > 0 || shellSandbox !== null || enabled.computer || config.automation !== undefined || (config.mcpServers?.length ?? 0) > 0) {
     const configRealPath = await realpath(absoluteConfigPath);
-    if (projectDirectory !== null && isPathWithin(projectDirectory, configRealPath)) throw new Error(
-      "TUI config with sandbox, fileAuthorizations, computer, automatic memory, automation or foreground autonomy must be outside the workspace");
+    const workspaceRoots = [
+      ...(projectDirectory !== null ? [projectDirectory] : []),
+      ...((config.mcpServers?.length ?? 0) > 0 ? authorizedDirectories.map((item) => item.path) : []),
+    ];
+    if (workspaceRoots.some((root) => isPathWithin(root, configRealPath))) throw new Error(
+      "TUI config with sandbox, fileAuthorizations, computer, automatic memory, automation, foreground autonomy or mcpServers must be outside the workspace");
   }
   const todoistTimeZone = resolveConfiguredTodoistTimeZone(enabled.todoist, config.modules.todoist);
 
@@ -613,6 +669,50 @@ async function resolveConfiguredMode(
     if (projectDirectory !== null && isPathWithin(projectDirectory, executable)) throw new Error("Computer driver executable must be outside the workspace");
     computer = { ...config.modules.computer!, executable };
   }
+  const workspaceRoots = [
+    ...(projectDirectory !== null ? [projectDirectory] : []),
+    ...authorizedDirectories.map((item) => item.path),
+  ];
+  const mcpServers: ResolvedMcpServerConfig[] = await Promise.all((config.mcpServers ?? []).map(async (server) => {
+    let command = server.command;
+    if (isAbsolute(command)) {
+      const normalized = resolvePath(command);
+      if (workspaceRoots.some((root) => isPathWithin(root, normalized))) {
+        throw new Error("MCP server executable must be outside the workspace");
+      }
+      try {
+        const realCommand = await realpath(normalized);
+        if (workspaceRoots.some((root) => isPathWithin(root, realCommand))) {
+          throw new Error("MCP server executable must be outside the workspace");
+        }
+        command = realCommand;
+      } catch (error) {
+        if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+        command = normalized;
+      }
+    }
+    if (server.cwd !== undefined) {
+      let details;
+      try {
+        details = await stat(server.cwd);
+      } catch {
+        throw new Error(`MCP server cwd does not exist: ${server.cwd}`);
+      }
+      if (!details.isDirectory()) {
+        throw new Error(`MCP server cwd is not a directory: ${server.cwd}`);
+      }
+    }
+    return {
+      id: server.id,
+      enabled: server.enabled,
+      command,
+      args: [...(server.args ?? [])],
+      ...(server.cwd === undefined ? {} : { cwd: server.cwd }),
+      envKeys: [...new Set(server.envKeys ?? [])],
+      ...(server.allowedTools === undefined ? {} : { allowedTools: [...new Set(server.allowedTools)] }),
+      timeoutMs: server.timeoutMs ?? SHELL_EXEC_TIMEOUT_MS,
+    };
+  }));
   return {
     ...(config.telegramAutonomy?.authorizedDirectory === projectDirectory ? { telegramAutonomy: { directory: projectDirectory, botId: config.telegramAutonomy.botId, userId: config.telegramAutonomy.userId, chatId: config.telegramAutonomy.chatId, threadId: config.telegramAutonomy.threadId } } : {}),
     ...(config.desktopAutonomy && config.desktopAutonomy.authorizedDirectory === projectDirectory
@@ -634,6 +734,7 @@ async function resolveConfiguredMode(
     maxSteps: config.run?.maxSteps ?? TUI_DEFAULT_MAX_STEPS,
     totalTimeoutMs: config.run?.totalTimeoutMs ?? TUI_DEFAULT_TOTAL_TIMEOUT_MS,
     modelTimeoutMs: config.run?.modelTimeoutMs ?? TUI_DEFAULT_MODEL_TIMEOUT_MS,
+    mcpServers,
     ...(computer ? { computer } : {}),
     ...(terminalTarget ? { terminalTarget } : {}),
     ...(config.automation ? { automation: config.automation } : {}),
@@ -689,6 +790,7 @@ async function resolveLegacyMode(
     contextCompaction: DEFAULT_CONTEXT_BUDGET_CONFIG,
     maxSteps: TUI_DEFAULT_MAX_STEPS,
     totalTimeoutMs: TUI_DEFAULT_TOTAL_TIMEOUT_MS,
+    mcpServers: [],
   };
 }
 

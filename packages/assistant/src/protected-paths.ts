@@ -55,6 +55,7 @@ export function configuredProtectedPaths(options: {
       resolve(homedir(), ".config/serika"), resolve(homedir(), "Applications/Serika-releases"), resolve(homedir(), "Applications/Serika.command"),
       serikaCodeRoot,
       ...(config?.computer?.executable ? [config.computer.executable] : []),
+      ...(config?.mcpServers?.flatMap(server => server.command.startsWith("/") ? [server.command] : []) ?? []),
       ...(config?.automation?.skills?.map(skill => resolve(cwd, skill.directory)) ?? []),
     ],
   };

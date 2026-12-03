@@ -1,6 +1,7 @@
 import type { ResolvedTuiModuleConfig } from "./tui-module-config.js";
 import { BUILTIN_MODULE_IDS } from "./tui-module-config.js";
 import type { ToolConfirmation } from "./tool-confirmation.js";
+import type { McpServerStatus } from "./modules/mcp-module.js";
 
 /** A module-owned capability entry, same shape as the generic one. */
 export type ModuleCapabilityEntry = (registeredTools: readonly string[]) => { id: string; enabled: boolean; registeredTools: string[]; state: "disabled" | "registered" | "not_registered"; note?: string };
@@ -19,6 +20,7 @@ export interface CapabilityStatusInput {
   /** Module-owned entries (Todoist, architecture-v2 §4.4 step 2); order stays BUILTIN_MODULE_IDS. */
   moduleEntries?: ReadonlyMap<string, ModuleCapabilityEntry>;
   pi?: ReturnType<import("./foreground-herdr.js").ForegroundHerdrTargets["snapshot"]>;
+  mcpServers?: readonly McpServerStatus[];
 }
 
 /** Registration evidence only. Never probes apps, services, credentials or package directories. */
@@ -60,16 +62,67 @@ export function capabilityStatus(input: CapabilityStatusInput) {
     computer: { configured: !!config?.computer, allowedBundleIds: config?.computer?.allowedBundleIds ?? [],
       service: "not_checked" as const, permissions: "not_checked" as const,
       next: "配置与工具注册不证明服务或系统权限就绪。computer_check 检查连接、computer_observe 观察明确授权的应用均免逐条确认；未授权应用直接拒绝，computer_action 在当前任务内批准一次后沿用。不会启动驱动或授予系统权限。" },
-    mcp: { state: "unsupported_dynamic_registration" as const,
-      note: "当前宿主只注册内置集成；其他应用安装的 MCP/CUA 不会自动继承。新增集成须由宿主明确配置，不会自行修改安全配置。" },
+    mcp: buildMcpCapability(input.mcpServers ?? config?.mcpServers.map(server => ({
+      id: server.id,
+      enabled: server.enabled,
+      configuredAllowlist: server.allowedTools ? [...server.allowedTools] : null,
+      registeredTools: [],
+      state: server.enabled ? "not_registered" as const : "disabled" as const,
+    })), tools, toolModules),
   };
 }
 export type CapabilityStatus = ReturnType<typeof capabilityStatus>;
+
+function buildMcpCapability(
+  configured: readonly McpServerStatus[] | undefined,
+  tools: readonly string[],
+  toolModules: ReadonlyMap<string, string>,
+) {
+  if (!configured || configured.length === 0) {
+    return {
+      state: "unsupported_dynamic_registration" as const,
+      note: "当前宿主只注册内置集成；其他应用安装的 MCP/CUA 不会自动继承。新增集成须由宿主明确配置，不会自行修改安全配置。",
+    };
+  }
+  const hostMcpTools = new Set(tools.filter(name => toolModules.get(name) === "mcp"));
+  const servers = configured.map(server => {
+    const registeredTools = server.registeredTools.filter(name => hostMcpTools.has(name));
+    const state = !server.enabled
+      ? "disabled" as const
+      : server.state === "failed"
+        ? "failed" as const
+        : registeredTools.length > 0
+          ? "registered" as const
+          : "not_registered" as const;
+    return {
+      id: server.id,
+      enabled: server.enabled,
+      configuredAllowlist: server.configuredAllowlist ? [...server.configuredAllowlist] : null,
+      registeredTools,
+      state,
+      ...(server.error !== undefined ? { error: server.error } : {}),
+    };
+  });
+  return {
+    state: servers.some(server => server.enabled) ? "static_allowlist" as const : "disabled" as const,
+    servers,
+    note: "仅按宿主工作区外静态配置装配 stdio MCP（每次调用须人工确认且不记忆）；其他应用安装的 MCP 不会自动继承，配置与工具注册不证明外部服务健康。",
+  };
+}
 
 /** Model-facing copy. Projection can be skipped, so the tool result itself omits tools the host removed from this Run's request. */
 export function scrubCapabilityTools(status: CapabilityStatus, availableTools: readonly string[]): CapabilityStatus {
   if (availableTools.length === status.tools.length && availableTools.every((name, index) => name === status.tools[index])) return status;
   const allowed = new Set(availableTools);
+  const mcp: CapabilityStatus["mcp"] = status.mcp.state !== "unsupported_dynamic_registration"
+    ? {
+        ...status.mcp,
+        servers: status.mcp.servers.map(server => {
+          const registeredTools = server.registeredTools.filter(name => allowed.has(name));
+          return registeredTools.length === server.registeredTools.length ? server : { ...server, registeredTools };
+        }),
+      }
+    : status.mcp;
   return {
     ...status,
     tools: [...availableTools],
@@ -77,6 +130,7 @@ export function scrubCapabilityTools(status: CapabilityStatus, availableTools: r
       const registeredTools = module.registeredTools.filter(name => allowed.has(name));
       return registeredTools.length === module.registeredTools.length ? module : { ...module, registeredTools };
     }),
+    mcp,
   };
 }
 export function formatCapabilitySummary(status: CapabilityStatus, availableTools: readonly string[] = status.tools): string {
@@ -89,7 +143,12 @@ export function formatCapabilityStatus(status: CapabilityStatus): string {
   return ["当前助手能力（配置／实际注册，不是健康检查）：",
     ...status.modules.map(item => `${item.id}：${item.state === "disabled" ? "未启用" : item.state === "registered" ? `已注册 ${item.registeredTools.join(", ")}` : "未注册对话工具"}${item.note ? `；${item.note}` : ""}`),
     `CUA：${status.computer.configured ? "已配置" : "未配置"}；服务和系统权限尚未检查。`,
-    status.computer.next, status.mcp.note, status.shell.warning,
+    status.computer.next,
+    ...(status.mcp.state !== "unsupported_dynamic_registration"
+      ? status.mcp.servers.map(server =>
+          `mcp.${server.id}：${server.state === "disabled" ? "未启用" : server.state === "failed" ? `启动/发现失败（${server.error ?? "未知错误"}）` : server.state === "registered" ? `已注册 ${server.registeredTools.join(", ")}` : "已配置但未注册对话工具"}`)
+      : []),
+    status.mcp.note, status.shell.warning,
     status.tools.includes("recipe_list")
       ? "复用能力：/recipes 查看已登记命令配方；登记、执行、停用、回退仍需本次批准，不会自动安装或重启宿主。"
       : "命令配方未启用：需要明确启用当前主助手的 Shell；不会自行修改配置、安装或重启宿主。",
