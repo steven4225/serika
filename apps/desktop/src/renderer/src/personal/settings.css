@@ -1,65 +1,254 @@
-.personal-settings { display: flex; flex-direction: column; gap: 16px; padding: 4px 0 28px; color: var(--text); }
-.personal-settings h1, .personal-settings h2, .personal-settings p { margin: 0; }
+.personal-settings { display: flex; flex-direction: column; gap: 16px; min-width: 0; padding: 4px 0 28px; color: var(--text); }
+.personal-settings-body { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.personal-settings-body > *,
+.personal-settings :is(.settings-detail, .skills-page, .capability-page) > * { flex-shrink: 0; }
+.personal-settings h1, .personal-settings h2, .personal-settings h3, .personal-settings p { margin: 0; }
+.personal-settings :is(p, small, dd, li, code, strong, summary) { min-width: 0; overflow-wrap: anywhere; }
 .personal-settings button { font: inherit; color: inherit; cursor: pointer; }
-.personal-settings button:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; }
-.settings-note, .settings-row small, .settings-mode span { color: var(--muted); font-size: 13px; }
-.settings-section { margin: 8px 4px 0; color: var(--muted); font-size: 13px; font-weight: 600; letter-spacing: 0; }
-.settings-subscription, .settings-group, .settings-shortcuts, .settings-manage { background: var(--surface); border-radius: 20px; box-shadow: -4px 8px 28px #6868680a, 0 2px 8px #6464640f; }
-.settings-subscription { display: flex; align-items: center; gap: 14px; padding: 16px; }
+.personal-settings button:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+
+/* Pin settings PageHeader beneath the top dashboard bar so scrolling never clips descriptions or bleeds cards behind the header. */
+.personal-layout .inspector-pane:has(> div:not([hidden]) > .personal-settings) { display: flex; flex-direction: column; overflow: hidden; padding: 0; }
+.personal-layout .inspector-pane > div:not([hidden]):has(> .personal-settings) { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+.personal-layout .personal-settings { flex: 1; min-height: 0; gap: 0; padding: 0; }
+.personal-layout .personal-settings > .page-header { flex: none; padding: 8px 24px 14px; border-bottom: 1px solid var(--line); }
+.personal-settings .page-header h1:focus:not(:focus-visible) { outline: none; }
+.personal-layout .personal-settings-body {
+  flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 16px 24px 28px;
+  scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent;
+}
+.personal-layout .personal-settings-body::-webkit-scrollbar { width: 5px; }
+.personal-layout .personal-settings-body::-webkit-scrollbar-track { background: transparent; }
+.personal-layout .personal-settings-body::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 9px; }
+
+/* Helper copy and section labels share consistent horizontal alignment and wrapping. */
+.settings-note, .settings-row small, .settings-mode span { color: var(--muted); font-size: 13px; line-height: 1.6; }
+.settings-note { padding-inline: 4px; }
+.settings-section { margin: 4px 0 -6px; padding-inline: 4px; color: var(--muted); font-size: 13px; font-weight: 600; letter-spacing: 0; }
+.personal-settings .hint, .personal-settings small, .personal-settings summary,
+.personal-memory .hint { font-size: 13px; line-height: 1.6; color: var(--muted); }
+
+/* Unified warm surface cards across every settings detail page. */
+.settings-subscription, .settings-group, .settings-shortcuts, .settings-manage,
+.personal-layout .personal-settings :is(.card, .setting-block, .capability-list, .context-page, .memory-setup) {
+  background: var(--surface); border: 0; border-radius: 20px; min-width: 0; max-width: none; margin: 0;
+  box-shadow: -4px 8px 28px #6868680a, 0 2px 8px #6464640f;
+}
+.personal-layout .personal-settings :is(.card, .setting-block, .context-page, .memory-setup) {
+  display: flex; flex-direction: column; gap: 12px; padding: 18px 20px;
+}
+.personal-layout .personal-settings .capability-list { padding: 2px 20px; }
+.personal-layout .personal-settings .capability-list > p { padding: 16px 0; }
+.personal-settings .setting-block > p { margin: 0; max-width: none; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.personal-settings .setting-block > p.setting-status { color: var(--text); font-size: 13.5px; font-weight: 500; }
+.personal-settings .setting-block > small { margin: 0; line-height: 1.6; }
+.personal-settings :is(.card-head, .setting-head) { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 15px; font-weight: 600; flex-wrap: wrap; min-width: 0; }
+.personal-settings :is(.card-head, .setting-head) > :first-child { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+
+/* Unified sunken inline confirmation & preview panels (replaces legacy cold blue #285dc1 / #f5f7fb). */
+.personal-settings :is(.capability-confirm, .memory-setup-preview, .background-recovery, .memory-delete-confirm) {
+  display: flex; flex-direction: column; gap: 10px; min-width: 0; margin: 4px 0 0; padding: 14px 16px;
+  background: var(--sunken); border: 1px solid var(--line-strong); border-radius: 14px;
+}
+.personal-settings .capability-page > .capability-confirm { margin-top: 0; background: var(--surface); }
+.personal-settings :is(.capability-confirm, .memory-setup-preview) p { max-width: none; line-height: 1.6; font-size: 13px; }
+.personal-settings .memory-setup-preview ul { margin: 2px 0; padding-left: 18px; font-size: 13px; line-height: 1.65; }
+
+/* Navigation groups and keybinding rows. */
+.settings-subscription { display: flex; align-items: center; gap: 14px; padding: 18px 20px; }
 .settings-subscription > div, .settings-row-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .settings-subscription strong { font-size: 16px; }
 .settings-subscription p, .settings-manage dd { color: var(--muted); font-size: 13px; }
-.personal-layout .settings-manage-button { border: 0; background: #393542; color: #fff; padding: 8px 16px; font-size: 13px; font-weight: 600; }
 .settings-modes { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .personal-layout .settings-mode { position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; min-height: 132px; padding: 16px 40px 16px 16px; border: 0; border-radius: 18px; background: #ffffff8c; text-align: left; box-shadow: -4px 8px 28px #6868680a; }
 .personal-layout .settings-mode[aria-checked="true"] { background: var(--surface); box-shadow: inset 0 0 0 1.5px var(--text), -4px 8px 28px #6868680a; }
 .settings-mode strong { font-size: 16px; }
 .settings-mode-mark { position: absolute; top: 16px; right: 16px; width: 18px; height: 18px; border-radius: 50%; border: 1.5px solid #b7b1bc; }
 .settings-mode[aria-checked="true"] .settings-mode-mark { border-color: var(--text); background: radial-gradient(circle, var(--text) 0 5px, transparent 6px); }
-.settings-group { display: flex; flex-direction: column; overflow: hidden; }
-.personal-layout .settings-row { display: flex; align-items: center; gap: 12px; width: 100%; padding: 14px 16px; border: 0; border-radius: 0; background: transparent; text-align: left; box-shadow: none; }
+.settings-group { display: flex; flex-direction: column; flex-shrink: 0; overflow: hidden; }
+.personal-layout .settings-row { display: flex; align-items: center; gap: 12px; width: 100%; min-width: 0; padding: 14px 20px; border: 0; border-radius: 0; background: transparent; text-align: left; box-shadow: none; }
 .personal-layout .settings-row + .settings-row { box-shadow: inset 0 1px 0 var(--line); }
-.settings-row:hover:not(:disabled) { background: #fff; }
+.settings-row:hover:not(:disabled) { background: #ffffffb3; }
 .settings-row strong { font-size: 15px; font-weight: 600; }
 .settings-row svg { flex: none; color: var(--muted); }
-.settings-shortcuts, .settings-manage { padding: 8px 16px; }
-.settings-shortcuts li { display: flex; justify-content: space-between; gap: 12px; padding: 12px 0; }
+.settings-shortcuts, .settings-manage { padding: 6px 20px; }
 .settings-shortcuts { list-style: none; margin: 0; }
+.settings-shortcuts li, .settings-manage div { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; padding: 12px 0; min-width: 0; }
 .settings-shortcuts li + li, .settings-manage div + div { box-shadow: inset 0 1px 0 var(--line); }
-.settings-shortcuts span, .settings-manage dt { color: var(--muted); }
-.settings-manage div { display: flex; justify-content: space-between; gap: 12px; padding: 12px 0; }
+.settings-shortcuts span, .settings-manage dt { color: var(--muted); font-size: 13px; }
 .settings-manage dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
-.settings-detail { display: flex; flex-direction: column; gap: 12px; }
-.capability-technical { margin-top: 4px; }
-.capability-technical summary { color: var(--muted); font-size: 12px; cursor: pointer; }
-.personal-theme-dark .settings-mode { background: #ffffff0d; }
-.personal-theme-dark .settings-mode[aria-checked="true"], .personal-theme-dark .settings-row:hover:not(:disabled) { background: #3a3850; }
-.personal-theme-dark .settings-manage-button { background: #fff; color: #241f2b; }
-@media (max-width: 560px) { .settings-modes { grid-template-columns: 1fr; } }
+.settings-detail, .skills-page, .personal-settings .capability-page { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 
-/* Settings use the same helper text scale as their navigation rows. */
-.personal-settings .hint, .personal-settings small, .personal-settings summary,
-.personal-memory .hint { font-size: 13px; line-height: 1.6; color: var(--muted); }
-.settings-note, .settings-row small, .settings-mode span { line-height: 1.6; }
-.personal-settings .capability-page { display: flex; flex-direction: column; gap: 16px; }
-.personal-settings .capability-list { background: var(--surface); border-radius: 20px; padding: 0 16px; }
-.personal-settings .capability-row { gap: 16px; padding: 16px 0; }
+/* Unified warm form controls (inputs, custom-arrow selects, textareas). */
+.personal-settings label:has(:is(input:not([type="checkbox"]):not([type="radio"]), select, textarea)) {
+  display: flex; flex-direction: column; gap: 6px; min-width: 0; font-size: 13px; font-weight: 500; color: var(--text);
+}
+.personal-settings :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
+  box-sizing: border-box; min-width: 0; border: 1px solid var(--line-strong); border-radius: 10px;
+  background: var(--sunken); color: var(--text); font: inherit; font-size: 13px; line-height: 1.45;
+  transition: border-color .15s, background-color .15s, box-shadow .15s;
+}
+.personal-settings :is(input:not([type="checkbox"]):not([type="radio"]), select) { height: 36px; padding: 0 12px; }
+.personal-settings label > :is(input:not([type="checkbox"]):not([type="radio"]), select),
+.personal-settings .setting-form-stack > select { width: 100%; }
+.personal-settings textarea { width: 100%; min-height: 92px; padding: 10px 12px; line-height: 1.6; resize: vertical; }
+.personal-settings select {
+  appearance: none; -webkit-appearance: none; max-width: 100%; padding-right: 32px; cursor: pointer; overflow: hidden; text-overflow: ellipsis;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23665c6d' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2.5 4.5 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 11px center; background-size: 12px 12px;
+}
+.personal-settings :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea)::placeholder { color: var(--muted); opacity: .72; }
+.personal-settings :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea):hover:not(:disabled) { border-color: var(--muted); }
+.personal-settings :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea):focus {
+  outline: none; border-color: var(--accent); background: var(--surface); box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.personal-settings :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea):disabled { opacity: .55; cursor: not-allowed; }
+.personal-settings :is(.setting-paths, .session-facts) { grid-template-columns: minmax(0, 1fr); min-width: 0; }
+.personal-settings .setting-paths { display: grid; gap: 8px; margin: 2px 0; }
+.personal-settings .setting-path-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.personal-settings .setting-path-row input { flex: 1; min-width: 0; }
+.personal-settings .setting-path-row select { flex: none; }
+.personal-settings .setting-form-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+
+/* 3-tier button hierarchy inside settings:
+ * 1. Primary (.btn-primary / .allow / .settings-manage-button): solid brand charcoal pill, legible when disabled
+ * 2. Secondary (default action button / .btn-secondary / legacy .ghost): soft-bordered capsule
+ * 3. Danger (.btn-danger / .deny): subtle bordered/text capsule with soft red hover feedback */
+.personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .settings-mode, .personal-entry-card, .capability-switch, .memory-row)) {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; max-width: 100%;
+  min-height: 32px; padding: 5px 14px; border-radius: 99px; border: 1px solid var(--line-strong);
+  background: #ffffff73; color: var(--text); font-size: 13px; font-weight: 500; line-height: 1.35;
+  white-space: normal; overflow-wrap: anywhere; text-align: center; transition: background-color .15s, border-color .15s, color .15s, opacity .15s;
+}
+.personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .settings-mode, .personal-entry-card, .capability-switch, .memory-row)):where(:hover:not(:disabled)) {
+  background: var(--sunken); border-color: var(--muted);
+}
+.personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .settings-mode, .personal-entry-card, .capability-switch, .memory-row)):where(:disabled) {
+  opacity: .5; cursor: not-allowed;
+}
+.personal-layout .personal-settings button:is(.btn-primary, .allow, .settings-manage-button) {
+  background: #393542; border-color: transparent; color: #fff; font-weight: 600;
+}
+.personal-layout .personal-settings button:is(.btn-primary, .allow, .settings-manage-button):hover:not(:disabled) {
+  background: #2b2733; border-color: transparent; color: #fff;
+}
+.personal-layout .personal-settings button:is(.btn-primary, .allow, .settings-manage-button):disabled {
+  background: #39354221; border-color: transparent; color: #39354285; opacity: 1;
+}
+.personal-layout .personal-settings button:is(.btn-danger, .deny) {
+  background: transparent; border-color: var(--line-strong); color: var(--muted);
+}
+.personal-layout .personal-settings button:is(.btn-danger, .deny):hover:not(:disabled) {
+  background: #a0444414; border-color: #a0444459; color: var(--red);
+}
+
+/* Action bars and capability switches. */
+.personal-settings :is(.actions, .memory-actions, .setting-save-bar) { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.personal-settings .actions { justify-content: flex-end; }
+.personal-settings .setting-save-bar { justify-content: flex-end; }
+.personal-settings .setting-save-secondary { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-right: auto; }
+.personal-settings .capability-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 16px 0; border-bottom: 1px solid var(--line); min-width: 0; }
 .personal-settings .capability-row:last-child { border-bottom: 0; }
-.personal-settings .capability-row > div:first-child { flex: 1; min-width: 0; }
-.personal-settings .card,
-.personal-settings .setting-block { background: var(--surface); border: 0; border-radius: 20px; padding: 18px; }
-.personal-settings .card-head { font-size: 15px; }
+.personal-settings .capability-row > :first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.personal-settings .capability-row p { margin: 4px 0 0; }
+.personal-settings .capability-row small { margin-top: 4px; line-height: 1.6; }
+.personal-settings .capability-control { display: inline-flex; align-items: center; gap: 10px; flex: none; padding-top: 2px; }
+.personal-layout .personal-settings .capability-status { padding-top: 0; font-size: 12.5px; color: var(--muted); }
+.personal-layout .personal-settings .capability-status.enabled { color: var(--text); font-weight: 600; }
+.personal-layout .personal-settings button.capability-switch {
+  position: relative; display: inline-flex; align-items: center; width: 42px; height: 24px; flex: none;
+  padding: 2px; border: 1px solid var(--line-strong); border-radius: 999px; background: #3935421f;
+  transition: background-color .16s ease, border-color .16s ease;
+}
+.personal-layout .personal-settings button.capability-switch.is-on { background: #393542; border-color: #393542; }
+.personal-layout .personal-settings button.capability-switch:hover:not(:disabled) { border-color: var(--muted); }
+.personal-layout .personal-settings button.capability-switch.is-on:hover:not(:disabled) { background: #2b2733; border-color: #2b2733; }
+.personal-layout .personal-settings button.capability-switch:disabled { opacity: .48; cursor: not-allowed; }
+.capability-switch-thumb {
+  width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px #00000029;
+  transform: translateX(0); transition: transform .16s ease; pointer-events: none;
+}
+.capability-switch.is-on .capability-switch-thumb { transform: translateX(18px); }
+
+/* Disclosures, diagnostics, recipes, context, and memory rows inside settings. */
+.capability-technical { margin-top: 6px; min-width: 0; }
+.capability-technical summary { color: var(--muted); font-size: 12.5px; cursor: pointer; }
 .personal-settings details > summary { cursor: pointer; }
-.personal-settings details[open] > summary { margin-bottom: 12px; }
-.personal-settings .memory-actions { flex-wrap: wrap; }
-.personal-settings .memory-actions button { white-space: normal; height: auto; }
-.skills-page { display: flex; flex-direction: column; gap: 12px; }
-.recipe-entry { padding: 16px 0; border-top: 1px solid var(--line); }
+.personal-settings details[open] > summary { margin-bottom: 10px; }
+.personal-settings details.card { gap: 0; }
+.personal-settings details.card > summary { font-size: 15px; font-weight: 600; color: var(--text); }
+.recipe-entry { display: flex; flex-direction: column; gap: 8px; padding: 14px 0; border-top: 1px solid var(--line); min-width: 0; }
 .skills-page pre, .skills-page code { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
-.skills-page textarea { width: 100%; min-height: 96px; resize: vertical; font: inherit; line-height: 1.6; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--text); }
 .import-entry { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--line); padding-top: 14px; }
 .personal-settings .session-facts { font-size: 13px; line-height: 1.6; }
+.personal-settings .context-status-head { flex-wrap: wrap; gap: 10px; }
+.personal-settings .context-status-head h2 { margin: 0; font-size: 16px; font-weight: 600; }
+.personal-settings .context-explanation { max-width: none; font-size: 13px; line-height: 1.65; }
+.personal-settings .context-usage, .personal-settings .context-history-note, .personal-settings .context-budget { margin: 4px 0; }
+.personal-settings .context-page details { padding: 12px 0 0; border-top: 1px solid var(--line); }
+.personal-settings .serika-command-list { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.personal-layout .personal-settings button.memory-row {
+  display: flex; width: 100%; justify-content: flex-start; text-align: left; border-radius: 12px;
+  border: 1px solid var(--line); background: var(--sunken); padding: 10px 12px;
+}
+.personal-layout .personal-settings button.memory-row:hover:not(:disabled) { border-color: var(--line-strong); }
+.personal-settings .telegram-owner-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.personal-settings .telegram-autonomy { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
+.personal-settings .telegram-autonomy > button { align-self: flex-start; }
+
+/* Dark theme overrides for settings cards, controls, buttons, and switches. */
+.personal-theme-dark .settings-subscription,
+.personal-theme-dark .settings-group,
+.personal-theme-dark .settings-shortcuts,
+.personal-theme-dark .settings-manage,
+.personal-theme-dark .personal-layout .personal-settings :is(.card, .setting-block, .capability-list, .context-page, .memory-setup) {
+  background: #24233be6; color: var(--text);
+}
+.personal-theme-dark .personal-settings .capability-page > .capability-confirm { background: #24233be6; }
+.personal-theme-dark .settings-mode { background: #ffffff0d; }
+.personal-theme-dark .settings-mode[aria-checked="true"], .personal-theme-dark .settings-row:hover:not(:disabled) { background: #3a3850; }
+.personal-theme-dark .personal-settings select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23bbb8d1' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2.5 4.5 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E");
+}
+.personal-theme-dark .personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .settings-mode, .personal-entry-card, .capability-switch, .memory-row)) {
+  background: #ffffff0f; border-color: var(--line-strong); color: var(--text);
+}
+.personal-theme-dark .personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .settings-mode, .personal-entry-card, .capability-switch, .memory-row)):where(:hover:not(:disabled)) {
+  background: #ffffff1c; border-color: var(--muted);
+}
+.personal-theme-dark .personal-layout .personal-settings button:is(.btn-primary, .allow, .settings-manage-button) {
+  background: #e7e5ec; border-color: transparent; color: #241f2b;
+}
+.personal-theme-dark .personal-layout .personal-settings button:is(.btn-primary, .allow, .settings-manage-button):hover:not(:disabled) {
+  background: #fff; border-color: transparent; color: #241f2b;
+}
+.personal-theme-dark .personal-layout .personal-settings button:is(.btn-primary, .allow, .settings-manage-button):disabled {
+  background: #ffffff24; border-color: transparent; color: #e7e5ec80; opacity: 1;
+}
+.personal-theme-dark .personal-layout .personal-settings button:is(.btn-danger, .deny) {
+  background: transparent; border-color: var(--line-strong); color: var(--muted);
+}
+.personal-theme-dark .personal-layout .personal-settings button:is(.btn-danger, .deny):hover:not(:disabled) {
+  background: #e07a7a1f; border-color: #e07a7a66; color: #f09898;
+}
+.personal-theme-dark .personal-layout .personal-settings button.capability-switch { background: #ffffff24; border-color: var(--line-strong); }
+.personal-theme-dark .personal-layout .personal-settings button.capability-switch.is-on { background: #e7e5ec; border-color: #e7e5ec; }
+.personal-theme-dark .personal-layout .personal-settings button.capability-switch.is-on:hover:not(:disabled) { background: #fff; border-color: #fff; }
+.personal-theme-dark .capability-switch.is-on .capability-switch-thumb { background: #241f2b; }
+
 @media (max-width: 560px) {
+  .settings-modes { grid-template-columns: 1fr; }
   .personal-settings .capability-row { flex-wrap: wrap; }
   .personal-settings .capability-control { flex-direction: row; align-items: center; }
+  .personal-settings .setting-path-row { flex-wrap: wrap; }
+  .personal-settings .setting-path-row input { flex-basis: 100%; }
+  .personal-layout .settings-row[role="group"] { flex-wrap: wrap; }
+}
+@media (max-width: 480px) {
+  .personal-layout .personal-settings > .page-header,
+  .personal-layout .personal-settings-body { padding-inline: 16px; }
+  .personal-layout .personal-settings :is(.card, .setting-block, .context-page, .memory-setup) { padding: 16px; }
+  .personal-layout .personal-settings .capability-list { padding: 2px 16px; }
+  .personal-layout .settings-row { padding: 13px 16px; }
+  .settings-shortcuts, .settings-manage { padding: 6px 16px; }
 }

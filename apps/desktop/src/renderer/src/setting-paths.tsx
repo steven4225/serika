@@ -18,9 +18,9 @@ export function SettingSaveBar({ changed, unsaved, error, save, secondary }: {
 }) {
   return <>
     <div className="setting-save-bar">
-      {secondary}
+      {secondary ? <div className="setting-save-secondary">{secondary}</div> : null}
       {changed ? <span className="setting-save-state" role="status">{unsaved}</span> : null}
-      <button disabled={save.disabled} onClick={save.onSave}>{save.label}</button>
+      <button type="button" className="btn-primary" disabled={save.disabled} onClick={save.onSave}>{save.label}</button>
     </div>
     {error ? <p role="alert" className="error">{error}</p> : null}
   </>;
