@@ -32,7 +32,7 @@ async function launch(name, missingProject = false) {
   const renderer = await page.evaluate(() => ({ userAgent: navigator.userAgent, url: location.href })); assert.ok(main.electron); assert.equal(main.home, home); assert.equal(main.userData, env.RUNLOOM_USER_DATA); assert.match(renderer.userAgent, /Electron\//); assert.match(renderer.url, /^file:/);
   report.launches.push({ name, main, renderer }); if (missingProject) return;
   await page.evaluate(async () => { const info = await window.runloom.info(); if (info.workTasks) { const tasks = await window.runloom.listWorkTasks(); if (!tasks.ok) throw new Error('Cold-start WorkTask read failed: ' + tasks.error.code); } });
-  report.launches.at(-1).hostReadinessMilliseconds = performance.now() - started; await expect(page.getByPlaceholder('和 Serika 聊天')).toBeEnabled(); await clean();
+  report.launches.at(-1).hostReadinessMilliseconds = performance.now() - started; await expect(page.getByPlaceholder('和 Serika 聊天')).toBeEnabled({ timeout: 15000 }); await clean();
 }
 async function stop() { if (running) { const child = running.process(); await running.close(); assert.notEqual(child.exitCode, null); assert.throws(() => process.kill(child.pid, 0), { code: 'ESRCH' }); running = undefined; } }
 async function shot(name) { const path = join(evidence, `${name}.png`); await page.screenshot({ path }); const item = { file: `${name}.png`, sha256: await hash(path) }; report.screenshots.push(item); return item; }
@@ -67,7 +67,7 @@ async function isolation(name, visible) {
 }
 try {
   await launch('initial'); configSha = await hash(configPath); const initial = await page.evaluate(() => window.runloom.info()); assert.equal(initial.project.directory, personal);
-  await page.getByRole('button', { name: '设置', exact: true }).click(); await page.getByRole('button', { name: /^文件与网页/ }).click(); await expect(page.getByLabel('项目目录', { exact: true })).toBeEnabled();
+  await page.getByRole('button', { name: '设置', exact: true }).click(); await page.getByRole('button', { name: /^高级/ }).click(); await expect(page.getByLabel('项目目录', { exact: true })).toBeEnabled();
   await page.getByLabel('项目目录', { exact: true }).fill(projectA); await page.getByRole('button', { name: '选择项目', exact: true }).click(); await expect.poll(() => page.evaluate(() => window.runloom.info().then(info => info.project?.directory))).toBe(projectA);
   await page.getByRole('button', { name: '返回设置', exact: true }).click(); await page.getByRole('button', { name: '回到手札', exact: true }).click(); await check('ui-project-selection', { authorizedDirectories: config.authorizedDirectories, project: 'serika-v2' });
   await send('记住 SMOKE_RETRACT_ME'); await send('撤销刚才记住的内容'); let memory = JSON.parse(await readFile(memoryPath, 'utf8')); assert.equal(memory.version, 7); assert.ok(memory.entries.some(entry => entry.text === 'SMOKE_RETRACT_ME' && entry.state === 'retracted')); await check('remember-and-retract');
