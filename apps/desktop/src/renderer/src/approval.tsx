@@ -23,7 +23,7 @@ export function ApprovalCard({ approval, deciding, onDecision }: {
   const reminder = computer ? null : presentReminderConfirmation(approval);
   const invalidComputer = approval.toolName.startsWith("computer_") && approval.toolName !== "computer_check" && computer === undefined;
   // Strip only the terminal control suffix, not user text containing [y/n].
-  const preview = approval.preview.replace(/(?:Allow this call\?|允许这次[^\n]*？)\s*\[y\/n\]\s*$/i, "").trim();
+  const preview = approval.preview.replace(/(?:Allow this call\?|允许这次[^\n]*？|\n允许保存这条尚未开始的任务？)\s*\[y\/n\]\s*$/i, "").trim();
   const allowDisabled = deciding || invalidComputer || !approval.preview.trim() || (!computer && !reminder && !preview);
   const heading = reminder?.title ?? humanFacingTitle(TOOL_LABELS[approval.toolName], "确认这次操作");
   useEffect(() => {
@@ -82,7 +82,7 @@ export function ApprovalCard({ approval, deciding, onDecision }: {
           {deciding ? "正在提交确认…" : "允许并在本次对话内记住"}
         </button> : null}
         <button className="allow" disabled={allowDisabled} onClick={() => onDecision("allow")}>
-          {deciding ? "正在提交确认…" : computer?.allowLabel ?? reminder?.allowLabel ?? "允许本次调用"}
+          {deciding ? "正在提交确认…" : computer?.allowLabel ?? reminder?.allowLabel ?? (approval.toolName === "work_task_create" ? "确认保存" : "允许本次调用")}
         </button>
       </div>
     </section>

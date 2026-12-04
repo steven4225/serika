@@ -1,4 +1,5 @@
 import { readFeed, type FeedReadResult } from "./feed-read.js";
+import { arrangementNeedsAttention } from "./task-lifecycle.js";
 import type { TaskRecord, TaskStore } from "./task-store.js";
 import type { PreparedWorkerTask } from "./task-worker.js";
 import { createRssSubscriptionStore, rssItemKey, RSS_TASK_PROMPT, RssError, type RssBatch } from "./rss-subscriptions.js";
@@ -17,7 +18,7 @@ export function createRssDigestWorker(filePath: string, tasks: TaskStore, option
     const found = await tasks.get(d.pending.taskId);
     if (!found.ok) throw new RssError("RSS_BATCH_TASK_MISSING", "Cannot account for the pending digest task");
     if (found.value.status === "completed") await store.settle(found.value.id, true);
-    else if (["failed", "interrupted", "cancelled"].includes(found.value.status)) await store.settle(found.value.id, false);
+    else if (found.value.status === "cancelled" || arrangementNeedsAttention(found.value)) await store.settle(found.value.id, false);
     // scheduled retry retains the immutable batch and does not refetch.
   }
   function prepared(batch: RssBatch): PreparedWorkerTask {

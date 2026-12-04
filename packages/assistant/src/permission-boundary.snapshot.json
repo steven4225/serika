@@ -38,6 +38,7 @@
     "task_repeat_pause",
     "task_repeat_resume",
     "task_reschedule",
+    "work_task_create",
     "write_file"
   ],
   "plain/capability_status": {
@@ -179,6 +180,7 @@
     "task_repeat_pause",
     "task_repeat_resume",
     "task_reschedule",
+    "work_task_create",
     "write_file"
   ],
   "desktop/capability_status": {
@@ -292,6 +294,7 @@
     "task_repeat_pause",
     "task_repeat_resume",
     "task_reschedule",
+    "work_task_create",
     "write_file"
   ],
   "telegram-desktop-only/capability_status": {
@@ -433,6 +436,7 @@
     "task_repeat_pause",
     "task_repeat_resume",
     "task_reschedule",
+    "work_task_create",
     "write_file"
   ],
   "telegram/capability_status": {
@@ -546,6 +550,7 @@
     "task_repeat_pause",
     "task_repeat_resume",
     "task_reschedule",
+    "work_task_create",
     "write_file"
   ],
   "foreign-grant/capability_status": {
@@ -688,6 +693,7 @@
     "task_repeat_pause",
     "task_repeat_resume",
     "task_reschedule",
+    "work_task_create",
     "write_file"
   ],
   "other-thread/capability_status": {
@@ -830,6 +836,7 @@
     "task_repeat_pause",
     "task_repeat_resume",
     "task_reschedule",
+    "work_task_create",
     "write_file"
   ],
   "tui/capability_status": {
@@ -1002,9 +1009,9 @@
     "fileRules": [],
     "docker": null
   },
-  "config/inside/files": "TUI config with sandbox, fileAuthorizations, computer, automatic memory, automation or foreground autonomy must be outside the workspace",
-  "config/inside/autonomy": "TUI config with sandbox, fileAuthorizations, computer, automatic memory, automation or foreground autonomy must be outside the workspace",
-  "config/inside/docker": "TUI config with sandbox, fileAuthorizations, computer, automatic memory, automation or foreground autonomy must be outside the workspace",
+  "config/inside/files": "TUI config with sandbox, fileAuthorizations, computer, automatic memory, automation, foreground autonomy or mcpServers must be outside the workspace",
+  "config/inside/autonomy": "TUI config with sandbox, fileAuthorizations, computer, automatic memory, automation, foreground autonomy or mcpServers must be outside the workspace",
+  "config/inside/docker": "TUI config with sandbox, fileAuthorizations, computer, automatic memory, automation, foreground autonomy or mcpServers must be outside the workspace",
   "worker": [],
   "terminal/desktop/terminal_exec": {
     "approvals": [

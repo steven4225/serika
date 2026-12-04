@@ -9,6 +9,7 @@ import { simulateReadableStream } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import { createRuntimeApp } from "./app.js";
 import { createAssistantController, type AssistantController } from "./assistant-controller.js";
+import { workTaskPhase } from "./work-task-store.js";
 
 const target = { bundleId: "com.apple.TextEdit", pid: 123, windowId: 456 };
 const usage = { inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
@@ -130,7 +131,8 @@ process.stdin.on('end', () => {
         assert.equal(approvals.size, 1);
         if (source === "desktop") {
           const task = await controller.workTasks.get(created.value.id);
-          assert.equal(task.ok && task.value.status, dispatched ? "needs_review" : "paused");
+          assert.equal(task.ok && task.value.status, "pending");
+          assert.equal(task.ok && workTaskPhase(task.value), dispatched ? "needs_review" : "paused");
         }
         await controller.shutdown();
         controller = createAssistantController(await createRuntimeApp(options));

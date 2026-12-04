@@ -76,3 +76,11 @@ test("computer connection check has an approvable visible preview while an empty
   assert.doesNotMatch(html, /目标信息不完整/);
   assert.match(markup({ ...value, preview: "" }), /class="allow" disabled=""/);
 });
+
+test("WorkTask save confirmation preserves literal user text and offers a save button", () => {
+  const preview = "目标：说明 [y/n] 的含义\n确认后只保存，状态是未开始。\n允许保存这条尚未开始的任务？ [y/n]";
+  const html = markup({ ...approval(preview), toolName: "work_task_create" });
+  assert.match(html, /说明 \[y\/n\] 的含义/);
+  assert.doesNotMatch(html, /允许保存这条尚未开始的任务？/);
+  assert.match(html, /<button class="allow">确认保存<\/button>/);
+});

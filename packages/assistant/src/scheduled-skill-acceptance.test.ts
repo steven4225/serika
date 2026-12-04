@@ -16,6 +16,7 @@ import { createAssistantController, type AssistantController } from "./assistant
 import { createCheckpointStore } from "./checkpoint-store.js";
 import { createMemoryStore } from "./memory-v7-store.js";
 import { loadScheduledSkillAutomation, prepareScheduledSkillTask } from "./scheduled-skill.js";
+import { arrangementSettlement } from "./task-lifecycle.js";
 import { createTaskStore } from "./task-store.js";
 import { createTaskWorkerAgent } from "./task-worker-entry.js";
 import { runTaskWorker } from "./task-worker.js";
@@ -141,7 +142,8 @@ test("A saved Skill rejects changed pinned source before model startup and prese
     await writeFile(join(f.directory, "SKILL.md"), INSTRUCTIONS + "\nChanged instructions.");
     const ran = await worker(f, model, due + 1);
     const task = await ran.store.get(saved.value.task.id); assert.ok(task.ok);
-    assert.equal(task.value.status, "failed");
+    assert.equal(task.value.status, "pending");
+    assert.equal(arrangementSettlement(task.value), "failed");
     assert.equal(task.value.runId, null);
     assert.equal(calls, 0);
     assert.match(task.value.error?.code ?? "", /SKILL_CHANGED/);
@@ -218,7 +220,7 @@ test("Worker recovery installs a matching saved outcome but interrupts an unacco
     assert.equal(interrupted.value.runId, "unaccounted-run");
     assert.ok([terminal.id, unknown.id].includes(first.value.id));
     const doc = JSON.parse(await readFile(join(f.root, "data", "tasks.json"), "utf8"));
-    assert.equal(doc.version, 4);
+    assert.equal(doc.version, 5);
   } finally { await f.cleanup(); }
 });
 
