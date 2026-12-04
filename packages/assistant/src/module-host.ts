@@ -174,6 +174,9 @@ export function createModuleHost(
         if (!registrationOpen) {
           throw new Error(`Module registration is closed: ${module.id}`);
         }
+        if (moduleTools.some((existing) => existing.metadata.name === tool.metadata.name)) {
+          throw new Error(`Tool already registered: ${tool.metadata.name}`);
+        }
         moduleTools.push(tool);
         if (permission !== undefined) modulePermissions.set(tool.metadata.name, permission);
       },
@@ -210,6 +213,15 @@ export function createModuleHost(
     }
     registrationOpen = false;
 
+    for (const tool of moduleTools) {
+      if (toolModules.has(tool.metadata.name)) {
+        const current = { dispose };
+        failStartup(
+          new Error(`Tool already registered: ${tool.metadata.name}`),
+          [current, ...[...setupRecords].reverse()],
+        );
+      }
+    }
     for (const commandName of moduleCommands.keys()) {
       if (commands.has(commandName)) {
         const current = { dispose };

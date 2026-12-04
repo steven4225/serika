@@ -81,6 +81,7 @@ import { beginRoundOutputTiming } from "./round-output-timing.js";
 import type { ModelPurpose } from "./model-usage.js";
 import { createWebModule } from "./modules/web-module.js";
 import { createComputerModule } from "./modules/computer-module.js";
+import { assembleMcp } from "./modules/mcp-module.js";
 import { capabilityStatus, formatCapabilityStatus, formatCapabilitySummary, scrubCapabilityTools, type CapabilityStatus } from "./capability-status.js";
 import { RecipeStore } from "./recipe-store.js";
 import { createRecipeModule } from "./modules/recipe-module.js";
@@ -429,9 +430,16 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
   }) : undefined;
   const captureBuiltinTaskModule = (module: AgentModule): AgentModule =>
     taskReadApproval?.captureBuiltinModule(module) ?? module;
+  const notifyModule = (moduleId: string, message: string): void => {
+    output.write(`\n[module:${moduleId}] ${message}\n`);
+    options.onModuleNotification?.({ moduleId, message });
+    redrawAfterModuleNotification?.();
+  };
+  const mcp = tuiMode && moduleConfig ? await assembleMcp({ servers: moduleConfig.mcpServers, env }) : undefined;
 
-  const moduleHost =
-    tuiMode
+  let moduleHost: ReturnType<typeof createModuleHost> | undefined;
+  try {
+    moduleHost = tuiMode
       ? createModuleHost(
           [
             ...(moduleConfig!.enabled.pomodoro
@@ -461,6 +469,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
             ...(moduleConfig!.computer
               ? [createComputerModule(moduleConfig!.computer, { env })]
               : []),
+            ...(mcp?.module ? [mcp.module] : []),
             ...(recipes ? [createRecipeModule({ store: recipes, records: executionRecords, threadId,
               currentRun: executionRecordAdapter.currentRun,
               shell: { timeoutMs: moduleConfig!.shellTimeoutMs, onProgress: notifyShellProgress,
@@ -549,15 +558,14 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
               } } : {}),
             }))] : []),
           ],
-          {
-            notify: (moduleId, message) => {
-              output.write(`\n[module:${moduleId}] ${message}\n`);
-              options.onModuleNotification?.({ moduleId, message });
-              redrawAfterModuleNotification?.();
-            },
-          },
+          { notify: notifyModule },
         )
       : undefined;
+  } catch (error) {
+    mcp?.dispose();
+    throw error;
+  }
+  for (const warning of mcp?.warnings ?? []) notifyModule("mcp", warning);
 
   const commands = tuiMode
     ? new Map(moduleHost?.commands ?? [])
@@ -740,6 +748,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
       seatbelt: seatbeltRun(), permissions: toolConfirmation?.snapshot(),
       ...(currentRun.foreground?.entry ? { entry: currentRun.foreground.entry } : {}),
       moduleEntries: new Map([["todoist", todoist.capability]]),
+      ...(mcp?.servers.length ? { mcpServers: mcp.servers } : {}),
       ...(foregroundHerdr ? { pi: foregroundHerdr.snapshot() } : {}),
     });
     const statusRegistration = { metadata: { name: "capability_status", version: "1", risk: "read" as const, timeoutMs: 1000, idempotent: true },
@@ -1124,11 +1133,13 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
         redrawAfterModuleNotification = undefined;
         shellProgressListeners.clear();
         moduleHost?.dispose();
+        mcp?.dispose();
       },
     };
   } catch (error) {
     redrawAfterModuleNotification = undefined;
     moduleHost?.dispose();
+    mcp?.dispose();
     throw error;
   }
 }

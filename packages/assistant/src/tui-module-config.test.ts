@@ -871,4 +871,64 @@ describe("resolveTuiModuleConfig", () => {
       );
     }
   });
+
+  it("validates static mcpServers allowlist config and rejects workspace-internal paths or inline env secrets", async () => {
+    const { configDirectory, workspace } = await createConfigWorkspace();
+    const validPath = await writeConfig(configDirectory, {
+      version: 2,
+      authorizedDirectories: [{ path: workspace, access: "readwrite" }],
+      modules: {},
+      mcpServers: [{
+        id: "local_docs-1",
+        enabled: true,
+        command: process.execPath,
+        args: ["--version"],
+        cwd: configDirectory,
+        envKeys: ["MCP_PUBLIC_TAG", "MCP_PUBLIC_TAG"],
+        allowedTools: ["search_docs", "search_docs"],
+        timeoutMs: 15_000,
+      }],
+    }, "mcp-valid.json");
+    const resolved = await resolveTuiModuleConfig(configArgs(validPath), { cwd: configDirectory });
+    assert.equal(resolved.mcpServers.length, 1);
+    assert.deepEqual(resolved.mcpServers[0], {
+      id: "local_docs-1",
+      enabled: true,
+      command: await realpath(process.execPath),
+      args: ["--version"],
+      cwd: configDirectory,
+      envKeys: ["MCP_PUBLIC_TAG"],
+      allowedTools: ["search_docs"],
+      timeoutMs: 15_000,
+    });
+
+    const insideConfig = await writeConfig(workspace, {
+      version: 2,
+      authorizedDirectories: [{ path: workspace, access: "readwrite" }],
+      modules: {},
+      mcpServers: [{ id: "inside", enabled: false, command: "node" }],
+    });
+    await assert.rejects(resolveTuiModuleConfig(configArgs(insideConfig), { cwd: workspace }), /outside the workspace/);
+
+    const insideExec = join(workspace, "mcp-bin");
+    await writeFile(insideExec, "not executed", "utf8");
+    const badExec = await writeConfig(configDirectory, {
+      version: 2,
+      authorizedDirectories: [{ path: workspace, access: "readwrite" }],
+      modules: {},
+      mcpServers: [{ id: "bad-bin", enabled: true, command: insideExec }],
+    }, "mcp-inside-exec.json");
+    await assert.rejects(resolveTuiModuleConfig(configArgs(badExec), { cwd: configDirectory }), /executable must be outside/);
+
+    for (const [label, mcpServers] of [
+      ["inline-env", [{ id: "leak", enabled: true, command: "node", env: { API_KEY: "secret" } }]],
+      ["double-underscore-id", [{ id: "bad__id", enabled: true, command: "node" }]],
+      ["relative-cmd", [{ id: "rel", enabled: true, command: "./server.js" }]],
+      ["loader-env", [{ id: "ldr", enabled: true, command: "node", envKeys: ["NODE_OPTIONS"] }]],
+      ["duplicate-id", [{ id: "dup", enabled: true, command: "node" }, { id: "dup", enabled: false, command: "node" }]],
+    ] as const) {
+      const bad = await writeConfig(configDirectory, { version: 2, modules: {}, mcpServers }, `mcp-${label}.json`);
+      await assert.rejects(resolveTuiModuleConfig(configArgs(bad), { cwd: configDirectory }), /Invalid TUI config schema/);
+    }
+  });
 });
