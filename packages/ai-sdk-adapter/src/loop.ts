@@ -34,6 +34,79 @@ function contextPrepareFailed(message: string, cause?: unknown): AgentError {
   return new AgentError({ code: "CONTEXT_PREPARE_FAILED", message, retryable: false, phase: "runtime" }, { cause });
 }
 
+type ToolUiPart = Extract<UIMessage["parts"][number], { toolCallId: string }>;
+
+function isToolUiPart(part: UIMessage["parts"][number]): part is ToolUiPart {
+  return typeof part === "object" && part !== null && "toolCallId" in part && typeof part.toolCallId === "string";
+}
+
+function isCompleteToolUiPart(part: ToolUiPart): boolean {
+  const state = "state" in part && typeof part.state === "string" ? part.state : undefined;
+  if (state === "output-available" || state === "output-error" || state === "output-denied") return true;
+  if (state === "approval-responded") {
+    const approval = "approval" in part ? (part as { approval?: { approved?: unknown } }).approval : undefined;
+    return approval?.approved === false;
+  }
+  return false;
+}
+
+function uniqueProviderToolCallId(original: string, reserved: Set<string>): string {
+  const base = original.replace(/[^A-Za-z0-9_-]/g, "_") || "call";
+  for (let n = 2; ; n += 1) {
+    const suffix = `_d${n}`;
+    const candidate = `${base.slice(0, Math.max(1, 40 - suffix.length))}${suffix}`;
+    if (!reserved.has(candidate)) {
+      reserved.add(candidate);
+      return candidate;
+    }
+  }
+}
+
+/**
+ * Project tool parts for provider conversion without mutating persisted transcripts:
+ * drop incomplete tool parts (avoiding dangling or split-call duplicate tool-calls)
+ * and disambiguate repeated completed toolCallIds so every pair is globally unique.
+ */
+export function projectToolCallSequence(messages: readonly UIMessage[]): UIMessage[] {
+  const reserved = new Set<string>();
+  for (const message of messages) {
+    if (message.role !== "assistant") continue;
+    for (const part of message.parts) {
+      if (isToolUiPart(part) && isCompleteToolUiPart(part)) reserved.add(part.toolCallId);
+    }
+  }
+  const seen = new Set<string>();
+  const projected: UIMessage[] = [];
+  for (const message of messages) {
+    if (message.role !== "assistant") {
+      projected.push(message);
+      continue;
+    }
+    let changed = false;
+    const parts: UIMessage["parts"] = [];
+    for (const part of message.parts) {
+      if (!isToolUiPart(part)) {
+        parts.push(part);
+        continue;
+      }
+      if (!isCompleteToolUiPart(part)) {
+        changed = true;
+        continue;
+      }
+      if (!seen.has(part.toolCallId)) {
+        seen.add(part.toolCallId);
+        parts.push(part);
+        continue;
+      }
+      changed = true;
+      parts.push({ ...part, toolCallId: uniqueProviderToolCallId(part.toolCallId, reserved) });
+    }
+    if (changed && parts.every(part => part.type === "step-start")) continue;
+    projected.push(changed ? { ...message, parts } : message);
+  }
+  return projected;
+}
+
 /** Replay reasoning only within the active user turn; completed turns omit chain-of-thought. */
 export function projectActiveTurnReasoning(messages: readonly UIMessage[]): UIMessage[] {
   let lastUserIndex = -1;
@@ -106,7 +179,7 @@ export class AiSdkAgentLoop implements AgentLoop {
       const toolNames = definition.tools;
       const executableTools = this.#tools.resolve(toolNames);
       const modelTools = this.#tools.definitions(toolNames);
-      let modelMessages = await convertToModelMessages(projectActiveTurnReasoning(modelInput), { tools: modelTools });
+      let modelMessages = await convertToModelMessages(projectToolCallSequence(projectActiveTurnReasoning(modelInput)), { tools: modelTools });
       // Internal feedback belongs only to this model request, never the
       // assistant transcript, emitted chat text or persisted user-fact sources.
       const instructions = toolFeedback === undefined ? definition.instructions : `${definition.instructions}\n\n${toolFeedback}`;
@@ -193,7 +266,7 @@ export class AiSdkAgentLoop implements AgentLoop {
           if (overflow) {
             contextRetried = true;
             const smaller = await this.#prepareContext(input, messages, overflow);
-            modelMessages = await convertToModelMessages(projectActiveTurnReasoning(smaller), { tools: modelTools });
+            modelMessages = await convertToModelMessages(projectToolCallSequence(projectActiveTurnReasoning(smaller)), { tools: modelTools });
             continue;
           }
           const failure = modelFailureError(error, { signal: deadline.signal, timeoutMs,

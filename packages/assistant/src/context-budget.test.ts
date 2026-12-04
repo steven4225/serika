@@ -155,4 +155,19 @@ describe("context budget", () => {
     assert.deepEqual(selection.kept.map((unit) => unit.messages[0]?.id), ["c"]);
     assert.deepEqual(selection.omitted.map((unit) => unit.messages[0]?.id), ["a", "b"]);
   });
+
+  it("does not merge two separate completed tool calls that reuse the same toolCallId across turns", () => {
+    const units = splitMessageCompactionUnits([
+      textMessage("u1", "user", "first"),
+      toolMessage("done-1", "call_0", "output-available"),
+      textMessage("u2", "user", "second"),
+      toolMessage("done-2", "call_0", "output-available"),
+    ]);
+    assert.deepEqual(units.map((unit) => unit.messages.map((item) => item.id)), [
+      ["u1"],
+      ["done-1"],
+      ["u2"],
+      ["done-2"],
+    ]);
+  });
 });

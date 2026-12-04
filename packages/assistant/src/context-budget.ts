@@ -313,12 +313,16 @@ function toolParts(message: UIMessage): ToolPart[] {
   return parts;
 }
 
+function isTerminalToolState(state: string | undefined): boolean {
+  return state === undefined || state === "output-available" || state === "output-error" || state === "output-denied";
+}
+
 function unitHasOnlyCompleteTools(messages: readonly UIMessage[]): boolean {
   const parts = messages.flatMap(toolParts);
   const pending = new Set<string>();
   const completed = new Set<string>();
   for (const part of parts) {
-    if (part.state === undefined || part.state === "output-available" || part.state === "output-error" || part.state === "output-denied") {
+    if (isTerminalToolState(part.state)) {
       completed.add(part.toolCallId);
       continue;
     }
@@ -332,23 +336,27 @@ function unitHasOnlyCompleteTools(messages: readonly UIMessage[]): boolean {
 }
 
 /**
- * Split messages at safe compaction boundaries. A tool call and every message
- * carrying the same toolCallId are kept in one unit. A pending tool part makes
- * the unit non-complete, so callers must keep it out of a summary cut.
+ * Split messages at safe compaction boundaries. An in-flight tool call and its
+ * matching result stay in one unit; once completed, a later reuse of the same
+ * toolCallId starts an independent unit instead of merging earlier turns.
  */
 export function splitMessageCompactionUnits(
   messages: readonly UIMessage[],
 ): MessageCompactionUnit[] {
   if (messages.length === 0) return [];
 
-  const spans = new Map<string, { start: number; end: number }>();
+  const spans: Array<{ start: number; end: number }> = [];
+  const openSpans = new Map<string, { start: number; end: number }>();
   for (let index = 0; index < messages.length; index += 1) {
     for (const part of toolParts(messages[index]!)) {
-      const existing = spans.get(part.toolCallId);
-      if (existing === undefined) {
-        spans.set(part.toolCallId, { start: index, end: index });
-      } else {
+      const existing = openSpans.get(part.toolCallId);
+      if (existing !== undefined) {
         existing.end = index;
+        if (isTerminalToolState(part.state)) openSpans.delete(part.toolCallId);
+      } else if (!isTerminalToolState(part.state)) {
+        const span = { start: index, end: index };
+        spans.push(span);
+        openSpans.set(part.toolCallId, span);
       }
     }
   }
@@ -357,15 +365,12 @@ export function splitMessageCompactionUnits(
   let index = 0;
   while (index < messages.length) {
     let end = index;
-    for (const span of spans.values()) {
-      if (span.start <= end && span.end > end) end = span.end;
-    }
     // Merge transitively overlapping spans. This also handles a provider that
     // emits several calls before their results.
     let changed = true;
     while (changed) {
       changed = false;
-      for (const span of spans.values()) {
+      for (const span of spans) {
         if (span.start <= end && span.end > end) {
           end = span.end;
           changed = true;
