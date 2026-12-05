@@ -42,8 +42,11 @@ export function clipboardImageFiles(data: DataTransfer | null | undefined, now =
 }
 
 export async function readAttachment(file: File): Promise<ChatAttachment> {
-  const extension = file.name.split(".").at(-1)?.toLowerCase();
-  const mediaType = extension === "png" ? "image/png" : ["jpg", "jpeg"].includes(extension ?? "") ? "image/jpeg" : extension === "txt" ? "text/plain" : extension === "md" ? "text/markdown" : null;
+  if (!file.name.trim() || file.name.length > 255 || /[\x00-\x1f/\\]/.test(file.name)) {
+    throw new Error("附件文件名无效，不能包含路径或控制字符");
+  }
+  const extension = /\.(png|jpe?g|txt|md)$/i.exec(file.name)?.[1]?.toLowerCase() ?? "";
+  const mediaType = extension === "png" ? "image/png" : ["jpg", "jpeg"].includes(extension) ? "image/jpeg" : extension === "txt" ? "text/plain" : extension === "md" ? "text/markdown" : null;
   if (!mediaType) throw new Error("请选择 PNG、JPG、TXT 或 MD 文件");
   if (!file.size || file.size > (mediaType.startsWith("image/") ? 5 * 1024 * 1024 : 128 * 1024)) throw new Error("附件为空或过大：图片最多 5 MiB，文本最多 128 KiB");
   const bytes = new Uint8Array(await file.arrayBuffer());

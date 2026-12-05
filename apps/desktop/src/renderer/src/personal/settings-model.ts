@@ -72,7 +72,7 @@ export function settingsBackTarget(route: SettingsRoute): "hand" | "home" {
 export function settingsCopy(route: SettingsRoute): { title: string; description: string } {
   switch (route) {
     case "home": return { title: "设置", description: "外观、偏好和应用信息" };
-    case "connectors": return { title: "连接应用", description: "连接 Todoist 等外部服务。" };
+    case "connectors": return { title: "连接应用", description: "连接 Todoist 等外部服务与静态 MCP 扩展。" };
     case "devices": return { title: "电脑控制", description: "查看允许控制的应用、驱动与实际注册的工具。" };
     case "shell": return { title: "命令与终端", description: "命令执行、本机终端目标与本机自主执行的授权。" };
     case "skills": return { title: "技能", description: "使用已加载的文本技能、命令配方和已审核的经验。" };
@@ -93,7 +93,7 @@ export function settingsCopy(route: SettingsRoute): { title: string; description
 }
 
 export const SETTINGS_CONNECTION_ROWS = [
-  { route: "connectors", title: "连接应用", description: "连接 Todoist 等外部服务。" },
+  { route: "connectors", title: "连接应用", description: "连接 Todoist 等外部服务与静态 MCP 扩展。" },
   { route: "files", title: "文件与网页", description: "访问工作区文件、公开网页、搜索和 RSS 来源。" },
   { route: "devices", title: "电脑控制", description: "查看允许控制的应用、驱动与实际注册的工具。" },
   { route: "shell", title: "命令与终端", description: "命令执行、本机终端目标与本机自主执行的授权。" },

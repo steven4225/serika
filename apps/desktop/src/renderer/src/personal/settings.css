@@ -155,6 +155,16 @@
 .personal-settings .capability-control { display: inline-flex; align-items: center; gap: 10px; flex: none; padding-top: 2px; }
 .personal-layout .personal-settings .capability-status { padding-top: 0; font-size: 12.5px; color: var(--muted); }
 .personal-layout .personal-settings .capability-status.enabled { color: var(--text); font-weight: 600; }
+.personal-layout .personal-settings .capability-status.mcp-status-failed { color: var(--red); font-weight: 600; }
+.personal-settings .mcp-server-list { display: flex; flex-direction: column; min-width: 0; }
+.personal-settings .mcp-server-row { padding: 12px 0; }
+.personal-settings .mcp-server-row:first-child { padding-top: 4px; }
+.personal-settings .mcp-server-row:last-child { padding-bottom: 4px; }
+.personal-settings .mcp-server-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.personal-settings .mcp-server-id { font-size: 13.5px; font-weight: 600; color: var(--text); }
+.personal-settings .mcp-server-tools { font-size: 13px; line-height: 1.65; color: var(--text); }
+.personal-settings .mcp-server-tools code { font-size: 12px; padding: 1px 6px; border-radius: 6px; background: var(--sunken); }
+.personal-settings .mcp-server-diagnostic { font-size: 12.5px; line-height: 1.55; }
 .personal-layout .personal-settings button.capability-switch {
   position: relative; display: inline-flex; align-items: center; width: 42px; height: 24px; flex: none;
   padding: 2px; border: 1px solid var(--line-strong); border-radius: 999px; background: #3935421f;
@@ -231,6 +241,7 @@
 .personal-theme-dark .personal-layout .personal-settings button:is(.btn-danger, .deny):hover:not(:disabled) {
   background: #e07a7a1f; border-color: #e07a7a66; color: #f09898;
 }
+.personal-theme-dark .personal-layout .personal-settings .capability-status.mcp-status-failed { color: #f09898; }
 .personal-theme-dark .personal-layout .personal-settings button.capability-switch { background: #ffffff24; border-color: var(--line-strong); }
 .personal-theme-dark .personal-layout .personal-settings button.capability-switch.is-on { background: #e7e5ec; border-color: #e7e5ec; }
 .personal-theme-dark .personal-layout .personal-settings button.capability-switch.is-on:hover:not(:disabled) { background: #fff; border-color: #fff; }
