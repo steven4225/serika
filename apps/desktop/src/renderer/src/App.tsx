@@ -34,6 +34,7 @@ import { steerFailureLabel } from "../../shared/steer.js";
 import { Icon, SerikaMark, SerikaPersona } from "./icons.js";
 import { MessageContent } from "./markdown.js";
 import { CapabilitiesPanel } from "./capabilities.js";
+import { McpStatusPanel } from "./mcp-status-panel.js";
 import { ProjectSelection } from "./project-setting.js";
 import { DirectorySettings } from "./directory-authorization.js";
 import { AutonomySetting } from "./autonomy-setting.js";
@@ -699,7 +700,10 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
               <div hidden={detailTab !== "settings"}>
                 <SettingsFrame route={settingsRoute} onBack={backSettings}>
                   {settingsRoute === "home" ? <SettingsHome info={info} busy={busy} onOpen={openSettings} /> : null}
-                  {settingsRoute === "connectors" && info ? <CapabilitiesPanel info={info} modules={modulesForSettingsRoute("connectors", info.modules)} busy={busy} /> : null}
+                  {settingsRoute === "connectors" && info ? <>
+                    <CapabilitiesPanel info={info} modules={modulesForSettingsRoute("connectors", info.modules)} busy={busy} />
+                    <McpStatusPanel info={info} />
+                  </> : null}
                   {settingsRoute === "files" && info ? <>
                     <DirectorySettings key={JSON.stringify(info.authorizedDirectories)} info={info} busy={busy} />
                     <CapabilitiesPanel info={info} modules={modulesForSettingsRoute("files", info.modules)} busy={busy} initialError={initialSettings === "directories" ? initialSettingsError : null} />

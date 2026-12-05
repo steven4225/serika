@@ -44,11 +44,21 @@ function keywordFamily(language: string): { words: ReadonlySet<string>; hashComm
   return null;
 }
 
+function isFollowedByColon(source: string, index: number): boolean {
+  let cursor = index;
+  while (cursor < source.length) {
+    const code = source.charCodeAt(cursor);
+    if (code === 32 || code === 9 || code === 10 || code === 13) { cursor += 1; continue; }
+    return code === 58;
+  }
+  return false;
+}
+
 export function tokenizeCode(source: string, language: string): CodeToken[] {
   const family = keywordFamily(language);
   if (!family || !source) return source ? [{ kind: "plain", text: source }] : [];
   const pattern = family.slashComment
-    ? /\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_$][A-Za-z0-9_$]*\b/g
+    ? /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_$][A-Za-z0-9_$]*\b/g
     : family.hashComment
       ? /#[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b/g
       : /--[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b/g;
@@ -62,8 +72,7 @@ export function tokenizeCode(source: string, language: string): CodeToken[] {
     let kind: CodeTokenKind = "plain";
     if (text.startsWith("//") || text.startsWith("/*") || text.startsWith("#") || text.startsWith("--")) kind = "comment";
     else if (text.startsWith('"') || text.startsWith("'") || text.startsWith("`")) {
-      const rest = source.slice(start + text.length);
-      kind = family.isJson && /^\s*:/.test(rest) ? "property" : "string";
+      kind = family.isJson && isFollowedByColon(source, start + text.length) ? "property" : "string";
     } else if (/^\d/.test(text)) kind = "number";
     else if (family.words.has(family.sqlCaseInsensitive ? text.toUpperCase() : text)) kind = "keyword";
     tokens.push({ kind, text });
