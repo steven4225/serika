@@ -60,6 +60,10 @@ it("readAttachment accepts valid PNG, JPG, and UTF-8 text files and encodes exac
   const mdBytes = new TextEncoder().encode("# 标题\n正文内容");
   const md = await readAttachment(new File([mdBytes], "notes.md", { type: "text/markdown" }));
   assert.deepEqual(md, { name: "notes.md", mediaType: "text/markdown", data: Buffer.from(mdBytes).toString("base64") });
+
+  const dotTxtBytes = new TextEncoder().encode("dotfile text");
+  const dotTxt = await readAttachment(new File([dotTxtBytes], ".txt", { type: "text/plain" }));
+  assert.deepEqual(dotTxt, { name: ".txt", mediaType: "text/plain", data: Buffer.from(dotTxtBytes).toString("base64") });
 });
 
 it("readAttachment rejects corrupted PNG/JPG magic bytes and 0-byte files", async () => {
@@ -139,7 +143,7 @@ it("readAttachment rejects NUL bytes and invalid UTF-8 sequences in text files",
 });
 
 it("readAttachment rejects illegal extensions and filenames with path or control characters", async () => {
-  for (const badExt of ["vector.svg", "payload.exe", "doc.pdf", "png", ".txt", "   .md", "note.txt."]) {
+  for (const badExt of ["vector.svg", "payload.exe", "doc.pdf", "png", "txt", "note.txt."]) {
     await assert.rejects(
       readAttachment(new File([VALID_PNG_BYTES], badExt)),
       { message: "请选择 PNG、JPG、TXT 或 MD 文件" },

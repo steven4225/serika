@@ -5,24 +5,36 @@ import type { AppInfo } from "../../shared/ui-contract.js";
 type McpCapability = CapabilityStatus["mcp"];
 type McpServerView = Extract<McpCapability, { servers: unknown }>["servers"][number];
 
-const ANSI_ESCAPE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
-const CONTROL_CHARS = /[\x00-\x1f\x7f]+/g;
-const BEARER_SECRET = /\b(Bearer)\s+\S+/gi;
-const NAMED_SECRET = /\b(api[_-]?key|token|secret|password|passwd|authorization)\s*([:=])\s*[^\s,;'"`]+/gi;
-const PREFIXED_SECRET = /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|xox[baprs]-[A-Za-z0-9-]{8,})\b/g;
-
-/** Keeps external MCP startup/discovery diagnostics single-line and free of accidental secret tokens. */
-export function sanitizeMcpDiagnostic(raw: string | undefined): string {
-  if (!raw) return "启动或工具发现失败，请检查工作区外可信配置与服务进程。";
-  const cleaned = raw
-    .replace(ANSI_ESCAPE, "")
-    .replace(CONTROL_CHARS, " ")
-    .replace(BEARER_SECRET, "$1 [已脱敏]")
-    .replace(NAMED_SECRET, "$1$2[已脱敏]")
-    .replace(PREFIXED_SECRET, "[已脱敏]")
-    .replace(/\s{2,}/g, " ")
-    .trim();
-  return cleaned || "启动或工具发现失败，请检查工作区外可信配置与服务进程。";
+/**
+ * Maps raw MCP assembly errors onto fixed host-authored categories and troubleshooting hints.
+ * Never interpolates substrings from `raw`, preventing external error payloads or credentials from entering the DOM.
+ */
+export function describeMcpFailure(raw: string | undefined): string {
+  if (!raw || !raw.trim()) {
+    return "启动或工具发现失败；请检查工作区外可信配置与服务进程。";
+  }
+  if (/^MCP (?:initialize|tools\/list) RPC error:/i.test(raw) || /\bRPC error:/i.test(raw)) {
+    return "外部服务返回协议错误（已隐藏外部诊断原文）；请在本机独立检查该服务日志与凭据配置。";
+  }
+  if (/^MCP (?:initialize|tools\/list) timed out\b/i.test(raw) || /\btimed out\b/i.test(raw)) {
+    return "连接或工具发现超时；请检查工作区外可信配置中的超时设置与服务响应。";
+  }
+  if (/^(?:Unable to spawn MCP server|MCP server [A-Za-z0-9_-]+ process error:)/i.test(raw)) {
+    if (/\bENOENT\b/i.test(raw)) {
+      return "未找到服务可执行文件；请核对工作区外可信配置中的命令路径。";
+    }
+    if (/\b(?:EACCES|EPERM)\b/i.test(raw)) {
+      return "服务可执行文件缺少运行权限；请检查工作区外可信配置与文件权限。";
+    }
+    return "服务进程启动失败；请检查工作区外可信配置中的命令与运行环境。";
+  }
+  if (/exited \(|connection closed|stream failed|transport write failed/i.test(raw)) {
+    return "服务进程已退出或连接中断；请检查外部服务运行状态与可信环境配置。";
+  }
+  if (/JSON-RPC|jsonrpc|stdout frame exceeds|invalid (?:initialize|tools\/list) result|response missing result|duplicate nextCursor|duplicate tool names/i.test(raw)) {
+    return "外部服务响应不符合 MCP 协议或工具定义无效；请检查该服务版本与输出格式。";
+  }
+  return "启动或工具发现失败（已隐藏外部诊断原文）；请检查工作区外可信配置与服务进程。";
 }
 
 function serverStatePresentation(server: McpServerView): { label: string; className: string; emptyToolsText: string } {
@@ -95,7 +107,7 @@ export function McpStatusPanel({ info }: { info: AppInfo }) {
               )}
               {showDiagnostic ? (
                 <p className="error mcp-server-diagnostic" role="status">
-                  诊断：{sanitizeMcpDiagnostic(server.error)}
+                  诊断：{describeMcpFailure(server.error)}
                 </p>
               ) : null}
               {server.configuredAllowlist !== null ? (
