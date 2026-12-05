@@ -90,7 +90,13 @@ export function emergencyFloorIds(messages: readonly UIMessage[]): Set<string> {
 /** Preserve call/result units; one masking event removes a whole proportional block. */
 export function maskOldestBlock(messages: readonly UIMessage[], through: number, tokens: number): number {
   const partition = partitionMessagesForCompaction(messages);
-  const units = [...partition.history, ...partition.current].filter(unit => unit.startIndex >= through);
+  const units = [...partition.history, ...partition.current].flatMap(unit => {
+    if (unit.startIndex >= through) return [unit];
+    if (unit.endIndex < through) return [];
+    return splitMessageCompactionUnits(messages.slice(through, unit.endIndex + 1)).map(slice => ({
+      ...slice, startIndex: slice.startIndex + through, endIndex: slice.endIndex + through,
+    }));
+  });
   let end = through, size = 0;
   for (const unit of units) {
     if (!unit.completeToolCalls) break;

@@ -5,7 +5,7 @@ import type { ContextCompactionStore, MessageStore, ThreadContextCompactionRecor
 import { ContextCompactor, readContextDiagnostics, reconcilePublishedSummary } from "./context-compactor.js";
 import { compactPrefixHash, contextSummaryPrompt, contextSummaryFailurePaths, type ContextCompactionRecord, type ContextSummaryV2, type Summarizer } from "./context-compaction.js";
 import { defaultContextBudget, effectiveContextBudget, estimateContextBudget, estimateMessageTokens, estimateSerializedTokens } from "./context-budget.js";
-import { blockLimits, fitSummaryLayer, summaryText } from "./context-blocks.js";
+import { blockLimits, fitSummaryLayer, maskOldestBlock, summaryText } from "./context-blocks.js";
 import { createCompactionChecklist, compactedRecentMessages } from "./compaction-records.js";
 import { createExecutionRecordStore } from "./execution-record-store.js";
 import { createToolConfirmation } from "./tool-confirmation.js";
@@ -523,4 +523,116 @@ it("C5 oversized protected floor clips only the provider view and continues with
     assert.ok(estimateContextBudget({ instructions: "instructions", tools: [], messages: prepared }, sizedBudget).inputTokens <= sizedBudget.inputBudgetTokens!);
     assert.deepEqual(store.messages, before);
   }
+});
+
+it("compaction/masking boundary does not resurrect already-compacted duplicate toolCallIds or emit duplicate/dangling provider tool calls", async () => {
+  const { AiSdkAgentLoop, InMemoryModelRegistry, ToolRegistry } = await import("@serika/ai-sdk-adapter");
+  const { MockLanguageModelV3, simulateReadableStream } = await import("ai/test");
+  const store = new FakeStore();
+  const oldCall: UIMessage = { id: "old-tool", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "read_file", toolCallId: "call_0", state: "output-available", input: { path: "old.md" }, output: { ok: true, content: "old" } }] };
+  const splitCall: UIMessage = { id: "fidelity-write-call", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "write_file", toolCallId: "fidelity-write", state: "input-available", input: { path: "notes/uncertain.txt" } }] };
+  const splitResult: UIMessage = { id: "fidelity-write-result", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "write_file", toolCallId: "fidelity-write", state: "output-error", input: { path: "notes/uncertain.txt" }, errorText: "TOOL_OUTCOME_UNKNOWN: receipt lost" }] };
+  const reusedCall: UIMessage = { id: "new-tool", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "read_file", toolCallId: "call_0", state: "output-available", input: { path: "new.md" }, output: { ok: true, content: "new" } }] };
+  store.messages = [
+    user("u-old", "old task"),
+    oldCall,
+    user("u-filler-1", "x".repeat(48_000)),
+    assistant("a-filler-1", "noted"),
+    splitCall,
+    splitResult,
+    user("u-filler-2", "y".repeat(48_000)),
+    reusedCall,
+    user("u-current", "continue"),
+  ];
+  const record: ContextCompactionRecord = {
+    v: 2, type: "thread.context.compacted", threadId: "thread-1", id: "rec-1", previousCompactionId: null,
+    firstKeptMessageIndex: 4, firstKeptMessageId: splitCall.id, sourcePrefixHash: compactPrefixHash(store.messages, 4),
+    summary, consolidationExcluded: true, strategyVersion: "summary-json/v2", modelId: "mock",
+    createdAt: new Date(0).toISOString(), metrics: { estimatedInputBefore: 100, estimatedInputAfter: 50, durationMs: 1, attempts: 1 },
+  };
+  store.records.push(record as unknown as ThreadContextCompactionRecord);
+  const beforeMessages = structuredClone(store.messages);
+  const beforeHash = compactPrefixHash(store.messages, 4);
+  const compactor = make(store, { complete: async () => { throw new Error("no foreground model"); } });
+
+  const prepared = await compactor.prepare(store.messages, signal());
+  // Already-compacted old-tool (call_0) must not be pulled back across the boundary by reusedCall (call_0).
+  assert.equal(prepared.some(message => message.id === oldCall.id), false);
+  assert.equal(prepared.some(message => message.id === reusedCall.id), true);
+
+  // Now also test splitCall + splitResult preserved as emergency floor (CE03/CE05 boundary) through AiSdkAgentLoop.
+  store.messages = [
+    user("u-contract", "contract"),
+    splitCall,
+    splitResult,
+    user("u-bg-1", "x".repeat(48_000)),
+    assistant("a-bg-1", "ack"),
+    user("u-bg-2", "y".repeat(48_000)),
+    assistant("a-bg-2", "ack"),
+    user("u-probe", "answer only"),
+  ];
+  store.records = [];
+  const snapshot = structuredClone(store.messages);
+  const snapshotHash = compactPrefixHash(store.messages, 3);
+  const compactor2 = make(store, { complete: async () => { throw new Error("no foreground model"); } });
+  const observedIds: string[] = [];
+  const model = new MockLanguageModelV3({
+    doStream: async ({ prompt }) => {
+      const seen = new Set<string>();
+      for (let i = 0; i < prompt.length; i += 1) {
+        const msg = prompt[i]!;
+        if (msg.role === "assistant" && Array.isArray(msg.content)) {
+          const calls = msg.content.filter(p => p.type === "tool-call").map(p => p.toolCallId);
+          for (const id of calls) {
+            assert.equal(seen.has(id), false, `duplicate toolCallId in provider prompt: ${id}`);
+            seen.add(id);
+            observedIds.push(id);
+          }
+          if (calls.length > 0) {
+            const next = prompt[i + 1];
+            assert.equal(next?.role, "tool", `dangling assistant tool-call without tool result: ${calls.join(",")}`);
+            assert.deepEqual(
+              (next.content as Array<{ type: string; toolCallId: string }>).filter(p => p.type === "tool-result").map(p => p.toolCallId),
+              calls,
+            );
+          }
+        }
+      }
+      return {
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "stream-start" as const, warnings: [] },
+            { type: "text-start" as const, id: "t1" },
+            { type: "text-delta" as const, id: "t1", delta: "ok" },
+            { type: "text-end" as const, id: "t1" },
+            { type: "finish" as const, finishReason: { unified: "stop" as const, raw: undefined }, usage: { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 2, text: 2, reasoning: 0 } } },
+          ],
+        }),
+      };
+    },
+  });
+  const loop = new AiSdkAgentLoop({ models: new InMemoryModelRegistry({ test: model }), tools: new ToolRegistry([]) });
+  const outcome = await loop.execute({
+    definition: { id: "primary", version: "1", model: "test", instructions: "instructions", tools: [], limits: { maxSteps: 2, stepTimeoutMs: 5_000, totalTimeoutMs: 10_000 } },
+    messages: store.messages,
+    signal: signal(),
+    generateId: () => "reply-1",
+    prepareModelContext: ({ messages, signal: s }) => compactor2.prepare(messages, s),
+    emit: async () => {},
+  });
+  assert.equal(outcome.stopReason, "completed");
+  assert.deepEqual(observedIds, ["fidelity-write"]);
+  assert.deepEqual(store.messages, snapshot);
+  assert.equal(compactPrefixHash(store.messages, 3), snapshotHash);
+  assert.equal(compactPrefixHash(beforeMessages, 4), beforeHash);
+
+  // Mid-turn through boundary must still inspect remaining messages instead of skipping an incomplete call.
+  const midTurnMessages: UIMessage[] = [
+    user("t1-u", "first turn"),
+    assistant("t1-a1", "compacted earlier"),
+    { id: "t1-pending", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "read_file", toolCallId: "open-1", state: "input-available", input: { path: "a.md" } }] },
+    user("t2-u", "second turn"),
+    assistant("t2-a", "done"),
+  ];
+  assert.equal(maskOldestBlock(midTurnMessages, 2, 100), 2);
 });

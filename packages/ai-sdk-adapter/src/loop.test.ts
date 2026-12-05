@@ -3208,3 +3208,77 @@ it("executes contiguous auto-approved read+idempotent calls concurrently up to l
   );
   assert.deepEqual(startedAfterStop, ["s-0", "s-1"]);
 });
+
+it("emits unique 1-to-1 paired toolCallIds to providers for split, incomplete, and repeated tool calls without mutating input messages", async () => {
+  const seenPrompts: unknown[][] = [];
+  const assertProviderToolInvariants = (prompt: readonly { role: string; content: unknown }[]) => {
+    const seenToolCallIds = new Set<string>();
+    for (let i = 0; i < prompt.length; i += 1) {
+      const msg = prompt[i]!;
+      if (msg.role === "assistant" && Array.isArray(msg.content)) {
+        const calls = msg.content.filter((p): p is { type: "tool-call"; toolCallId: string } => p.type === "tool-call");
+        if (calls.length > 0) {
+          const callIds = calls.map(c => c.toolCallId);
+          for (const id of callIds) {
+            assert.equal(seenToolCallIds.has(id), false, `duplicate toolCallId sent to provider: ${id}`);
+            assert.ok(id.length <= 40, `projected toolCallId exceeds 40 chars: ${id}`);
+            seenToolCallIds.add(id);
+          }
+          const next = prompt[i + 1];
+          assert.equal(next?.role, "tool", `assistant tool-call (${callIds.join(",")}) must be followed immediately by a tool message`);
+          assert.ok(Array.isArray(next.content));
+          const resultIds = (next.content as Array<{ type: string; toolCallId: string }>)
+            .filter(p => p.type === "tool-result")
+            .map(p => p.toolCallId);
+          assert.deepEqual(resultIds, callIds, "tool-result IDs must match preceding assistant tool-call IDs 1-to-1");
+        }
+      } else if (msg.role === "tool") {
+        const prev = prompt[i - 1];
+        assert.equal(prev?.role, "assistant", "tool message must immediately follow an assistant tool-call message");
+      }
+    }
+    return seenToolCallIds;
+  };
+
+  const longId = "call_00_ET_L6zPqw7oUDKg7bJoeWZu062899";
+  const inputMessages: UIMessage[] = [
+    { id: "u1", role: "user", parts: [{ type: "text", text: "first" }] },
+    // Split call + result (compaction/emergency-floor boundary shape from CE03/CE05)
+    { id: "split-call", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "write_file", toolCallId: "fidelity-write", state: "input-available", input: { path: "notes/uncertain.txt" } }] },
+    { id: "split-result", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "write_file", toolCallId: "fidelity-write", state: "output-error", input: { path: "notes/uncertain.txt" }, errorText: "TOOL_OUTCOME_UNKNOWN" }] },
+    // Unpaired incomplete tool call with sibling text
+    { id: "orphan-call", role: "assistant", parts: [{ type: "text", text: "checking..." }, { type: "dynamic-tool", toolName: "read_file", toolCallId: "dangling-1", state: "input-available", input: { path: "a.md" } }] },
+    // Two completed calls in separate turns reusing the same long provider toolCallId
+    { id: "u2", role: "user", parts: [{ type: "text", text: "second" }] },
+    { id: "dup-1", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "read_file", toolCallId: longId, state: "output-available", input: { path: "a.md" }, output: { ok: true, content: "A" } }] },
+    { id: "u3", role: "user", parts: [{ type: "text", text: "third" }] },
+    { id: "dup-2", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "read_file", toolCallId: longId, state: "output-available", input: { path: "b.md" }, output: { ok: true, content: "B" } }] },
+  ];
+  const snapshot = structuredClone(inputMessages);
+  const model = new MockLanguageModelV3({
+    doStream: async ({ prompt }) => {
+      seenPrompts.push(prompt);
+      assertProviderToolInvariants(prompt);
+      return textResponse("ok");
+    },
+  });
+  const outcome = await new AiSdkAgentLoop({
+    models: new InMemoryModelRegistry({ test: model }),
+    tools: new ToolRegistry([]),
+  }).execute({
+    definition: { ...definition, tools: [] },
+    messages: inputMessages,
+    signal: new AbortController().signal,
+    generateId: () => "reply-1",
+    emit: createEmit([]),
+  });
+  assert.equal(outcome.stopReason, "completed");
+  assert.equal(seenPrompts.length, 1);
+  const emittedIds = assertProviderToolInvariants(seenPrompts[0] as { role: string; content: unknown }[]);
+  assert.equal(emittedIds.size, 3);
+  assert.equal(emittedIds.has("fidelity-write"), true);
+  assert.equal(emittedIds.has(longId), true);
+  assert.equal(emittedIds.has("dangling-1"), false);
+  // Original transcript messages remain completely untouched.
+  assert.deepEqual(inputMessages, snapshot);
+});
