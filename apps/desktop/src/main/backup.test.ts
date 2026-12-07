@@ -5,11 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
 import { gzipSync, gunzipSync } from "node:zlib";
-import { createTaskStore } from "@serika/assistant";
+import { acquireFlock, createTaskStore, EXECUTION_RECORD_MAX_BYTES, tryAcquireFlock } from "@serika/assistant";
 import { createMemoryStore} from "@serika/assistant/testing";
 import { createExecutionRecordStore } from "@serika/assistant/testing";
 import { exportBackup, restoreBackup, previewBackup } from "./backup.js";
-import { acquireFlock, tryAcquireFlock } from "@serika/assistant";
 import { JsonlAgentStore } from "@serika/core";
 import { inspectThread } from "./thread-history.js";
 
@@ -281,5 +280,90 @@ it("export filters excluded message, snapshot and receipt payloads while preserv
     assert.doesNotMatch(JSON.stringify(archive), /PRIVATE-EXCLUDED-PAYLOAD|saved compact summary|private\.txt/);
     assert.match(JSON.stringify(archive), /unknown/);
     assert.match(JSON.stringify(await store.getMessages("daily")), /PRIVATE-EXCLUDED-PAYLOAD/);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+it("exports and restores >256 KiB execution-records.json without dropping receipts", async () => {
+  const f = await fixture();
+  try {
+    const inputPayload = JSON.stringify({ command: `echo ${"x".repeat(1100)}` });
+    const resultPayload = JSON.stringify({ ok: true, stdout: "y".repeat(1100) });
+    const runs = Array.from({ length: 20 }, (_, runIndex) => {
+      const timestamp = new Date(Date.UTC(2026, 9, 10, 0, runIndex, 0)).toISOString();
+      return {
+        runId: `large-run-${String(runIndex).padStart(2, "0")}`,
+        threadId: "daily",
+        phase: "primary" as const,
+        status: "completed" as const,
+        startedAt: timestamp,
+        finishedAt: timestamp,
+        resultTextPreview: `completed-${runIndex}`,
+        resultTextTruncated: false,
+        errorPreview: null,
+        tools: Array.from({ length: 10 }, (__, toolIndex) => ({
+          toolCallId: `call-${runIndex}-${toolIndex}`,
+          toolName: "shell_exec",
+          status: "completed" as const,
+          requestedAt: timestamp,
+          startedAt: timestamp,
+          finishedAt: timestamp,
+          inputPreview: inputPayload,
+          inputTruncated: false,
+          resultPreview: resultPayload,
+          resultTruncated: false,
+          errorPreview: null,
+          shell: { exitCode: 0, timedOut: false, cancelled: false },
+        })),
+      };
+    }).reverse();
+    const serialized = JSON.stringify({ version: 1, runs });
+    assert.ok(Buffer.byteLength(serialized) > 512 * 1024, "fixture must exceed the retired 256 KiB cap");
+    assert.ok(Buffer.byteLength(serialized) <= EXECUTION_RECORD_MAX_BYTES);
+    await writeFile(join(f.transcripts, "execution-records.json"), serialized);
+
+    const beforeRuns = await createExecutionRecordStore(f.transcripts).listRuns("daily");
+    assert.equal(beforeRuns.length, 20);
+
+    await exportBackup(f);
+    const preview = await previewBackup(f.destination);
+    assert.equal(preview.threads, 1);
+    const restored = await restoreBackup(f.destination, f.root, preview.fingerprint);
+
+    const restoredText = await readFile(join(restored.transcriptDirectory, "execution-records.json"), "utf8");
+    assert.ok(Buffer.byteLength(restoredText) > 512 * 1024);
+    const restoredRuns = await createExecutionRecordStore(restored.transcriptDirectory).listRuns("daily");
+    assert.deepEqual(
+      restoredRuns.map(run => ({ runId: run.runId, toolCount: run.tools.length })),
+      beforeRuns.map(run => ({ runId: run.runId, toolCount: run.tools.length })),
+    );
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+it("rejects >8 MiB execution-records.json on export and tampered >8 MiB receipt entries before preview or restore writes", async () => {
+  const f = await fixture();
+  try {
+    const validExportPath = join(f.root, "valid.serika-backup");
+    await exportBackup({ ...f, destination: validExportPath });
+
+    const baseJson = JSON.stringify({ version: 1, runs: [] });
+    const oversizedText = baseJson + " ".repeat(EXECUTION_RECORD_MAX_BYTES - Buffer.byteLength(baseJson) + 1);
+    assert.equal(Buffer.byteLength(oversizedText), EXECUTION_RECORD_MAX_BYTES + 1);
+
+    await writeFile(join(f.transcripts, "execution-records.json"), oversizedText);
+    await assert.rejects(exportBackup(f), /超过限额/);
+    await assert.rejects(readFile(f.destination), { code: "ENOENT" });
+
+    const archive = JSON.parse(gunzipSync(await readFile(validExportPath)).toString());
+    const receiptEntry = archive.entries.find((entry: { path: string }) => entry.path.startsWith("receipts/"));
+    assert.ok(receiptEntry);
+    receiptEntry.text = oversizedText;
+    receiptEntry.sha256 = digest(oversizedText);
+    const tamperedPath = join(f.root, "tampered-oversized.serika-backup");
+    await writeFile(tamperedPath, gzipSync(JSON.stringify(archive)));
+
+    const beforeEntries = await readdir(f.root);
+    await assert.rejects(previewBackup(tamperedPath), /备份回执无效/);
+    await assert.rejects(restoreBackup(tamperedPath, f.root), /备份回执无效/);
+    assert.deepEqual(await readdir(f.root), beforeEntries);
   } finally { await rm(f.root, { recursive: true, force: true }); }
 });

@@ -14,7 +14,7 @@ import { CHECKPOINT_FILE_MAX_BYTES, validateCheckpointDocument } from "@serika/a
 import { WORK_TASK_FILE_MAX_BYTES, validateWorkTaskDocument } from "@serika/assistant";
 import { validateDreamingDocument } from "@serika/assistant";
 import { validateRssDocument } from "@serika/assistant";
-import { validateExecutionRunRecord } from "@serika/assistant";
+import { EXECUTION_RECORD_MAX_BYTES, validateExecutionRunRecord } from "@serika/assistant";
 import { tryAcquireFlock, type FlockHandle } from "@serika/assistant";
 import type { DesktopThread } from "./desktop-identity.js";
 import type { BackupResult, RestoreResult } from "../shared/backup.js";
@@ -130,7 +130,7 @@ async function exportLockedBackup(options: ExportOptions): Promise<BackupResult>
     directories.set(directory, [...(directories.get(directory) ?? []), thread.threadId]);
   }
   for (const [directory, threadIds] of directories) {
-    const text = await readSafe(join(directory, "execution-records.json"), 256 * 1024);
+    const text = await readSafe(join(directory, "execution-records.json"), EXECUTION_RECORD_MAX_BYTES);
     if (text === null) continue;
     const document = JSON.parse(text);
     if (document.version !== 1 || !Array.isArray(document.runs)) throw new Error("备份执行记录无效");
@@ -212,7 +212,7 @@ function archiveReceipts(archive: Archive) {
   const receipts = new Map<string, ReturnType<typeof validateExecutionRunRecord>>();
   for (const entry of archive.entries.filter(entry => entry.path.startsWith("receipts/"))) {
     const journal = JSON.parse(entry.text);
-    if (Buffer.byteLength(entry.text) > 256 * 1024 || journal.version !== 1 || !Array.isArray(journal.runs) || journal.runs.length > 50) throw new Error("备份回执无效");
+    if (Buffer.byteLength(entry.text) > EXECUTION_RECORD_MAX_BYTES || journal.version !== 1 || !Array.isArray(journal.runs) || journal.runs.length > 50) throw new Error("备份回执无效");
     for (const run of journal.runs) {
       const checked = validateExecutionRunRecord(run);
       if (!archive.threads.includes(checked.threadId)) throw new Error("备份回执不属于登记的对话");
@@ -243,7 +243,7 @@ export async function restoreBackup(source: string, parent: string, expectedHash
     // Restore the current journal under its existing bounds. All original
     // per-directory journals also remain in receipts/ for explicit inspection.
     const retained = [...receipts.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, 50);
-    while (Buffer.byteLength(JSON.stringify({ version: 1, runs: retained })) > 256 * 1024) retained.pop();
+    while (Buffer.byteLength(JSON.stringify({ version: 1, runs: retained })) > EXECUTION_RECORD_MAX_BYTES) retained.pop();
     if (retained.length) {
       await mkdir(join(target, "transcripts"), { recursive: true, mode: 0o700 });
       await writeNew(join(target, "transcripts", "execution-records.json"), JSON.stringify({ version: 1, runs: retained }));

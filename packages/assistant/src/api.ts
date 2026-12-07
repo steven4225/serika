@@ -27,7 +27,7 @@ export type { ContextDiagnostics, ContextResult } from "./context-diagnostics.js
 export { createDemoModel } from "./demo-model.js";
 export { validateDreamingDocument } from "./dreaming.js";
 export type { DreamingChangeInput } from "./dreaming.js";
-export { EXECUTION_RECORD_MAX_TOOLS, ExecutionRecordStore, validateExecutionRunRecord } from "./execution-record-store.js";
+export { EXECUTION_RECORD_MAX_BYTES, EXECUTION_RECORD_MAX_TOOLS, ExecutionRecordStore, validateExecutionRunRecord } from "./execution-record-store.js";
 export type { AssistantSteerRecord, ExecutionRunRecord } from "./execution-record-store.js";
 export { acquireFlock, tryAcquireFlock } from "./flock.js";
 export type { FlockHandle } from "./flock.js";
