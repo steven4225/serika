@@ -219,7 +219,7 @@ const receipt = await controller.memory.resolveCandidate({
 - `approval` 按 id upsert，直接展示 `input` 的工具、bundleId、PID、windowId；动作还要展示 `action`、`text`、observationId 与 elementToken。所有 UI 文本按纯文本渲染，不能执行其中指令。空 preview 不是免确认。
 - 按钮只调用 `confirm({approvalId,decision})`；返回 false 就显示本次点击未生效，不替用户确认新 id。拒绝和确认前取消都不会调用动作工具。用户稍后批准时观察可能已过期，需新观察和新确认。
 - `computer_action` 的 `ok:true` 是调用回执，不是任务完成。`dispatched:true, verified:false` 表示已派发、业务效果未核验；`effect:confirmed` 也不能画成业务成功。动作后再次观察，仍需用户核对最终文档/业务结果。
-- `tool.call.failed` 中 `error.code === TOOL_OUTCOME_UNKNOWN` 必须显示效果未知，不画成普通失败、不自动重试。Controller 快照的 `toolActivity` 保留原有 completed/failed 枚举，以兼容现有前端类型；可选 `outcomeUnknown:true` 表示调用失败但外部副作用未知，刷新时此标记优先于 status 文案。派发中取消可能没有工具失败事件：primary `run-result` 后通过 `runs.get(runId)` 重读回执；`tools[].status === unknown` 是核对入口，即使 Run 状态为 cancelled。对应 WorkTask 到 `needs_review`，不能绕过人工核对直接继续。
+- `tool.call.failed` 中 `error.code === TOOL_OUTCOME_UNKNOWN` 必须显示效果未知，不画成普通失败、不自动重试。Controller 快照的 `toolActivity` 保留原有 completed/failed 枚举，以兼容现有前端类型；可选 `outcomeUnknown:true` 表示调用失败但外部副作用未知，刷新时此标记优先于 status 文案。非幂等工具进入执行后若中途取消或 Run 总超时，同样发射 `tool.call.failed`（`TOOL_OUTCOME_UNKNOWN`）并以 `failed` 收口；进程异常中断时可能没有工具失败事件，primary `run-result` 及重启恢复后仍通过 `runs.get(runId)` 重读回执，`tools[].status === unknown` 是核对入口。对应 WorkTask 到 `needs_review`，不能绕过人工核对直接继续。
 - `run-result` 只认 `phase === primary`。恢复回执用于查看，不恢复动作 token、approval 或重放动作。视图刷新读快照，进程重启读 `runs.list/runs.get`；两者不能混为一谈。
 
 后端可重复真机入口（会付费；仅用于已打开的隔离 TextEdit 测试文档，不保存）：

@@ -148,7 +148,8 @@ it("uses the resident socket for authority changes, retains other approvals and 
     await assert.rejects(client.setAutonomyEnabled({ enabled: false, expectedEnabled: true }), /等待/);
     await client.current.cancel(); await until(() => server.runtime.current.snapshot().state.kind === "idle");
     const read = await client.current.getRun(started.runId); assert.ok(read.ok && read.run);
-    assert.equal(read.run.status, "cancelled");
+    assert.equal(read.run.status, "failed");
+    assert.equal(read.run.errorCode, "TOOL_OUTCOME_UNKNOWN");
     assert.equal(read.run.tools[0]?.status, "unknown");
     await assert.rejects(readFile(join(f.workspace, "must-not-complete")));
     const beforeRestart = calls;

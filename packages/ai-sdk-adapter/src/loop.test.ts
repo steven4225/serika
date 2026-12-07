@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import { APICallError, simulateReadableStream, tool, type UIMessage } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
@@ -8,6 +11,7 @@ import {
   DefaultAgentRuntime,
   InMemoryAgentCatalog,
   InMemoryAgentStore,
+  JsonlAgentStore,
   type AgentEvent,
   type BeforeToolExecute,
   type RunSteering,
@@ -2937,6 +2941,268 @@ describe("beforeToolExecute Runtime integration", () => {
     const savedRequest = saved.at(-2)?.parts[0];
     assert.equal(savedRequest?.type === "text" && savedRequest.text, "run the tool");
     assert.match(JSON.stringify(saved.at(-1)), /TOOL_OUTCOME_UNKNOWN/);
+  });
+
+  for (const interruption of ["cancel", "total-timeout"] as const) {
+    it(`persists TOOL_OUTCOME_UNKNOWN and fails the Run without replay when a dispatched non-idempotent tool hits ${interruption}`, async () => {
+      const directory = await mkdtemp(join(tmpdir(), `serika-unknown-${interruption}-`));
+      try {
+        const threadId = `thread-dispatched-non-idempotent-${interruption}`;
+        const committed: UIMessage[] = [
+          { ...userMessage("earlier context"), id: "old-user" },
+          { id: "old-assistant", role: "assistant", parts: [{ type: "text", text: "Acknowledged." }] },
+        ];
+        const store = new JsonlAgentStore({ directory });
+        await store.save(threadId, committed);
+
+        const entered = deferred<void>();
+        const releaseTool = deferred<{ ok: boolean }>();
+        const executedIds: string[] = [];
+        let modelCalls = 0;
+        const prompts: unknown[] = [];
+        const model = new MockLanguageModelV3({
+          doStream: async (request) => {
+            modelCalls += 1;
+            prompts.push(request.prompt);
+            return modelCalls === 1
+              ? multipleToolCallResponse("tool-calls")
+              : textResponse("Observed unknown receipt without replaying.");
+          },
+        });
+        const tools = new ToolRegistry([
+          {
+            metadata: {
+              name: "double",
+              version: "1",
+              risk: "external_side_effect",
+              timeoutMs: 5_000,
+              idempotent: false,
+            },
+            tool: tool({
+              inputSchema: z.object({ value: z.number() }),
+              outputSchema: z.object({ ok: z.boolean() }),
+              execute: async (_input, context) => {
+                executedIds.push(context.toolCallId);
+                entered.resolve();
+                // Intentionally ignore context.abortSignal to exercise an uncooperative external side effect.
+                return releaseTool.promise;
+              },
+            }),
+          },
+        ]);
+        const runtime = new DefaultAgentRuntime({
+          catalog: new InMemoryAgentCatalog([
+            {
+              ...definition,
+              tools: ["double"],
+              limits: {
+                maxSteps: 3,
+                totalTimeoutMs: interruption === "total-timeout" ? 40 : 5_000,
+                stepTimeoutMs: 2_000,
+              },
+            },
+          ]),
+          loop: new AiSdkAgentLoop({
+            models: new InMemoryModelRegistry({ test: model }),
+            tools,
+            modelRetryDelaysMs: [1],
+          }),
+          store,
+        });
+
+        const handle = await runtime.run({
+          agentId: "test",
+          threadId,
+          messages: [userMessage("mutate external system")],
+        });
+        const streamedEventsPromise = (async () => {
+          const collected: AgentEvent[] = [];
+          for await (const event of handle.events) collected.push(event);
+          return collected;
+        })();
+
+        await within400ms(entered.promise);
+        if (interruption === "cancel") {
+          await Promise.all([handle.cancel("user stop"), handle.cancel("duplicate user stop")]);
+        }
+
+        const result = await within400ms(handle.result);
+        // Competing late cancel after settlement and late tool resolution must not alter terminal facts.
+        await handle.cancel("late stop after settlement");
+        releaseTool.resolve({ ok: true });
+        await new Promise((resolve) => setImmediate(resolve));
+        const streamedEvents = await streamedEventsPromise;
+
+        assert.equal(result.status, "failed");
+        assert.equal(result.error?.code, "TOOL_OUTCOME_UNKNOWN");
+        assert.equal(result.error?.retryable, false);
+        assert.equal(modelCalls, 1);
+        assert.deepEqual(executedIds, ["first-call"]);
+
+        const runRecord = await store.getRun(handle.runId);
+        assert.equal(runRecord?.status, "failed");
+        assert.equal(runRecord?.result?.error?.code, "TOOL_OUTCOME_UNKNOWN");
+
+        const storedEvents = await store.list(handle.runId);
+        assert.deepEqual(streamedEvents, storedEvents);
+        assert.ok(storedEvents.every((event, index) => event.sequence === index + 1));
+        const failedToolEvents = storedEvents.filter((event) => event.type === "tool.call.failed");
+        assert.equal(failedToolEvents.length, 1);
+        assert.equal(failedToolEvents[0]?.data.toolCallId, "first-call");
+        assert.equal(failedToolEvents[0]?.data.error.code, "TOOL_OUTCOME_UNKNOWN");
+        const runFailedEvents = storedEvents.filter((event) => event.type === "run.failed");
+        assert.equal(runFailedEvents.length, 1);
+        assert.equal(runFailedEvents[0]?.data.error.code, "TOOL_OUTCOME_UNKNOWN");
+        assert.equal(
+          storedEvents.some((event) =>
+            event.type === "run.cancelled" || event.type === "run.timed_out" || event.type === "run.completed" || event.type === "tool.call.completed"),
+          false,
+        );
+
+        const reopened = new JsonlAgentStore({ directory });
+        const saved = await reopened.getMessages(threadId);
+        assert.equal(saved.length, committed.length + 2);
+        assert.deepEqual(saved.slice(0, committed.length), committed);
+        assert.deepEqual(saved[committed.length]?.parts, [{ type: "text", text: "mutate external system" }]);
+        const assistantMessage = saved.at(-1);
+        assert.equal(assistantMessage?.role, "assistant");
+        assert.equal(assistantMessage?.parts.length, 1);
+        const toolPart = assistantMessage?.parts[0];
+        assert.equal(toolPart?.type, "dynamic-tool");
+        if (toolPart?.type === "dynamic-tool") {
+          assert.equal(toolPart.toolCallId, "first-call");
+          assert.equal(toolPart.state, "output-error");
+          assert.match(toolPart.errorText, /^TOOL_OUTCOME_UNKNOWN:/);
+        }
+
+        // Next Run on the reopened transcript sees the persisted unknown receipt and never replays the tool.
+        const followUpRuntime = new DefaultAgentRuntime({
+          catalog: new InMemoryAgentCatalog([{ ...definition, tools: ["double"] }]),
+          loop: new AiSdkAgentLoop({ models: new InMemoryModelRegistry({ test: model }), tools }),
+          store: reopened,
+        });
+        const followUp = await followUpRuntime.run({
+          agentId: "test",
+          threadId,
+          messages: [{ id: "user-2", role: "user", parts: [{ type: "text", text: "status check" }] }],
+        });
+        const followUpResult = await within400ms(followUp.result);
+        assert.equal(followUpResult.status, "completed");
+        assert.deepEqual(executedIds, ["first-call"]);
+        assert.match(JSON.stringify(prompts[1]), /TOOL_OUTCOME_UNKNOWN/);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+  }
+
+  for (const interruption of ["cancel", "total-timeout"] as const) {
+    it(`preserves ${interruption === "cancel" ? "cancelled" : "timed_out"} without saving when a dispatched idempotent tool hits ${interruption}`, async () => {
+      const directory = await mkdtemp(join(tmpdir(), `serika-idempotent-${interruption}-`));
+      try {
+        const threadId = `thread-dispatched-idempotent-${interruption}`;
+        const committed: UIMessage[] = [{ ...userMessage("existing"), id: "old-user" }];
+        const store = new JsonlAgentStore({ directory });
+        await store.save(threadId, committed);
+
+        const entered = deferred<void>();
+        const releaseTool = deferred<{ value: number }>();
+        let executions = 0;
+        const model = new MockLanguageModelV3({ doStream: async () => toolCallResponse("tool-calls") });
+        const runtime = new DefaultAgentRuntime({
+          catalog: new InMemoryAgentCatalog([
+            {
+              ...definition,
+              tools: ["double"],
+              limits: {
+                maxSteps: 2,
+                totalTimeoutMs: interruption === "total-timeout" ? 40 : 5_000,
+                stepTimeoutMs: 2_000,
+              },
+            },
+          ]),
+          loop: new AiSdkAgentLoop({
+            models: new InMemoryModelRegistry({ test: model }),
+            tools: doubleTool(() => {
+              executions += 1;
+              entered.resolve();
+              return releaseTool.promise;
+            }),
+          }),
+          store,
+        });
+
+        const handle = await runtime.run({
+          agentId: "test",
+          threadId,
+          messages: [userMessage("read double")],
+        });
+        await within400ms(entered.promise);
+        if (interruption === "cancel") await handle.cancel("cancel idempotent tool");
+        const result = await within400ms(handle.result);
+        releaseTool.resolve({ value: 4 });
+
+        assert.equal(executions, 1);
+        assert.equal(result.status, interruption === "cancel" ? "cancelled" : "timed_out");
+        assert.equal(result.error?.code, interruption === "cancel" ? "RUN_CANCELLED" : "RUN_TIMEOUT");
+        const events = await store.list(handle.runId);
+        assert.equal(events.some((event) => event.type === "tool.call.failed"), false);
+        assert.deepEqual(await new JsonlAgentStore({ directory }).getMessages(threadId), committed);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("cancels without TOOL_OUTCOME_UNKNOWN or saving if aborted at the start barrier before registered.execute enters", async () => {
+    const enteredBarrier = deferred<void>();
+    const releaseBarrier = deferred<void>();
+    class StartBarrierStore extends CountingStore {
+      override async append(event: AgentEvent): Promise<void> {
+        await super.append(event);
+        if (event.type === "tool.call.started") {
+          enteredBarrier.resolve();
+          await releaseBarrier.promise;
+        }
+      }
+    }
+    const store = new StartBarrierStore();
+    let executions = 0;
+    const model = new MockLanguageModelV3({ doStream: async () => toolCallResponse("tool-calls") });
+    const tools = new ToolRegistry([
+      {
+        metadata: { name: "double", version: "1", risk: "write", timeoutMs: 2_000, idempotent: false },
+        tool: tool({
+          inputSchema: z.object({ value: z.number() }),
+          outputSchema: z.object({ ok: z.boolean() }),
+          execute: async () => {
+            executions += 1;
+            return { ok: true };
+          },
+        }),
+      },
+    ]);
+    const runtime = new DefaultAgentRuntime({
+      catalog: new InMemoryAgentCatalog([{ ...definition, tools: ["double"] }]),
+      loop: new AiSdkAgentLoop({ models: new InMemoryModelRegistry({ test: model }), tools }),
+      store,
+    });
+    const handle = await runtime.run({
+      agentId: "test",
+      threadId: "thread-cancel-before-dispatch",
+      messages: [userMessage("do not dispatch")],
+    });
+    await within400ms(enteredBarrier.promise);
+    await handle.cancel("cancelled before execute");
+    releaseBarrier.resolve();
+    const result = await within400ms(handle.result);
+
+    assert.equal(executions, 0);
+    assert.equal(result.status, "cancelled");
+    assert.equal(result.error?.code, "RUN_CANCELLED");
+    assert.equal(store.saveCount, 0);
+    const events = await store.list(handle.runId);
+    assert.equal(events.some((event) => event.type === "tool.call.failed"), false);
   });
 
   it("does not save when beforeToolExecute fails in the real runtime loop", async () => {
