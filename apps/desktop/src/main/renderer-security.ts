@@ -1,0 +1,117 @@
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { IpcMain, IpcMainInvokeEvent } from "electron";
+import { isAllowedRendererUrl } from "../shared/renderer-origin.js";
+
+export type AllowedRendererTarget =
+  | { readonly kind: "url"; readonly url: string; readonly allowedUrl: string }
+  | { readonly kind: "file"; readonly filePath: string; readonly allowedUrl: string };
+
+export interface NavigationEventLike {
+  readonly url?: string;
+  preventDefault(): void;
+}
+
+export interface NavigationGuardWebContents {
+  on(event: "will-attach-webview", listener: (event: { preventDefault(): void }) => void): unknown;
+  on(event: "will-navigate", listener: (event: NavigationEventLike, url: string) => void): unknown;
+  on(event: "will-redirect", listener: (event: NavigationEventLike, url: string) => void): unknown;
+}
+
+export interface SenderFrameLike {
+  readonly url: string;
+  readonly detached?: boolean;
+  readonly parent: unknown;
+  readonly top?: unknown;
+}
+
+export interface IpcSenderEventLike {
+  readonly sender?: unknown;
+  readonly senderFrame: SenderFrameLike | null | undefined;
+}
+
+export interface TrustedIpcOptions {
+  readonly allowedRendererUrl: string;
+  readonly expectedSender?: unknown;
+}
+
+export function resolveAllowedRendererTarget(options: {
+  envRendererUrl: string | undefined;
+  rendererHtmlPath: string;
+}): AllowedRendererTarget {
+  const configured = options.envRendererUrl?.trim();
+  if (configured) {
+    let parsed: URL;
+    try {
+      parsed = new URL(configured);
+    } catch {
+      throw new Error("ELECTRON_RENDERER_URL 不是合法的 URL");
+    }
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.host || parsed.username || parsed.password) {
+      throw new Error("ELECTRON_RENDERER_URL 仅支持无凭据的 http(s) 地址");
+    }
+    return { kind: "url", url: configured, allowedUrl: parsed.href };
+  }
+  const absolutePath = resolve(options.rendererHtmlPath);
+  let canonicalPath = absolutePath;
+  try {
+    canonicalPath = realpathSync(absolutePath);
+  } catch {
+    // Unit fixtures without an emitted bundle still resolve deterministically.
+  }
+  return { kind: "file", filePath: canonicalPath, allowedUrl: pathToFileURL(canonicalPath).href };
+}
+
+export function installWindowNavigationGuards(
+  webContents: NavigationGuardWebContents,
+  allowedRendererUrl: string,
+): void {
+  webContents.on("will-attach-webview", (event) => {
+    event.preventDefault();
+  });
+  const guardNavigation = (event: NavigationEventLike, legacyUrl: string): void => {
+    const targetUrl = typeof event.url === "string" ? event.url : legacyUrl;
+    if (!isAllowedRendererUrl(targetUrl, allowedRendererUrl)) {
+      event.preventDefault();
+    }
+  };
+  webContents.on("will-navigate", guardNavigation);
+  webContents.on("will-redirect", guardNavigation);
+}
+
+export function assertTrustedIpcSender(event: IpcSenderEventLike, options: TrustedIpcOptions): void {
+  if (!event || typeof event !== "object") {
+    throw new Error("拒绝未授权的 IPC 调用：缺少事件上下文");
+  }
+  if (options.expectedSender !== undefined && event.sender !== options.expectedSender) {
+    throw new Error("拒绝未授权的 IPC 调用：非主窗口来源");
+  }
+  const frame = event.senderFrame;
+  if (!frame || typeof frame !== "object") {
+    throw new Error("拒绝未授权的 IPC 调用：缺少 senderFrame");
+  }
+  if (frame.detached === true) {
+    throw new Error("拒绝未授权的 IPC 调用：senderFrame 已脱离文档");
+  }
+  if (frame.parent !== null || (frame.top !== undefined && frame.top !== frame)) {
+    throw new Error("拒绝未授权的 IPC 调用：不允许子 frame 调用");
+  }
+  if (!isAllowedRendererUrl(frame.url, options.allowedRendererUrl)) {
+    throw new Error("拒绝未授权的 IPC 调用：非法 renderer 来源");
+  }
+}
+
+export function createTrustedIpcMain(
+  rawIpcMain: Pick<IpcMain, "handle">,
+  options: TrustedIpcOptions,
+): Pick<IpcMain, "handle"> {
+  return {
+    handle(channel: string, listener: (event: IpcMainInvokeEvent, ...args: any[]) => any): void {
+      rawIpcMain.handle(channel, (event, ...args) => {
+        assertTrustedIpcSender(event, options);
+        return listener(event, ...args);
+      });
+    },
+  };
+}

@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
 import { IPC, type MainToRenderer, type RendererApi } from "../shared/ui-contract.js";
 import { IPC_FORWARDS, forwardChannel, type ForwardTarget, type ForwardedMethod } from "../shared/ipc-forwards.js";
+import { exposeInAuthorizedRenderer } from "../shared/renderer-origin.js";
 
 const forwarded = Object.fromEntries((Object.keys(IPC_FORWARDS) as ForwardTarget[]).flatMap(target =>
   Object.entries(IPC_FORWARDS[target]).map(([method, arity]) => [method,
@@ -36,10 +37,17 @@ const api: RendererApi = {
   },
 };
 
-contextBridge.exposeInMainWorld("runloom", api);
+exposeInAuthorizedRenderer({
+  currentUrl: window.location.href,
+  argv: process.argv,
+  isTopFrame: window === window.top,
+  expose: () => {
+    contextBridge.exposeInMainWorld("runloom", api);
 
-// Native chrome is outside React. Reserve its space only in the macOS app,
-// not in the browser fixture or on platforms that retain the frameless shell.
-window.addEventListener("DOMContentLoaded", () => {
-  if (process.platform === "darwin") document.documentElement.dataset.nativeWindowControls = "macos";
-}, { once: true });
+    // Native chrome is outside React. Reserve its space only in the macOS app,
+    // not in the browser fixture or on platforms that retain the frameless shell.
+    window.addEventListener("DOMContentLoaded", () => {
+      if (process.platform === "darwin") document.documentElement.dataset.nativeWindowControls = "macos";
+    }, { once: true });
+  },
+});

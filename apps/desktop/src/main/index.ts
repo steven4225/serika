@@ -6,7 +6,9 @@ import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { isAbsolute, join, resolve } from "node:path";
 import { userDataPathFromEnv } from "./user-data-path.js";
-import { app, BrowserWindow, ipcMain, Notification, shell, dialog } from "electron";
+import { app, BrowserWindow, ipcMain as rawIpcMain, Notification, shell, dialog } from "electron";
+import { rendererUrlArgument } from "../shared/renderer-origin.js";
+import { createTrustedIpcMain, installWindowNavigationGuards, resolveAllowedRendererTarget, type AllowedRendererTarget } from "./renderer-security.js";
 import { createDemoModel, readTuiModuleConfig, resolveAssistantModel } from "@serika/assistant";
 import { isDesktopTestMock } from "./desktop-config.js";
 import { IPC, type MainToRenderer } from "../shared/ui-contract.js";
@@ -63,7 +65,7 @@ app.setPath("userData", userDataPath);
 if (process.env.RUNLOOM_DESKTOP_TEST === "1" && process.env.HOME) app.setPath("home", process.env.HOME);
 app.setName("Serika");
 
-function createWindow(): BrowserWindow {
+function createWindow(rendererTarget: AllowedRendererTarget): BrowserWindow {
   const window = new BrowserWindow({
     width: 1200,
     height: 800,
@@ -81,6 +83,7 @@ function createWindow(): BrowserWindow {
     show: false,
     webPreferences: {
       preload: join(here, "../preload/index.cjs"),
+      additionalArguments: [rendererUrlArgument(rendererTarget.allowedUrl)],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -89,14 +92,15 @@ function createWindow(): BrowserWindow {
   window.once("ready-to-show", () => window.show());
   // Keep the native test identity visible; the HTML title must not erase it.
   window.on("page-title-updated", event => event.preventDefault());
+  installWindowNavigationGuards(window.webContents, rendererTarget.allowedUrl);
   window.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith("https://") || url.startsWith("http://")) void shell.openExternal(url);
     return { action: "deny" };
   });
-  if (process.env["ELECTRON_RENDERER_URL"]) {
-    void window.loadURL(process.env["ELECTRON_RENDERER_URL"]);
+  if (rendererTarget.kind === "url") {
+    void window.loadURL(rendererTarget.url);
   } else {
-    void window.loadFile(join(here, "../renderer/index.html"));
+    void window.loadFile(rendererTarget.filePath);
   }
   return window;
 }
@@ -130,7 +134,15 @@ async function main(): Promise<void> {
   if (process.platform === "darwin") app.dock?.setIcon(appIconPath);
   let quitting = false;
   let shuttingDown = false;
-  const window = createWindow();
+  const rendererTarget = resolveAllowedRendererTarget({
+    envRendererUrl: process.env["ELECTRON_RENDERER_URL"],
+    rendererHtmlPath: join(here, "../renderer/index.html"),
+  });
+  const window = createWindow(rendererTarget);
+  const ipcMain = createTrustedIpcMain(rawIpcMain, {
+    allowedRendererUrl: rendererTarget.allowedUrl,
+    expectedSender: window.webContents,
+  });
   activeWindow = window;
   const send = (message: MainToRenderer): void => {
     if (window.isDestroyed()) return;
