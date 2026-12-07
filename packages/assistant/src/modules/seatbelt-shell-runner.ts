@@ -4,9 +4,9 @@ import { constants, readFileSync } from "node:fs";
 import { z } from "zod";
 import { access, lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, release, tmpdir, userInfo } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { serikaCodeRoot } from "../protected-paths.js";
+import { isPathWithin, normalizePathForCompare, serikaCodeRoot } from "../protected-paths.js";
 import { AgentError } from "@serika/core";
 import { seatbeltPolicy } from "./seatbelt-policy.js";
 import { resolveSeatbeltRuntime, seatbeltEnvironment, type SeatbeltRuntime } from "./seatbelt-runtime.js";
@@ -14,7 +14,6 @@ import type { ShellExecInput, ShellExecOptions, ShellExecResult } from "./shell-
 
 export interface SeatbeltShellScope { home: string; directories: DirectoryAccess; configPath?: string; protectedPaths: readonly string[] }
 
-const within = (root: string, path: string) => path === root || path.startsWith(root + sep);
 const unavailable = (): ShellExecResult => ({ ok: false, error: { code: "SANDBOX_UNAVAILABLE", message: "Seatbelt unavailable or directory/runtime outside the approved policy. No host fallback." } });
 const unknown = () => new AgentError({ code: "TOOL_OUTCOME_UNKNOWN", phase: "tool", retryable: false, message: "Seatbelt process group settlement is unknown. Inspect effects before any new invocation." });
 
@@ -64,10 +63,11 @@ async function executeSeatbeltShellCommand(options: {
     directory = selected.root;
     cwd = await canonicalDirectory(selected.target);
     directories = await scope.directories.declarations();
-    if (["/", "/Users", "/opt/homebrew", homedir(), userInfo().homedir, dirname(runtime.node)].includes(directory)) return unavailable();
+    const normalizedDirectory = normalizePathForCompare(directory);
+    if (["/", "/Users", "/opt/homebrew", homedir(), userInfo().homedir, dirname(runtime.node)].some(root => normalizePathForCompare(root) === normalizedDirectory)) return unavailable();
     const forbidden = [...scope.protectedPaths,
       ...["Library", ".serika"].map(name => join(userInfo().homedir, name))];
-    if (forbidden.some(path => within(path, directory))) return unavailable();
+    if (forbidden.some(path => isPathWithin(path, directory))) return unavailable();
   } catch { return unavailable(); }
   const runtime = await options.runtime;
   if (!runtime) return unavailable();

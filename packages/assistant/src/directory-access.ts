@@ -1,4 +1,4 @@
-import { configuredProtectedPaths, isProtectedPath, gitControlsForTarget } from "./protected-paths.js";
+import { configuredProtectedPaths, isPathWithin, isProtectedPath, gitControlsForTarget } from "./protected-paths.js";
 import { realpathSync } from "node:fs";
 import type { AssistantAssembly } from "./assembly.js";
 import { resolveTuiModuleConfig, type ResolvedTuiModuleConfig } from "./tui-module-config.js";
@@ -50,7 +50,7 @@ export class DirectoryAccess {
     credentialPaths?: readonly string[];
   };
   constructor(options: DirectoryAccess["options"]) {
-    const canonical = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
+    const canonical = (path: string) => { try { return (realpathSync.native ?? realpathSync)(path); } catch { return resolve(path); } };
     this.options = { ...options, protectedPaths: options.protectedPaths.map(canonical), credentialPaths: (options.credentialPaths ?? []).map(canonical) };
   }
 
@@ -73,7 +73,11 @@ export class DirectoryAccess {
     let base: string | undefined;
     if (request.directory !== undefined) {
       if (!isAbsolute(request.directory)) return deny("INVALID_PATH", "Select an absolute authorized directory");
-      const selectedDirectory = resolve(request.directory);
+      const requestedDirectory = resolve(request.directory);
+      if (!declarations.some(item => isPathWithin(item.path, requestedDirectory))) return deny("PATH_OUTSIDE_WORKSPACE", "Selected directory is not authorized");
+      const inspectedDirectory = await inspectPath(requestedDirectory);
+      if (inspectedDirectory.blocked) return deny(inspectedDirectory.blocked, "Symbolic links and multiply linked files are not allowed");
+      const selectedDirectory = inspectedDirectory.path;
       base = declarations.some(item => within(item.path, selectedDirectory)) ? selectedDirectory : undefined;
       if (base === undefined) return deny("PATH_OUTSIDE_WORKSPACE", "Selected directory is not authorized");
     }
@@ -85,7 +89,7 @@ export class DirectoryAccess {
     }
     const requested = isAbsolute(request.path) ? request.path : base === undefined ? undefined : resolve(base, request.path);
     if (requested === undefined) return deny("PATH_OUTSIDE_WORKSPACE", "No directory is authorized");
-    if (!declarations.some(item => within(item.path, resolve(requested)))) return deny("PATH_OUTSIDE_WORKSPACE", "Path is outside authorized directories");
+    if (!declarations.some(item => isPathWithin(item.path, resolve(requested)))) return deny("PATH_OUTSIDE_WORKSPACE", "Path is outside authorized directories");
     const inspected = await inspectPath(requested);
     if (inspected.blocked) return deny(inspected.blocked, "Symbolic links and multiply linked files are not allowed");
     const target = inspected.path;

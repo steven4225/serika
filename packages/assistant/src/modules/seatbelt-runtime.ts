@@ -1,9 +1,9 @@
-import { isProtectedPath } from "../protected-paths.js";
+import { isPathWithin, isProtectedPath, normalizePathForCompare } from "../protected-paths.js";
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { access, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir, userInfo } from "node:os";
-import { dirname, isAbsolute, join, normalize, sep } from "node:path";
+import { dirname, isAbsolute, join, normalize } from "node:path";
 import { promisify } from "node:util";
 
 export interface SeatbeltRuntime {
@@ -12,7 +12,6 @@ export interface SeatbeltRuntime {
   libraryDirectories: readonly string[];
 }
 
-const within = (root: string, path: string) => path === root || path.startsWith(root + sep);
 export const seatbeltSystemRoots = ["/bin", "/usr/bin", "/usr/sbin", "/System/Library", "/usr/lib"];
 
 export function seatbeltEnvironment(options: { temp: string; runtime: Pick<SeatbeltRuntime, "node" | "git"> }): NodeJS.ProcessEnv {
@@ -30,7 +29,7 @@ async function probe(options: { binary: string; temp: string }): Promise<{ loade
     const match = /^dyld\[\d+\]: <[A-Fa-f0-9-]+> (\/.*)$/.exec(line);
     return match?.[1] ? [match[1]] : [];
   });
-  const files = loadedImages.filter(path => !seatbeltSystemRoots.some(root => within(root, path)));
+  const files = loadedImages.filter(path => !seatbeltSystemRoots.some(root => isPathWithin(root, path)));
   const { stdout } = await execute("/bin/sh", ["-c", 'shift; exec /usr/bin/otool -L "$@"', "--home", options.temp, ...files], { cwd: options.temp, env, timeout: 30_000 });
   const linkedLibraries = stdout.split("\n").flatMap(line => {
     const match = /^\s+(\/.*) \(compatibility version /.exec(line);
@@ -46,8 +45,8 @@ export async function resolveSeatbeltRuntime(options: {
   const forbidden = [...options.protectedPaths, options.home, ...[".serika", "Library"].map(name => join(userInfo().homedir, name))];
   const check = (path: string, directory = false) => {
     if (!isAbsolute(path) || normalize(path) !== path || path.includes("\0") ||
-      forbidden.some(root => within(root, path) || directory && within(path, root)) ||
-      options.configPath && (path.startsWith(options.configPath) || directory && within(path, options.configPath)) ||
+      forbidden.some(root => isPathWithin(root, path) || directory && isPathWithin(path, root)) ||
+      options.configPath && (normalizePathForCompare(path).startsWith(normalizePathForCompare(options.configPath)) || directory && isPathWithin(path, options.configPath)) ||
       isProtectedPath({ path, write: true, controlPaths: options.protectedPaths, credentialPaths: [] }))
       throw new Error("Protected Seatbelt runtime path");
   };
@@ -82,7 +81,7 @@ export async function resolveSeatbeltRuntime(options: {
       const loaded = new Set<string>();
       for (const image of images) {
         check(image);
-        if (image === binary || seatbeltSystemRoots.some(root => within(root, image))) continue;
+        if (image === binary || seatbeltSystemRoots.some(root => isPathWithin(root, image))) continue;
         const path = await canonical(image); loaded.add(path);
         const directory = dirname(path); check(directory, true);
         libraries.add(directory);
@@ -90,7 +89,7 @@ export async function resolveSeatbeltRuntime(options: {
       // dyld opens install-name aliases before their canonical Cellar paths.
       for (const path of new Set(linkedLibraries)) {
         check(path);
-        if (seatbeltSystemRoots.some(root => within(root, path))) continue;
+        if (seatbeltSystemRoots.some(root => isPathWithin(root, path))) continue;
         if (!loaded.has(await canonical(path))) continue;
         const directory = dirname(path); check(directory, true); libraries.add(directory);
       }

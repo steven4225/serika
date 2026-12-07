@@ -5,13 +5,12 @@ import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import {
   dirname,
   isAbsolute,
-  relative,
   resolve as resolvePath,
-  sep,
   win32,
 } from "node:path";
 import { z } from "zod";
 import type { DirectoryAuthorization } from "./directory-access.js";
+import { isPathWithin } from "./protected-paths.js";
 import { resolveConfiguredTodoistTimeZone, resolveShorthandTodoistTimeZone, todoistModuleConfigSchema } from "./modules/todoist-module.js";
 import { MODEL_PROVIDERS, MODEL_THINKING_MODES, type ModelsConfig } from "./model-config.js";
 import { validModelPrice, type ModelPrice } from "./model-usage.js";
@@ -375,16 +374,6 @@ function assertWorkspaceRequirement(
   }
 }
 
-function isPathWithin(root: string, target: string): boolean {
-  const relativePath = relative(root, target);
-  return (
-    relativePath === "" ||
-    (relativePath !== ".." &&
-      !relativePath.startsWith(`..${sep}`) &&
-      !isAbsolute(relativePath))
-  );
-}
-
 function normalizeFileAuthorizations(
   rules: readonly FileAuthorizationRule[] | undefined,
   directory: string | null,
@@ -647,12 +636,12 @@ async function resolveConfiguredMode(
     projectDirectory,
     enabled,
   );
+  const workspaceRoots = [
+    ...(projectDirectory !== null ? [projectDirectory] : []),
+    ...authorizedDirectories.map((item) => item.path),
+  ];
   if (enabled.terminal || terminalTarget || config.telegramAutonomy || config.desktopAutonomy || fileAuthorizations.length > 0 || shellSandbox !== null || enabled.computer || config.automation !== undefined || (config.mcpServers?.length ?? 0) > 0) {
     const configRealPath = await realpath(absoluteConfigPath);
-    const workspaceRoots = [
-      ...(projectDirectory !== null ? [projectDirectory] : []),
-      ...((config.mcpServers?.length ?? 0) > 0 ? authorizedDirectories.map((item) => item.path) : []),
-    ];
     if (workspaceRoots.some((root) => isPathWithin(root, configRealPath))) throw new Error(
       "TUI config with sandbox, fileAuthorizations, computer, automatic memory, automation, foreground autonomy or mcpServers must be outside the workspace");
   }
@@ -660,19 +649,17 @@ async function resolveConfiguredMode(
 
   let computer: ComputerConfig | undefined;
   if (enabled.computer) {
+    const configuredExecutable = resolvePath(config.modules.computer!.executable!);
+    if (workspaceRoots.some((root) => isPathWithin(root, configuredExecutable))) throw new Error("Computer driver executable must be outside the workspace");
     let executable: string;
-    try { executable = await realpath(config.modules.computer!.executable!); }
+    try { executable = await realpath(configuredExecutable); }
     catch (error) {
       if (["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw new ComputerDriverUnavailableError(absoluteConfigPath);
       throw error;
     }
-    if (projectDirectory !== null && isPathWithin(projectDirectory, executable)) throw new Error("Computer driver executable must be outside the workspace");
+    if (workspaceRoots.some((root) => isPathWithin(root, executable))) throw new Error("Computer driver executable must be outside the workspace");
     computer = { ...config.modules.computer!, executable };
   }
-  const workspaceRoots = [
-    ...(projectDirectory !== null ? [projectDirectory] : []),
-    ...authorizedDirectories.map((item) => item.path),
-  ];
   const mcpServers: ResolvedMcpServerConfig[] = await Promise.all((config.mcpServers ?? []).map(async (server) => {
     let command = server.command;
     if (isAbsolute(command)) {

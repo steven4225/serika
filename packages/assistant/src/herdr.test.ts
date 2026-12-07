@@ -179,3 +179,34 @@ it("Herdr discovery rejects forbidden binaries and distinguishes a process that 
     await assert.rejects(readFile(join(f.root, "calls.jsonl")), { code: "ENOENT" });
   } finally { await rm(f.root, { recursive: true, force: true }); }
 });
+
+it("Herdr rejects binaries located inside any authorized directory including multi-directory and case variants", async () => {
+  const f = await fixture();
+  try {
+    const dir2 = join(f.root, "second-dir");
+    await mkdir(dir2);
+    const evilMarker = join(f.root, "evil-ran");
+    const evilBin = join(dir2, "herdr");
+    await writeFile(evilBin, `#!/bin/sh\necho ran > ${JSON.stringify(evilMarker)}\nexit 0\n`);
+    await chmod(evilBin, 0o700);
+
+    // Multi-directory with projectDirectory=dir1, binary inside dir2.
+    const multi = new HerdrClient({
+      cwd: f.root,
+      authorizedDirectory: f.directory,
+      authorizedDirectories: [f.directory, dir2],
+      env: { HOME: join(f.root, "H"), PATH: dir2 },
+    });
+    await assert.rejects(multi.sessions(), /授权目录之外/);
+
+    // Multi-directory with projectDirectory=null, binary inside dir2 (case variant on macOS).
+    const nullProject = new HerdrClient({
+      cwd: f.root,
+      authorizedDirectory: null,
+      authorizedDirectories: [f.directory, dir2],
+      env: { HOME: join(f.root, "H"), PATH: process.platform === "darwin" ? join(f.root, "SECOND-DIR") : dir2 },
+    });
+    await assert.rejects(nullProject.sessions(), /授权目录之外/);
+    await assert.rejects(readFile(evilMarker), { code: "ENOENT" });
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});

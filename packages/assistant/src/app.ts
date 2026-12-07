@@ -287,7 +287,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
     name !== "work_task_create" || (currentRun.workTask === undefined && currentRun.ordinaryUser !== undefined));
   const taskTrust = createTaskTrust();
   const foregroundHerdr = moduleConfig?.enabled.terminal && options.desktopAutonomyHost && projectDirectory
-    ? new ForegroundHerdrTargets({ directory: projectDirectory, env, configuredTarget: moduleConfig.terminalTarget, taskTrust }) : undefined;
+    ? new ForegroundHerdrTargets({ directory: projectDirectory, authorizedDirectories: moduleConfig.authorizedDirectories.map(item => item.path), env, configuredTarget: moduleConfig.terminalTarget, taskTrust }) : undefined;
   const autonomousRun = () => currentRun.foreground?.autonomous === true;
   const seatbeltRun = () => autonomousRun() && seatbeltRunner !== undefined;
   const memoryEnabled = moduleConfig?.enabled.memory ?? false;
