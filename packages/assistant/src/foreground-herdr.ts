@@ -37,8 +37,8 @@ export class ForegroundHerdrTargets {
   #scopeKey: string | undefined;
   #pending: SelectionWait | undefined;
   readonly #listeners = new Set<(selection: PendingHerdrSelection | undefined) => void>();
-  constructor(private readonly options: { directory: string; env: NodeJS.ProcessEnv; configuredTarget?: HerdrTarget | undefined; taskTrust?: TaskTrust | undefined }) {
-    this.#client = new HerdrClient({ cwd: options.directory, authorizedDirectory: options.directory, env: options.env });
+  constructor(private readonly options: { directory: string; authorizedDirectories?: readonly string[] | undefined; env: NodeJS.ProcessEnv; configuredTarget?: HerdrTarget | undefined; taskTrust?: TaskTrust | undefined }) {
+    this.#client = new HerdrClient({ cwd: options.directory, authorizedDirectory: options.directory, authorizedDirectories: options.authorizedDirectories, env: options.env });
   }
   begin(request?: UIMessage, scopeKey?: string): void {
     this.end();

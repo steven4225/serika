@@ -931,4 +931,60 @@ describe("resolveTuiModuleConfig", () => {
       await assert.rejects(resolveTuiModuleConfig(configArgs(bad), { cwd: configDirectory }), /Invalid TUI config schema/);
     }
   });
+
+  it("rejects config.json and computer.executable inside any authorized directory including multi-directory and case variants", async () => {
+    const { configDirectory, workspace: dir1 } = await createConfigWorkspace();
+    const dir2 = join(configDirectory, "second-dir");
+    await mkdir(dir2, { recursive: true });
+    const authorizedDirectories = [
+      { path: dir1, access: "readwrite" as const },
+      { path: dir2, access: "readwrite" as const },
+    ];
+
+    // Config placed inside the second authorized directory with projectDirectory=null and no mcpServers must fail.
+    const configInSecondDir = await writeConfig(dir2, {
+      version: 2,
+      projectDirectory: null,
+      authorizedDirectories,
+      modules: {},
+      automation: { hooks: [] },
+    });
+    await assert.rejects(
+      resolveTuiModuleConfig(configArgs(configInSecondDir), { cwd: configDirectory }),
+      /must be outside the workspace/,
+    );
+
+    if (process.platform === "darwin") {
+      const secondExec = join(dir2, "cua-driver");
+      await writeFile(secondExec, "#!/bin/sh\nexit 0\n", "utf8");
+
+      // computer.executable inside the second authorized directory when projectDirectory is null.
+      const badExecNullProject = await writeConfig(configDirectory, {
+        version: 2,
+        projectDirectory: null,
+        authorizedDirectories,
+        modules: {
+          computer: { enabled: true, executable: secondExec, allowedBundleIds: ["com.apple.TextEdit"] },
+        },
+      }, "computer-in-dir2-null-project.json");
+      await assert.rejects(
+        resolveTuiModuleConfig(configArgs(badExecNullProject), { cwd: configDirectory }),
+        /Computer driver executable must be outside the workspace/,
+      );
+
+      // computer.executable inside the second authorized directory when projectDirectory points to dir1.
+      const badExecOtherProject = await writeConfig(configDirectory, {
+        version: 2,
+        projectDirectory: dir1,
+        authorizedDirectories,
+        modules: {
+          computer: { enabled: true, executable: join(configDirectory, "SECOND-DIR", "CUA-DRIVER"), allowedBundleIds: ["com.apple.TextEdit"] },
+        },
+      }, "computer-in-dir2-case-variant.json");
+      await assert.rejects(
+        resolveTuiModuleConfig(configArgs(badExecOtherProject), { cwd: configDirectory }),
+        /Computer driver executable must be outside the workspace/,
+      );
+    }
+  });
 });

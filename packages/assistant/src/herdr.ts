@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
-import { delimiter, isAbsolute, relative, resolve, sep } from "node:path";
+import { delimiter, isAbsolute, resolve } from "node:path";
 import { AgentError } from "@serika/core";
 import { z } from "zod";
 import { SHELL_EXEC_KILL_GRACE_MS } from "./modules/shell-module.js";
+import { isPathWithin } from "./protected-paths.js";
 
 const targetId = z.string().min(1).max(256).regex(/^[^\x00-\x1f\x7f]+$/);
 const sessionName = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/);
@@ -89,10 +90,14 @@ function redact(text: string): string {
 }
 
 export class HerdrClient {
-  constructor(private readonly options: { env: NodeJS.ProcessEnv; cwd: string; authorizedDirectory: string | null }) {}
+  constructor(private readonly options: { env: NodeJS.ProcessEnv; cwd: string; authorizedDirectory: string | null; authorizedDirectories?: readonly string[] | undefined }) {}
   async #binary(): Promise<string> {
     const paths = [...(this.options.env.PATH ?? "/usr/bin:/bin").split(delimiter),
       ...(process.platform === "darwin" ? ["/opt/homebrew/bin", "/usr/local/bin"] : [])];
+    const roots = [
+      ...(this.options.authorizedDirectory ? [this.options.authorizedDirectory] : []),
+      ...(this.options.authorizedDirectories ?? []),
+    ];
     for (const directory of new Set(paths)) {
       if (!isAbsolute(directory)) continue;
       try {
@@ -100,9 +105,12 @@ export class HerdrClient {
         await access(candidate, constants.X_OK);
         const binary = await realpath(candidate);
         if (!(await stat(binary)).isFile()) continue;
-        if (this.options.authorizedDirectory) {
-          const inside = relative(await realpath(this.options.authorizedDirectory), binary);
-          if (!inside || inside !== ".." && !inside.startsWith(`..${sep}`) && !isAbsolute(inside)) throw new HerdrFailure("HERDR_BINARY_FORBIDDEN", "binary");
+        for (const root of roots) {
+          const resolvedRoot = await realpath(root).catch(error => {
+            if (error instanceof Error && "code" in error && ["ENOENT", "ENOTDIR"].includes(String(error.code))) return resolve(root);
+            throw error;
+          });
+          if (isPathWithin(resolvedRoot, candidate) || isPathWithin(resolvedRoot, binary)) throw new HerdrFailure("HERDR_BINARY_FORBIDDEN", "binary");
         }
         return binary;
       } catch (error) {

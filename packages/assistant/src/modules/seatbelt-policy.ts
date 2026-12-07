@@ -1,4 +1,4 @@
-import { protectedNames, protectedPathFilter } from "../protected-paths.js";
+import { caseInsensitiveSbplRegex, isPathWithin, normalizePathForCompare, protectedNames, protectedPathFilter } from "../protected-paths.js";
 import type { DirectoryAuthorization } from "../directory-access.js";
 import { dirname } from "node:path";
 
@@ -23,13 +23,13 @@ export function seatbeltPolicy(options: { directories: readonly DirectoryAuthori
     for (let p = dirname(root); p !== "/"; p = dirname(p)) protectedParents.add(p);
   // Renaming an ancestor must not replace a protected runtime or trusted file.
   const writableRoots = directories.filter(item => item.access === "readwrite").map(item => {
-    const children = directories.filter(child => child.path !== item.path && child.path.startsWith(item.path + "/"));
+    const children = directories.filter(child => normalizePathForCompare(child.path) !== normalizePathForCompare(item.path) && isPathWithin(item.path, child.path));
     return `(require-all (subpath ${JSON.stringify(item.path)})${children.length ? ` (require-not (require-any ${pathFilter("subpath", children.map(child => child.path))}))` : ""})`;
   });
   const writable = `(require-all (require-any ${writableRoots.join(" ")} (subpath ${JSON.stringify(temp)})) (require-not ${deniedWrite}) (require-not (require-any ${pathFilter("subpath", runtimeRoots)} ${pathFilter("literal", [options.runtime.node, options.runtime.git, ...protectedParents])})))`;
   return `(version 1)\n(deny default)\n(allow process-exec)\n(allow process-fork)\n` +
     `(deny file-link)\n` +
-    `(deny file-write-unlink (require-all (vnode-type DIRECTORY) (regex #${JSON.stringify(protectedNames.gitMetadataDirectories)})))\n` +
+    `(deny file-write-unlink (require-all (vnode-type DIRECTORY) (regex #${JSON.stringify(caseInsensitiveSbplRegex(protectedNames.gitMetadataDirectories))})))\n` +
     `(deny process-info*)\n(allow signal (target self))\n` +
     `(allow sysctl-read (sysctl-name-regex #"^hw[.]") (sysctl-name-regex #"^vm[.]") (sysctl-name-regex #"^kern[.]os") (sysctl-name "kern.argmax") (sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.hostname") (sysctl-name "kern.version"))\n` +
     `(deny syscall-unix (syscall-number SYS_setsid) (syscall-number SYS_setpgid) (syscall-number SYS_posix_spawn) (syscall-number SYS_link) (syscall-number SYS_linkat))\n` +

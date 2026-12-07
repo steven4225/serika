@@ -365,7 +365,10 @@ export class DesktopRuntime {
       return this.#identity;
     }, false, { reason: "models", rollback: async () => { await undo?.(); } });
   }
-  #computerConnection() { return new ComputerConnection({ configPath: this.#identity.configPath, cwd: this.#options.cwd, env: this.#options.env, directory: this.current.info().projectDirectory, dataDirectory: join(this.#options.applicationHome, "data") }); }
+  #computerConnection() {
+    const info = this.current.info();
+    return new ComputerConnection({ configPath: this.#identity.configPath, cwd: this.#options.cwd, env: this.#options.env, directory: info.projectDirectory, authorizedDirectories: info.authorizedDirectories.map(item => item.path), dataDirectory: join(this.#options.applicationHome, "data") });
+  }
   getComputerConnection() { return this.#computerConnection().view(); }
   findComputerDrivers() { return this.#computerConnection().find(); }
   checkComputerConnection(path: string) { this.#assertIdle(); return this.#computerConnection().check(path); }
@@ -374,7 +377,10 @@ export class DesktopRuntime {
     let undo: (() => Promise<void>) | undefined;
     return this.#replace(async () => { undo = await connection.save(input); return this.#identity; }, false, { rollback: async () => { await undo?.(); } });
   }
-  #herdrTargets() { return new HerdrTargets({ env: this.#options.env, cwd: this.#options.cwd, authorizedDirectory: this.current.info().projectDirectory }); }
+  #herdrTargets() {
+    const info = this.current.info();
+    return new HerdrTargets({ env: this.#options.env, cwd: this.#options.cwd, authorizedDirectory: info.projectDirectory, authorizedDirectories: info.authorizedDirectories.map(item => item.path) });
+  }
   listHerdrSessions() { return this.#herdrTargets().sessions(); }
   listHerdrPanes(session: string) { return this.#herdrTargets().panes(session); }
   setHerdrTarget(input: HerdrTargetInput) {

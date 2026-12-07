@@ -11,27 +11,59 @@ export interface ProtectedPaths {
   credentialPaths: readonly string[];
 }
 
+const isCaseInsensitivePlatform = (platform: NodeJS.Platform = process.platform): boolean =>
+  platform === "darwin" || platform === "win32";
+
+export function normalizePathForCompare(path: string, platform: NodeJS.Platform = process.platform): string {
+  const resolved = resolve(path);
+  return isCaseInsensitivePlatform(platform) ? resolved.toLowerCase() : resolved;
+}
+
+export function isPathWithin(root: string, target: string, platform: NodeJS.Platform = process.platform): boolean {
+  const normalizedRoot = normalizePathForCompare(root, platform);
+  const normalizedTarget = normalizePathForCompare(target, platform);
+  return normalizedTarget === normalizedRoot || normalizedTarget.startsWith(normalizedRoot.endsWith(sep) ? normalizedRoot : normalizedRoot + sep);
+}
+
+/** SBPL regexes ignore inline `(?i)`; expand ASCII letters to `[xX]` classes for case-insensitive matching. */
+export function caseInsensitiveSbplRegex(pattern: string): string {
+  let out = "";
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\" && i + 1 < pattern.length) {
+      out += ch + pattern[++i]!;
+      continue;
+    }
+    if (ch === "[" && !inClass) { inClass = true; out += ch; continue; }
+    if (ch === "]" && inClass) { inClass = false; out += ch; continue; }
+    if (!inClass && /[a-zA-Z]/.test(ch)) out += `[${ch.toLowerCase()}${ch.toUpperCase()}]`;
+    else out += ch;
+  }
+  return out;
+}
+
+const gitControlEntry = "(config($|[.]lock$|[.]worktree($|[.]lock$)|/)|commondir($|[.]lock$|/)|hooks($|/))";
+
 // The same expressions are consumed by JavaScript and the Seatbelt compiler.
 export const protectedNames = {
-  control: "(^|/)[.]git($|/(config($|[.]lock$|[.]worktree($|[.]lock$)|/)|worktrees/[^/]+/config[.]worktree($|[.]lock$)|hooks($|/)))|(^|/)Serika[.]command$",
-  modulesControl: "(^|/)[.]git/modules/(.*/)?(config($|[.]lock$|[.]worktree($|[.]lock$))|hooks($|/))",
+  control: `(^|/)[.]git($|/(${gitControlEntry}|worktrees/[^/]+/${gitControlEntry}))|(^|/)Serika[.]command$`,
+  modulesControl: `(^|/)[.]git/modules/(.*/)?${gitControlEntry}`,
   gitMetadataDirectories: "(^|/)[.]git/(modules|worktrees)($|/)",
   credential: "(^|/)([.]env($|[.])|[.](ssh|aws|gnupg)(/|$)|[.](netrc|npmrc|pypirc|git-credentials)($|/)|[.]docker/config[.]json($|/))",
 };
 
-const within = (root: string, path: string) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
-
 export function isProtectedPath(options: ProtectedPaths & { path: string; write: boolean }): boolean {
   const path = resolve(options.path);
-  if (new RegExp(protectedNames.credential).test(path) || options.credentialPaths.some(root => within(root, path))) return true;
-  return options.write && (new RegExp(protectedNames.control).test(path) ||
-    new RegExp(protectedNames.modulesControl).test(path) ||
-    [...options.controlPaths, ...options.credentialPaths].some(root => within(root, path) || within(path, root)));
+  if (new RegExp(protectedNames.credential, "i").test(path) || options.credentialPaths.some(root => isPathWithin(root, path))) return true;
+  return options.write && (new RegExp(protectedNames.control, "i").test(path) ||
+    new RegExp(protectedNames.modulesControl, "i").test(path) ||
+    [...options.controlPaths, ...options.credentialPaths].some(root => isPathWithin(root, path) || isPathWithin(path, root)));
 }
 
 export function protectedPathFilter(options: ProtectedPaths & { write: boolean }): string {
   const paths = options.write ? [...options.controlPaths, ...options.credentialPaths] : options.credentialPaths;
-  const regex = (pattern: string) => `(regex #${JSON.stringify(pattern)})`;
+  const regex = (pattern: string) => `(regex #${JSON.stringify(caseInsensitiveSbplRegex(pattern))})`;
   const controls = options.write ? `${regex(protectedNames.control)} ${regex(protectedNames.modulesControl)}` : "";
   return `(require-any ${paths.map(path => `(subpath ${JSON.stringify(path)})`).join(" ")} ${regex(protectedNames.credential)} ${controls})`;
 }
@@ -61,7 +93,7 @@ export function configuredProtectedPaths(options: {
   };
 }
 
-const gitControlPaths = (gitDirectory: string): string[] => ["config", "config.lock", "config.worktree", "config.worktree.lock", "hooks"].map(name => join(gitDirectory, name));
+const gitControlPaths = (gitDirectory: string): string[] => ["config", "config.lock", "config.worktree", "config.worktree.lock", "commondir", "commondir.lock", "hooks"].map(name => join(gitDirectory, name));
 
 /** Inspect only the target's ancestors and the Git controls they name. */
 export async function gitControlsForTarget(target: string): Promise<string[]> {

@@ -10,7 +10,7 @@ function record(value: unknown): Record<string, unknown> {
 /** Lists target metadata only. It never reads output, attaches or starts Herdr. */
 export class HerdrTargets {
   readonly #client: HerdrClient;
-  constructor(private readonly options: { env: NodeJS.ProcessEnv; cwd: string; authorizedDirectory: string | null }) {
+  constructor(private readonly options: { env: NodeJS.ProcessEnv; cwd: string; authorizedDirectory: string | null; authorizedDirectories?: readonly string[] | undefined }) {
     this.#client = new HerdrClient(options);
   }
   sessions(): Promise<HerdrSession[]> { return this.#client.sessions(); }

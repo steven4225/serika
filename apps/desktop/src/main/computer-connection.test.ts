@@ -90,3 +90,55 @@ it("uses the resident socket for connection setup, reload and driver-loss disabl
     const runs = await client.current.listRuns(); assert.equal(runs.ok, true); if (runs.ok) assert.equal(runs.runs.length, 0);
   } finally { client.detach(); await server.runtime.shutdown(); await server.close(); await f.cleanup(); }
 });
+
+it("rejects computer driver inside any authorized directory when multiple directories are authorized or projectDirectory is null", async () => {
+  const f = await fixture();
+  try {
+    const dir2 = join(f.root, "second-dir");
+    await mkdir(dir2);
+    const evilMarker = join(f.root, "driver-ran");
+    const evilDriver = join(dir2, "cua-driver");
+    await writeFile(evilDriver, `#!/bin/sh\necho ran > ${JSON.stringify(evilMarker)}\nexit 0\n`);
+    await chmod(evilDriver, 0o700);
+
+    const multi = new ComputerConnection({
+      configPath: f.configPath,
+      cwd: f.root,
+      env: { ...f.env, PATH: dir2 },
+      directory: null,
+      authorizedDirectories: [f.directory, dir2],
+      dataDirectory: join(f.home, "data"),
+    });
+    assert.deepEqual(await multi.find(), []);
+    await assert.rejects(multi.check(evilDriver), /授权目录之外/);
+    if (process.platform === "darwin") {
+      await assert.rejects(multi.check(join(f.root, "SECOND-DIR", "CUA-DRIVER")), /授权目录之外/);
+    }
+    await assert.rejects(readFile(evilMarker), { code: "ENOENT" });
+
+    // Also verify end-to-end DesktopRuntime wiring with two authorized directories (projectDirectory=null).
+    await writeFile(f.configPath, JSON.stringify({
+      version: 2,
+      projectDirectory: null,
+      authorizedDirectories: [
+        { path: f.directory, access: "readwrite" },
+        { path: dir2, access: "readwrite" },
+      ],
+      modules: { computer: { enabled: false } },
+    }));
+    const runtime = await DesktopRuntime.create({
+      applicationHome: join(f.root, "profile-multi"),
+      cwd: f.root,
+      env: { ...f.env, PATH: dir2, RUNLOOM_CONFIG: f.configPath },
+      modelAlias: "mock",
+      model: createDemoModel(),
+      send: () => {},
+    });
+    try {
+      assert.equal(runtime.info().projectDirectory, null);
+      assert.deepEqual(await runtime.findComputerDrivers(), []);
+      await assert.rejects(runtime.checkComputerConnection(evilDriver), /授权目录之外/);
+      await assert.rejects(readFile(evilMarker), { code: "ENOENT" });
+    } finally { await runtime.shutdown(); }
+  } finally { await f.cleanup(); }
+});

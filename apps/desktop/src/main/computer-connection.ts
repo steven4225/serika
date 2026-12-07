@@ -1,15 +1,15 @@
 import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { delimiter, isAbsolute, relative, resolve, sep } from "node:path";
-import { computerConfigSchema, discoverComputerApps } from "@serika/assistant";
+import { delimiter, isAbsolute, resolve } from "node:path";
+import { computerConfigSchema, discoverComputerApps, isPathWithin } from "@serika/assistant";
 import type { ComputerConnectionInput, ComputerConnectionView } from "../shared/ui-contract.js";
 import { updateDesktopConfig } from "./module-settings.js";
 
 const fingerprint = (text: string) => createHash("sha256").update(text).digest("hex");
 
 export class ComputerConnection {
-  constructor(private readonly options: { configPath: string; cwd: string; env: NodeJS.ProcessEnv; directory: string | null; dataDirectory: string }) {}
+  constructor(private readonly options: { configPath: string; cwd: string; env: NodeJS.ProcessEnv; directory: string | null; authorizedDirectories?: readonly string[] | undefined; dataDirectory: string }) {}
   async view(): Promise<ComputerConnectionView> {
     let view!: ComputerConnectionView;
     await updateDesktopConfig(this.options.configPath, this.options.cwd, async text => {
@@ -28,9 +28,18 @@ export class ComputerConnection {
       await access(executable, constants.X_OK);
       if (!(await stat(executable)).isFile()) throw new Error();
     } catch { throw new Error("驱动程序不存在或不可执行"); }
-    if (this.options.directory !== null) {
-      const child = relative(await realpath(this.options.directory), executable);
-      if (!child || child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child)) throw new Error("驱动必须位于授权目录之外");
+    const roots = [
+      ...(this.options.directory !== null ? [this.options.directory] : []),
+      ...(this.options.authorizedDirectories ?? []),
+    ];
+    for (const root of roots) {
+      const resolvedRoot = await realpath(root).catch(error => {
+        if (error instanceof Error && "code" in error && ["ENOENT", "ENOTDIR"].includes(String(error.code))) return resolve(root);
+        throw error;
+      });
+      if (isPathWithin(resolvedRoot, executable) || isPathWithin(resolvedRoot, path)) {
+        throw new Error("驱动必须位于授权目录之外");
+      }
     }
     return executable;
   }

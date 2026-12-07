@@ -96,3 +96,48 @@ it("changes the target through the resident socket and publishes reload state wi
     assert.equal(client.info().terminalTarget, undefined);
   } finally { client.detach(); await server.runtime.shutdown(); await server.close(); await f.cleanup(); }
 });
+
+it("rejects herdr binary inside any authorized directory through HerdrTargets and DesktopRuntime", async () => {
+  const f = await fixture();
+  try {
+    const dir2 = join(f.root, "second-dir");
+    await mkdir(dir2);
+    const evilMarker = join(f.root, "herdr-ran");
+    const evilHerdr = join(dir2, "herdr");
+    await writeFile(evilHerdr, `#!/bin/sh\necho ran > ${JSON.stringify(evilMarker)}\nexit 0\n`);
+    await chmod(evilHerdr, 0o700);
+
+    const targets = new HerdrTargets({
+      env: { HOME: f.home, PATH: process.platform === "darwin" ? join(f.root, "SECOND-DIR") : dir2 },
+      cwd: f.root,
+      authorizedDirectory: f.directory,
+      authorizedDirectories: [f.directory, dir2],
+    });
+    await assert.rejects(targets.sessions(), /授权目录之外/);
+    await assert.rejects(readFile(evilMarker), { code: "ENOENT" });
+
+    // End-to-end DesktopRuntime wiring with two authorized directories and projectDirectory=null.
+    await writeFile(f.configPath, JSON.stringify({
+      version: 2,
+      projectDirectory: null,
+      authorizedDirectories: [
+        { path: f.directory, access: "readwrite" },
+        { path: dir2, access: "readwrite" },
+      ],
+      modules: {},
+    }));
+    const runtime = await DesktopRuntime.create({
+      applicationHome: join(f.root, "profile-multi"),
+      cwd: f.root,
+      env: { HOME: f.home, PATH: dir2, RUNLOOM_CONFIG: f.configPath },
+      modelAlias: "mock",
+      model: createDemoModel(),
+      send: () => {},
+    });
+    try {
+      assert.equal(runtime.info().projectDirectory, null);
+      await assert.rejects(runtime.listHerdrSessions(), /授权目录之外/);
+      await assert.rejects(readFile(evilMarker), { code: "ENOENT" });
+    } finally { await runtime.shutdown(); }
+  } finally { await f.cleanup(); }
+});
