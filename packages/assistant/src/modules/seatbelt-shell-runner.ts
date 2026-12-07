@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { constants, readFileSync } from "node:fs";
 import { z } from "zod";
 import { access, lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
-import { homedir, tmpdir, userInfo } from "node:os";
+import { homedir, release, tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { isPathWithin, normalizePathForCompare, serikaCodeRoot } from "../protected-paths.js";
@@ -14,13 +14,6 @@ import type { ShellExecInput, ShellExecOptions, ShellExecResult } from "./shell-
 
 export interface SeatbeltShellScope { home: string; directories: DirectoryAccess; configPath?: string; protectedPaths: readonly string[] }
 
-const SANDBOX_EXEC_PATH = "/usr/bin/sandbox-exec";
-export function isSeatbeltSupportedPlatform(
-  platform: NodeJS.Platform = process.platform,
-  arch: string = process.arch,
-): boolean {
-  return platform === "darwin" && arch === "arm64";
-}
 const unavailable = (): ShellExecResult => ({ ok: false, error: { code: "SANDBOX_UNAVAILABLE", message: "Seatbelt unavailable or directory/runtime outside the approved policy. No host fallback." } });
 const unknown = () => new AgentError({ code: "TOOL_OUTCOME_UNKNOWN", phase: "tool", retryable: false, message: "Seatbelt process group settlement is unknown. Inspect effects before any new invocation." });
 
@@ -35,8 +28,8 @@ export class SeatbeltShellRunner {
   readonly #pending = new Set<Promise<ShellExecResult>>();
   readonly #runtime: Promise<SeatbeltRuntime | null>;
   constructor(readonly scope: SeatbeltShellScope) {
-    this.#runtime = isSeatbeltSupportedPlatform()
-      ? access(SANDBOX_EXEC_PATH, constants.X_OK).then(() => {
+    this.#runtime = process.platform === "darwin" && process.arch === "arm64" && release() === "27.0.0"
+      ? Promise.resolve().then(() => {
         const nodeExecutable = process.versions.electron
           ? z.object({ nodeExecutable: z.string() }).parse(JSON.parse(readFileSync(new URL("../node-runtime.json", import.meta.url), "utf8"))).nodeExecutable : process.execPath;
         return resolveSeatbeltRuntime({ ...scope, nodeExecutable, protectedPaths: [...scope.protectedPaths, serikaCodeRoot] });
@@ -61,8 +54,8 @@ async function executeSeatbeltShellCommand(options: {
   if (signal.aborted) return { ok: true, exitCode: null, termination: "signalled", signal: null, cancelled: true, timedOut: false, output: "", truncated: false };
   let directory: string, cwd: string, directories: readonly DirectoryAuthorization[];
   try {
-    if (!isSeatbeltSupportedPlatform()) return unavailable();
-    await access(SANDBOX_EXEC_PATH, constants.X_OK);
+    if (process.platform !== "darwin" || process.arch !== "arm64" || release() !== "27.0.0") return unavailable();
+    await access("/usr/bin/sandbox-exec", constants.X_OK);
     const runtime = await options.runtime;
     if (!runtime) return unavailable();
     const selected = await scope.directories.resolve({ path: input.cwd ?? ".", directory: input.directory ?? options.directory, write: false });

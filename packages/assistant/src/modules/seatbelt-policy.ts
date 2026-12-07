@@ -1,4 +1,4 @@
-import { caseInsensitiveSbplRegex, isPathWithin, normalizePathForCompare, protectedNames, protectedPathFilter } from "../protected-paths.js";
+import { caseInsensitiveSbplRegex, protectedNames, protectedPathFilter } from "../protected-paths.js";
 import type { DirectoryAuthorization } from "../directory-access.js";
 import { dirname } from "node:path";
 
@@ -23,7 +23,7 @@ export function seatbeltPolicy(options: { directories: readonly DirectoryAuthori
     for (let p = dirname(root); p !== "/"; p = dirname(p)) protectedParents.add(p);
   // Renaming an ancestor must not replace a protected runtime or trusted file.
   const writableRoots = directories.filter(item => item.access === "readwrite").map(item => {
-    const children = directories.filter(child => normalizePathForCompare(child.path) !== normalizePathForCompare(item.path) && isPathWithin(item.path, child.path));
+    const children = directories.filter(child => child.path !== item.path && (item.path === "/" ? child.path.startsWith("/") : child.path.startsWith(item.path + "/")));
     return `(require-all (subpath ${JSON.stringify(item.path)})${children.length ? ` (require-not (require-any ${pathFilter("subpath", children.map(child => child.path))}))` : ""})`;
   });
   const writable = `(require-all (require-any ${writableRoots.join(" ")} (subpath ${JSON.stringify(temp)})) (require-not ${deniedWrite}) (require-not (require-any ${pathFilter("subpath", runtimeRoots)} ${pathFilter("literal", [options.runtime.node, options.runtime.git, ...protectedParents])})))`;

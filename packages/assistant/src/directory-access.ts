@@ -1,4 +1,4 @@
-import { configuredProtectedPaths, isPathWithin, isProtectedPath, gitControlsForTarget, normalizePathForCompare } from "./protected-paths.js";
+import { configuredProtectedPaths, isPathWithin, isProtectedPath, gitControlsForTarget } from "./protected-paths.js";
 import { realpathSync } from "node:fs";
 import type { AssistantAssembly } from "./assembly.js";
 import { resolveTuiModuleConfig, type ResolvedTuiModuleConfig } from "./tui-module-config.js";
@@ -20,6 +20,7 @@ export type DirectoryAccessResult =
 
 export interface DirectoryAccessRequest { path: string; directory?: string | undefined; write: boolean }
 
+const within = (root: string, path: string): boolean => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
 const deny = (code: DirectoryAccessCode, message: string): DirectoryAccessResult => ({ ok: false, code, message });
 const fsCode = (error: unknown): unknown => typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
 
@@ -72,8 +73,10 @@ export class DirectoryAccess {
     let base: string | undefined;
     if (request.directory !== undefined) {
       if (!isAbsolute(request.directory)) return deny("INVALID_PATH", "Select an absolute authorized directory");
-      const selectedDirectory = resolve(request.directory);
-      base = declarations.some(item => isPathWithin(item.path, selectedDirectory)) ? selectedDirectory : undefined;
+      const inspectedDirectory = await inspectPath(request.directory);
+      if (inspectedDirectory.blocked) return deny(inspectedDirectory.blocked, "Symbolic links and multiply linked files are not allowed");
+      const selectedDirectory = inspectedDirectory.path;
+      base = declarations.some(item => within(item.path, selectedDirectory)) ? selectedDirectory : undefined;
       if (base === undefined) return deny("PATH_OUTSIDE_WORKSPACE", "Selected directory is not authorized");
     }
     if (!isAbsolute(request.path) && base === undefined) {
@@ -88,7 +91,7 @@ export class DirectoryAccess {
     const inspected = await inspectPath(requested);
     if (inspected.blocked) return deny(inspected.blocked, "Symbolic links and multiply linked files are not allowed");
     const target = inspected.path;
-    const selected = declarations.filter(item => isPathWithin(item.path, target)).sort((a, b) => normalizePathForCompare(b.path).length - normalizePathForCompare(a.path).length)[0];
+    const selected = declarations.filter(item => within(item.path, target)).sort((a, b) => b.path.length - a.path.length)[0];
     if (selected === undefined) return deny("PATH_OUTSIDE_WORKSPACE", "Path is outside authorized directories");
     const gitControls = request.write ? await gitControlsForTarget(target) : [];
     if (isProtectedPath({ path: target, write: request.write, controlPaths: [...this.options.protectedPaths, ...gitControls], credentialPaths: [...(this.options.credentialPaths ?? [])] })) {

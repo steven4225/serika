@@ -9,7 +9,7 @@ import { configuredDirectoryAccess, DirectoryAccess, type DirectoryAuthorization
 import { resolveTuiModuleConfig } from "./tui-module-config.js";
 import { createReadFileModule } from "./modules/read-file-module.js";
 import { createModuleHost } from "./module-host.js";
-import { isSeatbeltSupportedPlatform, SeatbeltShellRunner } from "./modules/seatbelt-shell-runner.js";
+import { SeatbeltShellRunner } from "./modules/seatbelt-shell-runner.js";
 
 for (const source of ["direct", "configured"] as const) {
   it(`rejects an ancestor redirect of a ${source} canonical directory grant, including config reopen`, async () => {
@@ -328,10 +328,6 @@ it("blocks case-variant credential/control/read-only bypasses and git commondir 
 });
 
 it("real sandbox-exec enforces case-insensitive protection, nested read-only paths, and git commondir", { skip: process.platform !== "darwin" }, async () => {
-  assert.equal(isSeatbeltSupportedPlatform("darwin", "arm64"), true);
-  assert.equal(isSeatbeltSupportedPlatform("linux", "arm64"), false);
-  assert.equal(isSeatbeltSupportedPlatform("darwin", "x64"), false);
-
   const root = await realpath(await mkdtemp(join(tmpdir(), "serika-seatbelt-hardening-")));
   const a = join(root, "a"), ro = join(a, "read"), h = join(a, "H");
   const wt = join(a, ".git/worktrees/wt1"), mod = join(a, ".git/modules/sub");
@@ -395,4 +391,60 @@ it("real sandbox-exec enforces case-insensitive protection, nested read-only pat
       await assert.rejects(readFile(join(a, absent)), { code: "ENOENT" }, absent);
     }
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it("does not conflate distinct case-differing directories on a Case-sensitive APFS volume", { skip: process.platform !== "darwin" }, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "serika-cs-apfs-")));
+  const mountPoint = join(root, "mnt");
+  const dmg = join(root, "cs.dmg");
+  let attached = false;
+  try {
+    await mkdir(mountPoint);
+    execFileSync("/usr/bin/hdiutil", ["create", "-size", "8m", "-fs", "Case-sensitive APFS", "-volname", "SerikaCSTest", "-ov", dmg], { stdio: "ignore" });
+    execFileSync("/usr/bin/hdiutil", ["attach", "-nobrowse", "-mountpoint", mountPoint, dmg], { stdio: "ignore" });
+    attached = true;
+
+    const vol = await realpath(mountPoint);
+    const appLower = join(vol, "app"), appUpper = join(vol, "APP");
+    const roLower = join(appLower, "read"), rwUpper = join(appLower, "READ");
+    for (const dir of [roLower, rwUpper, appUpper]) await mkdir(dir, { recursive: true });
+    await writeFile(join(appLower, "ok.txt"), "allowed");
+    await writeFile(join(appUpper, "secret.txt"), "unauthorized-secret");
+
+    const access = new DirectoryAccess({
+      load: async () => [{ path: appLower, access: "readwrite" }, { path: roLower, access: "read" }],
+      protectedPaths: [],
+    });
+    const host = createModuleHost([createReadFileModule(access)], { notify() {} });
+    const call = async (name: string, path: string, directory?: string) => {
+      const registered = host.tools.find(item => item.metadata.name === name)!;
+      const result = await registered.tool.execute!(
+        { path, ...(directory ? { directory } : {}), content: "written" },
+        { toolCallId: "cs-apfs", messages: [], context: {} },
+      );
+      assert.ok(result && typeof result === "object" && "ok" in result);
+      if (result.ok) return "ok";
+      assert.ok("error" in result && result.error && typeof result.error === "object" && "code" in result.error);
+      return result.error.code;
+    };
+
+    // Distinct unauthorized sibling directory APP must never match authorized app.
+    assert.equal(await call("read_file", join(appUpper, "secret.txt")), "PATH_OUTSIDE_WORKSPACE");
+    assert.equal(await call("write_file", join(appUpper, "pwned.txt")), "PATH_OUTSIDE_WORKSPACE");
+    assert.equal(await call("read_file", "secret.txt", appUpper), "PATH_OUTSIDE_WORKSPACE");
+    await assert.rejects(readFile(join(appUpper, "pwned.txt")), { code: "ENOENT" });
+    assert.equal(await readFile(join(appUpper, "secret.txt"), "utf8"), "unauthorized-secret");
+
+    // Authorized directory app works, read stays read-only, and distinct READ under app follows app's readwrite grant.
+    assert.equal(await call("read_file", join(appLower, "ok.txt")), "ok");
+    assert.equal(await call("write_file", join(roLower, "denied.txt")), "READ_ONLY_DIRECTORY");
+    await assert.rejects(readFile(join(roLower, "denied.txt")), { code: "ENOENT" });
+    assert.equal(await call("write_file", join(rwUpper, "allowed.txt")), "ok");
+    assert.equal(await readFile(join(rwUpper, "allowed.txt"), "utf8"), "written");
+  } finally {
+    if (attached) {
+      try { execFileSync("/usr/bin/hdiutil", ["detach", mountPoint, "-force"], { stdio: "ignore" }); } catch {}
+    }
+    await rm(root, { recursive: true, force: true });
+  }
 });

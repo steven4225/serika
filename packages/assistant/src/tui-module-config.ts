@@ -10,7 +10,7 @@ import {
 } from "node:path";
 import { z } from "zod";
 import type { DirectoryAuthorization } from "./directory-access.js";
-import { isPathWithin, normalizePathForCompare } from "./protected-paths.js";
+import { isPathWithin } from "./protected-paths.js";
 import { resolveConfiguredTodoistTimeZone, resolveShorthandTodoistTimeZone, todoistModuleConfigSchema } from "./modules/todoist-module.js";
 import { MODEL_PROVIDERS, MODEL_THINKING_MODES, type ModelsConfig } from "./model-config.js";
 import { validModelPrice, type ModelPrice } from "./model-usage.js";
@@ -604,7 +604,7 @@ async function resolveConfiguredMode(
     if (canonical !== item.path) throw new Error("授权目录不是实际目录的绝对路径，或目录位置已变化，请重新选择目录");
     return item;
   }));
-  if (new Set(authorizedDirectories.map(item => normalizePathForCompare(item.path))).size !== authorizedDirectories.length) throw new Error("Duplicate authorized directory");
+  if (new Set(authorizedDirectories.map(item => item.path)).size !== authorizedDirectories.length) throw new Error("Duplicate authorized directory");
   const requestedProjectDirectory = config.projectDirectory === null ? undefined : config.projectDirectory ?? (authorizedDirectories.length === 1 ? authorizedDirectories[0]!.path : undefined);
   if (config.authorizedDirectories === undefined) assertWorkspaceRequirement(enabled, requestedProjectDirectory,
     "TUI config requires projectDirectory when read-file, memory, checkpoint, task, or shell is enabled", args.dataDirectory);
