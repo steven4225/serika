@@ -73,7 +73,9 @@ export class DirectoryAccess {
     let base: string | undefined;
     if (request.directory !== undefined) {
       if (!isAbsolute(request.directory)) return deny("INVALID_PATH", "Select an absolute authorized directory");
-      const inspectedDirectory = await inspectPath(request.directory);
+      const requestedDirectory = resolve(request.directory);
+      if (!declarations.some(item => isPathWithin(item.path, requestedDirectory))) return deny("PATH_OUTSIDE_WORKSPACE", "Selected directory is not authorized");
+      const inspectedDirectory = await inspectPath(requestedDirectory);
       if (inspectedDirectory.blocked) return deny(inspectedDirectory.blocked, "Symbolic links and multiply linked files are not allowed");
       const selectedDirectory = inspectedDirectory.path;
       base = declarations.some(item => within(item.path, selectedDirectory)) ? selectedDirectory : undefined;

@@ -292,6 +292,11 @@ it("blocks case-variant credential/control/read-only bypasses and git commondir 
       await assert.rejects(readFile(join(ro, "x.txt")), { code: "ENOENT" });
     }
 
+    // Explicitly out-of-workspace symlink passed as request.directory must fail with PATH_OUTSIDE_WORKSPACE before inspecting disk.
+    const outsideLink = join(root, "outside-dir-link");
+    await symlink(a, outsideLink, "dir");
+    assert.equal(await call("read_file", "note.txt", outsideLink), "PATH_OUTSIDE_WORKSPACE");
+
     // .git/commondir and worktree/submodule control writes must be rejected.
     const gitControlWrites = [
       ".git/commondir", ".git/COMMONDIR", ".git/commondir.lock",
