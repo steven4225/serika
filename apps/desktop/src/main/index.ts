@@ -8,7 +8,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { userDataPathFromEnv } from "./user-data-path.js";
 import { app, BrowserWindow, ipcMain as rawIpcMain, Notification, shell, dialog } from "electron";
 import { rendererUrlArgument } from "../shared/renderer-origin.js";
-import { createTrustedIpcMain, installWindowNavigationGuards, resolveAllowedRendererTarget, type AllowedRendererTarget } from "./renderer-security.js";
+import { createTrustedIpcMain, installWindowNavigationGuards, isDevRendererServerAllowed, resolveAllowedRendererTarget, type AllowedRendererTarget } from "./renderer-security.js";
 import { createDemoModel, readTuiModuleConfig, resolveAssistantModel } from "@serika/assistant";
 import { isDesktopTestMock } from "./desktop-config.js";
 import { IPC, type MainToRenderer } from "../shared/ui-contract.js";
@@ -135,6 +135,11 @@ async function main(): Promise<void> {
   let quitting = false;
   let shuttingDown = false;
   const rendererTarget = resolveAllowedRendererTarget({
+    allowDevServerUrl: isDevRendererServerAllowed({
+      isViteDevBuild: import.meta.env.DEV,
+      isPackaged: app.isPackaged,
+      env: process.env,
+    }),
     envRendererUrl: process.env["ELECTRON_RENDERER_URL"],
     rendererHtmlPath: join(here, "../renderer/index.html"),
   });

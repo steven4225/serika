@@ -26,12 +26,20 @@ test("daily launcher selects a real model without copying credentials", async ()
   try {
     const file = join(root, "trusted.env");
     await writeFile(file, "COMMAND_CODE_API_KEY=test-only-key\nDEEPSEEK_API_KEY=other-test-key\n");
-    const inherited = { RUNLOOM_ENV_FILE: file, ELECTRON_RUN_AS_NODE: "1" };
+    const inherited = {
+      RUNLOOM_ENV_FILE: file,
+      ELECTRON_RUN_AS_NODE: "1",
+      ELECTRON_RENDERER_URL: "http://localhost:5173",
+      NODE_ENV_ELECTRON_VITE: "development",
+    };
     const env = await dailyEnvironment(root, inherited);
     assert.equal(env.RUNLOOM_MODEL, "command-code");
     assert.equal(env.COMMAND_CODE_API_KEY, undefined);
     assert.equal(env.ELECTRON_RUN_AS_NODE, undefined);
+    assert.equal(env.ELECTRON_RENDERER_URL, undefined);
+    assert.equal(env.NODE_ENV_ELECTRON_VITE, undefined);
     assert.equal(inherited.ELECTRON_RUN_AS_NODE, "1");
+    assert.equal(inherited.ELECTRON_RENDERER_URL, "http://localhost:5173");
     assert.equal((await dailyEnvironment(root, { RUNLOOM_ENV_FILE: file, RUNLOOM_MODEL: "deepseek" })).RUNLOOM_MODEL, "deepseek");
     await writeFile(file, "RUNLOOM_MODEL=deepseek\nDEEPSEEK_API_KEY=test-only-key\n");
     assert.equal((await dailyEnvironment(root, { RUNLOOM_ENV_FILE: file })).RUNLOOM_MODEL, "deepseek");

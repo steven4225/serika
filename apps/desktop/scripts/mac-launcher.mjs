@@ -72,7 +72,7 @@ export async function prepareMacLauncher(desktop, electronBinary, run = execFile
   await writeFile(join(appDirectory, "index.cjs"),
     `process.chdir(${JSON.stringify(desktop)});\n` +
     `import(${JSON.stringify(pathToFileURL(join(desktop, "scripts/daily-environment.mjs")).href)})\n` +
-    `.then(async ({ dailyEnvironment }) => { Object.assign(process.env, await dailyEnvironment(${JSON.stringify(desktop)})); return import(${JSON.stringify(pathToFileURL(join(desktop, "out/main/index.js")).href)}); })\n` +
+    `.then(async ({ dailyEnvironment }) => { const nextEnv = await dailyEnvironment(${JSON.stringify(desktop)}); delete process.env.ELECTRON_RUN_AS_NODE; delete process.env.ELECTRON_RENDERER_URL; delete process.env.NODE_ENV_ELECTRON_VITE; Object.assign(process.env, nextEnv); return import(${JSON.stringify(pathToFileURL(join(desktop, "out/main/index.js")).href)}); })\n` +
     `.catch(() => { const {app, dialog} = require('electron'); app.whenReady().then(() => { dialog.showErrorBox('Serika 启动失败', '请检查本地仓库构建和日用模型配置，或从终端运行 pnpm daily 查看错误。'); app.quit(); }); });\n`);
   // Changing a bundle invalidates Electron's signature. Ad-hoc signing is for
   // this machine only; it is not Developer ID signing or notarization.

@@ -15,6 +15,7 @@ import { registerForwardedIpc } from "./ipc-forwards.js";
 import {
   createTrustedIpcMain,
   installWindowNavigationGuards,
+  isDevRendererServerAllowed,
   resolveAllowedRendererTarget,
   type IpcSenderEventLike,
   type NavigationEventLike,
@@ -69,6 +70,7 @@ function topFrame(url: string, overrides: Partial<SenderFrameLike> = {}): Sender
 describe("renderer navigation, preload exposure, and IPC senderFrame guards", () => {
   it("blocks external, cross-origin, local-file, blob, and webview navigations in dev mode while allowing same-origin URLs", () => {
     const target = resolveAllowedRendererTarget({
+      allowDevServerUrl: true,
       envRendererUrl: "http://localhost:5173",
       rendererHtmlPath: "/unused/out/renderer/index.html",
     });
@@ -118,7 +120,8 @@ describe("renderer navigation, preload exposure, and IPC senderFrame guards", ()
       await symlink(join(root, "real-out"), symlinkedOut, "dir");
 
       const target = resolveAllowedRendererTarget({
-        envRendererUrl: undefined,
+        allowDevServerUrl: false,
+        envRendererUrl: "https://evil.example/hijack",
         rendererHtmlPath: join(symlinkedOut, "renderer", "index.html"),
       });
       assert.equal(target.kind, "file");
@@ -155,8 +158,67 @@ describe("renderer navigation, preload exposure, and IPC senderFrame guards", ()
     }
   });
 
-  it("rejects unsafe ELECTRON_RENDERER_URL configurations at startup", () => {
+  it("ignores ELECTRON_RENDERER_URL outside electron-vite dev mode and rejects non-loopback or unsafe dev URLs", () => {
+    assert.equal(
+      isDevRendererServerAllowed({
+        isViteDevBuild: true,
+        isPackaged: false,
+        env: { NODE_ENV_ELECTRON_VITE: "development" },
+      }),
+      true,
+    );
+    assert.equal(
+      isDevRendererServerAllowed({
+        isViteDevBuild: false,
+        isPackaged: false,
+        env: { NODE_ENV_ELECTRON_VITE: "development" },
+      }),
+      false,
+    );
+    assert.equal(
+      isDevRendererServerAllowed({
+        isViteDevBuild: true,
+        isPackaged: true,
+        env: { NODE_ENV_ELECTRON_VITE: "development" },
+      }),
+      false,
+    );
+    assert.equal(
+      isDevRendererServerAllowed({
+        isViteDevBuild: true,
+        isPackaged: false,
+        env: {},
+      }),
+      false,
+    );
+
+    const dailyTarget = resolveAllowedRendererTarget({
+      allowDevServerUrl: false,
+      envRendererUrl: "http://localhost:5173/",
+      rendererHtmlPath: "/app/out/renderer/index.html",
+    });
+    assert.equal(dailyTarget.kind, "file");
+    assert.equal(dailyTarget.allowedUrl, "file:///app/out/renderer/index.html");
+
+    for (const validLoopback of [
+      "http://localhost:5173",
+      "http://127.0.0.1:5173",
+      "http://[::1]:5173",
+    ]) {
+      assert.equal(
+        resolveAllowedRendererTarget({
+          allowDevServerUrl: true,
+          envRendererUrl: validLoopback,
+          rendererHtmlPath: "/app/out/renderer/index.html",
+        }).kind,
+        "url",
+        validLoopback,
+      );
+    }
+
     for (const invalid of [
+      "https://evil.example/app",
+      "http://192.168.1.10:5173",
       "file:///tmp/index.html",
       "javascript:alert(1)",
       "data:text/html,hi",
@@ -164,7 +226,11 @@ describe("renderer navigation, preload exposure, and IPC senderFrame guards", ()
       "://broken",
     ]) {
       assert.throws(
-        () => resolveAllowedRendererTarget({ envRendererUrl: invalid, rendererHtmlPath: "/app/out/renderer/index.html" }),
+        () => resolveAllowedRendererTarget({
+          allowDevServerUrl: true,
+          envRendererUrl: invalid,
+          rendererHtmlPath: "/app/out/renderer/index.html",
+        }),
         /ELECTRON_RENDERER_URL/,
         invalid,
       );

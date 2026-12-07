@@ -36,11 +36,24 @@ export interface TrustedIpcOptions {
   readonly expectedSender?: unknown;
 }
 
+function isLoopbackDevHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
+}
+
+export function isDevRendererServerAllowed(options: {
+  isViteDevBuild: boolean;
+  isPackaged: boolean;
+  env: NodeJS.ProcessEnv;
+}): boolean {
+  return options.isViteDevBuild && !options.isPackaged && options.env["NODE_ENV_ELECTRON_VITE"] === "development";
+}
+
 export function resolveAllowedRendererTarget(options: {
+  allowDevServerUrl: boolean;
   envRendererUrl: string | undefined;
   rendererHtmlPath: string;
 }): AllowedRendererTarget {
-  const configured = options.envRendererUrl?.trim();
+  const configured = options.allowDevServerUrl ? options.envRendererUrl?.trim() : undefined;
   if (configured) {
     let parsed: URL;
     try {
@@ -48,8 +61,14 @@ export function resolveAllowedRendererTarget(options: {
     } catch {
       throw new Error("ELECTRON_RENDERER_URL 不是合法的 URL");
     }
-    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.host || parsed.username || parsed.password) {
-      throw new Error("ELECTRON_RENDERER_URL 仅支持无凭据的 http(s) 地址");
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !parsed.host ||
+      !isLoopbackDevHost(parsed.hostname) ||
+      parsed.username ||
+      parsed.password
+    ) {
+      throw new Error("ELECTRON_RENDERER_URL 仅支持本机回环的无凭据 http(s) 地址");
     }
     return { kind: "url", url: configured, allowedUrl: parsed.href };
   }
