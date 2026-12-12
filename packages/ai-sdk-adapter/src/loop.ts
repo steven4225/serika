@@ -381,31 +381,34 @@ export class AiSdkAgentLoop implements AgentLoop {
         // The persisted start barrier is not the external dispatch boundary.
         // A steer accepted while append() awaited still proves zero invocation.
         if (await superseded(call)) continue;
+        throwIfAborted(signal);
 
         const metadata = this.#tools.metadata(call.toolName);
         const timeoutMs = metadata?.timeoutMs ?? definition.limits.stepTimeoutMs;
         const deadline = invocationDeadline(timeoutMs);
         const toolSignal = AbortSignal.any([signal, deadline.signal]);
+        let dispatched = false;
         let completed: { output: unknown } | undefined;
         try {
           if (!registered.execute) throw new Error("Registered tool has no execute function");
-          const output = await awaitWithSignal(() => registered.execute!(call.input, {
-            toolCallId: call.toolCallId, messages: modelMessages, abortSignal: toolSignal, context: input.context ?? {},
-          }), toolSignal);
+          const output = await awaitWithSignal(() => {
+            dispatched = true;
+            return registered.execute!(call.input, {
+              toolCallId: call.toolCallId, messages: modelMessages, abortSignal: toolSignal, context: input.context ?? {},
+            });
+          }, toolSignal);
           if (isAsyncIterable(output)) throw new Error("Streaming tool output is not supported");
-          assistantParts.push({ type: "dynamic-tool", toolName: call.toolName, toolCallId: call.toolCallId,
-            state: "output-available", input: call.input, output,
-            ...(call.providerMetadata ? { callProviderMetadata: call.providerMetadata } : {}) });
-          await input.emit("tool.call.completed", { toolCallId: call.toolCallId, toolName: call.toolName, output });
           completed = { output };
         } catch (error) {
-          if (signal.aborted) throw abortReason(signal);
+          if (signal.aborted && (!dispatched || metadata?.idempotent)) throw abortReason(signal);
           if (error instanceof AgentError && error.data.code === "CONTEXT_PREPARE_FAILED") throw error;
           const timedOut = deadline.signal.aborted;
           if (!metadata?.idempotent) {
-            // Never disguise an unconfirmed side effect as an ordinary failure.
+            // Never disguise an unconfirmed side effect as an ordinary failure, cancellation, or timeout.
             const unknown = toolOutcomeUnknown(call.toolName,
-              timedOut ? `execution timed out after ${timeoutMs}ms` : "execution failed before a result was confirmed", error);
+              timedOut ? `execution timed out after ${timeoutMs}ms`
+                : signal.aborted ? "execution was interrupted before a result was confirmed"
+                : "execution failed before a result was confirmed", error);
             await failCall(call, unknown);
             messages.push({ id: input.generateId(), role: "assistant", parts: assistantParts });
             return { text: stepText, messages, steps, usage: totalUsage, stopReason: "failed" as const, error: unknown.data };
@@ -414,6 +417,12 @@ export class AiSdkAgentLoop implements AgentLoop {
             timedOut ? `Tool execution timed out after ${timeoutMs}ms: ${call.toolName}` : `Tool execution failed: ${call.toolName}`, error));
         } finally {
           deadline.dispose();
+        }
+        if (completed) {
+          assistantParts.push({ type: "dynamic-tool", toolName: call.toolName, toolCallId: call.toolCallId,
+            state: "output-available", input: call.input, output: completed.output,
+            ...(call.providerMetadata ? { callProviderMetadata: call.providerMetadata } : {}) });
+          await input.emit("tool.call.completed", { toolCallId: call.toolCallId, toolName: call.toolName, output: completed.output });
         }
         throwIfAborted(signal);
         if (completed && input.afterToolCall) {

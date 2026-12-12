@@ -122,8 +122,8 @@ process.stdin.on('end', () => {
         const action = run?.tools.find(tool => tool.toolName === "computer_action");
         const expected = dispatched ? "unknown" : mode === "deny" ? "failed" : "not_started";
         assert.equal(action?.status, expected);
-        assert.equal(run?.status, mode === "deny" ? "completed" : mode === "disconnect" ? "failed" : "cancelled");
-        if (mode === "disconnect") {
+        assert.equal(run?.status, mode === "deny" ? "completed" : dispatched ? "failed" : "cancelled");
+        if (dispatched) {
           assert.equal(controller.getSnapshot().lastPrimaryResult?.error?.code, "TOOL_OUTCOME_UNKNOWN");
           assert.equal(controller.getSnapshot().toolActivity.find(tool => tool.toolName === "computer_action")?.outcomeUnknown, true);
         }
