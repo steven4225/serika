@@ -206,6 +206,7 @@ export interface RuntimeApp {
   dataPaths?: AssistantDataPaths;
   moduleConfig: ResolvedTuiModuleConfig | undefined;
   getCapabilities?(): CapabilityStatus;
+  toolMetadata?: (toolName: string) => { readonly risk?: string; readonly idempotent?: boolean } | undefined;
   toolConfirmation: ToolConfirmation | undefined;
   commands: ReadonlyMap<string, TuiCommand> | undefined;
   getContextDiagnostics(): Promise<ContextResult<ContextDiagnostics>>;
@@ -356,7 +357,9 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
   const executionRecords = createExecutionRecordStore(directory);
   const recipes = tuiMode && shellEnabled && projectDirectory ? new RecipeStore(projectDirectory, dataPaths!.recipes) : undefined;
   let usageEnabled = false;
-  const workTasks = workspaceRoot === undefined || taskDocument === undefined ? undefined : createWorkTaskStore(taskDocument, { workspace: workspaceRoot, executionRecords });
+  let toolRegistry: ToolRegistry | undefined;
+  const toolMetadata = (name: string) => toolRegistry?.metadata(name);
+  const workTasks = workspaceRoot === undefined || taskDocument === undefined ? undefined : createWorkTaskStore(taskDocument, { workspace: workspaceRoot, executionRecords, toolMetadata });
   const executionRecordAdapter = createExecutionRecordAdapter(store, executionRecords, workTasks, agentId => {
     const skill = externalSkills.find(skill => skill.agentId === agentId);
     return agentId === AUTO_CONSOLIDATION_AGENT_ID || skill?.kind === "memory-consolidate" ? "consolidation" : skill || agentId === DREAMING_AGENT_ID ? "skill" : "primary";
@@ -760,6 +763,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
     if (tuiMode) registeredTools.push(statusRegistration);
     commands?.set("capabilities", { name: "capabilities", execute: () => { output.write(`${formatCapabilityStatus(getCapabilities())}\n`); } });
     const tools = new ToolRegistry(registeredTools);
+    toolRegistry = tools;
     const primaryToolNames = registeredTools.map(({ metadata }) => metadata.name);
     const primaryToolContext = tuiMode && moduleConfig?.contextCompaction.enabled
       ? await modelToolContext(tools.definitions(primaryToolNames)) : [];
@@ -1019,7 +1023,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
         : {}),
       ...(extensions.beforeToolExecute ? { beforeToolExecute: foregroundHerdr
         ? input => foregroundHerdr.beforeToolExecute(input, extensions.beforeToolExecute!) : extensions.beforeToolExecute } : {}),
-      ...(tuiMode ? { beforeRunFinish: createWorkTaskFinishCheck({ workspaceRoot, executionRecords, workTasks }) } : {}),
+      ...(tuiMode ? { beforeRunFinish: createWorkTaskFinishCheck({ workspaceRoot, executionRecords, workTasks, toolMetadata }) } : {}),
     });
 
     const resume: TuiResume | undefined =
@@ -1078,6 +1082,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
       ...(dataPaths ? { dataPaths } : {}),
       moduleConfig,
       getCapabilities,
+      toolMetadata,
       toolConfirmation,
       commands,
       getContextDiagnostics: async () => {

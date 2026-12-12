@@ -34,7 +34,7 @@ import {
 import { collectTranscriptToolFacts } from "./work-summary.js";
 import type { ContextDiagnostics, ContextResult } from "./context-diagnostics.js";
 import { CONTEXT_ESTIMATOR_VERSION } from "./context-budget.js";
-import { isAutoConsolidationRequest, withoutConsolidationTurns } from "./consolidation.js";
+import { isAutoConsolidationRequest, nonConsolidationSlice, withoutConsolidationTurns } from "./consolidation.js";
 import { expandMessageReferences } from "./context-assembler.js";
 import { placeForegroundTaskReference } from "./foreground-autonomy.js";
 import { blockLimits, maskOldestBlock, fitMessage, fitMessageProjection, layerMessage, appendSummaryLayer, validLayers, summaryText, fitSummaryLayer, reduceSummarySection, emergencyFloorIds } from "./context-blocks.js";
@@ -322,12 +322,13 @@ export class ContextCompactor {
     const bounded = projectActiveTurnReasoning(visible).map(message => floorIds.has(message.id) ? message : fitMessage(message, Math.min(this.#options.budget.contextWindowTokens,
       message.role === "user" ? singleLimit : 16_000)));
     let protectingFloor = false;
+    const visibleIds = new Set(visible.map(message => message.id));
     const emergencyMasking: NonNullable<NonNullable<ContextDiagnostics["lastPreparation"]>["degradation"]>["emergencyMasking"] = [];
     const maskedRanges = (start: number, end: number) => {
       const ranges: Array<{ fromMessageId: string; throughMessageId: string }> = [];
       let active: (typeof ranges)[number] | undefined;
       for (const message of messages.slice(start, end)) {
-        if (protectingFloor && floorIds.has(message.id)) { active = undefined; continue; }
+        if (!visibleIds.has(message.id) || (protectingFloor && floorIds.has(message.id))) { active = undefined; continue; }
         if (active) active.throughMessageId = message.id;
         else { active = { fromMessageId: message.id, throughMessageId: message.id }; ranges.push(active); }
       }
@@ -455,7 +456,9 @@ export class ContextCompactor {
       this.#backgroundError = undefined;
       this.#backgroundFailure = undefined;
       const covered = this.#latest?.firstKeptMessageIndex ?? 0;
-      if (covered < this.#maskedThrough || estimateMessageTokens(job.messages.slice(covered)) >= blockLimits(this.#options.budget).recent) {
+      if (covered < job.end) return;
+      const remaining = nonConsolidationSlice(job.messages, covered);
+      if (covered < this.#maskedThrough || (remaining.length > 0 && estimateMessageTokens(remaining) >= blockLimits(this.#options.budget).recent)) {
         const next = maskOldestBlock(job.messages, covered, blockLimits(this.#options.budget).block);
         if (next > covered) this.#pending = { ...job, end: next };
       }
@@ -482,7 +485,7 @@ export class ContextCompactor {
     const start = persisted?.firstKeptMessageIndex ?? 0;
     if (end <= start) return;
     const limits = blockLimits(this.#options.budget);
-    const original = withoutConsolidationTurns(messages.slice(start, end));
+    const original = nonConsolidationSlice(messages, start, end);
     if (!original.length) return;
     const archive = persisted?.layers?.recent.length === 4 ? { index: persisted.layers.index, oldest: persisted.layers.recent[0]! } : undefined;
     const reference = await this.#options.backgroundReference?.(signal);

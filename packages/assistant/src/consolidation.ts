@@ -26,13 +26,26 @@ export function isAutoConsolidationRequest(message: UIMessage): boolean {
   );
 }
 
+/** Slice non-consolidation messages while tracking turn state from index 0. */
+export function nonConsolidationSlice(
+  messages: readonly UIMessage[],
+  start = 0,
+  end = messages.length,
+): UIMessage[] {
+  let extraction = false;
+  const limit = Math.min(end, messages.length);
+  const selected: UIMessage[] = [];
+  for (let index = 0; index < limit; index += 1) {
+    const message = messages[index]!;
+    if (message.role === "user") extraction = isAutoConsolidationRequest(message);
+    if (!extraction && index >= start) selected.push(message);
+  }
+  return selected;
+}
+
 /** Keep the journal intact, but never show extraction requests/results to the primary model. */
 export function withoutConsolidationTurns(messages: readonly UIMessage[]): UIMessage[] {
-  let extraction = false;
-  return messages.filter(message => {
-    if (message.role === "user") extraction = isAutoConsolidationRequest(message);
-    return !extraction;
-  });
+  return nonConsolidationSlice(messages);
 }
 
 export interface ConsolidationMessage {

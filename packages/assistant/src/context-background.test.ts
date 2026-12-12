@@ -18,6 +18,8 @@ import { PassThrough } from "node:stream";
 import { historyTools } from "./history-tools.js";
 import { createMemoryExtraction } from "./memory-extraction.js";
 import { compactPrefixHash } from "./context-compaction.js";
+import { AUTO_CONSOLIDATION_SOURCE, nonConsolidationSlice } from "./consolidation.js";
+import { createThreadBackground } from "./thread-background.js";
 
 const msg = (id: string, role: "user" | "assistant", text: string): UIMessage => ({ id, role, parts: [{ type: "text", text }] });
 const summary = { version: 2, goal: { text: "Continue task", evidenceMessageIds: ["u0"] }, constraints: [], decisions: [], actions: [], pending: [], files: [], nextStep: null };
@@ -275,4 +277,218 @@ test("overflow checklist reads page through filtered receipts, including uncommi
     assert.equal((await records.listRuns("t"))[0]!.tools[0]!.status, "unknown");
     assert.deepEqual(await store.getMessages("t"), messages);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("pure auto-consolidation blocks converge in finite steps under createThreadBackground.idle() without starving memory extraction at 32K and large windows", async () => {
+  const consolidationTurn = (index: number, chars: number): UIMessage[] => [
+    { id: `cons-u-${index}`, role: "user", metadata: { source: AUTO_CONSOLIDATION_SOURCE }, parts: [{ type: "text", text: `AUTO_CONSOLIDATION_PAYLOAD_${index}:` + "c".repeat(chars) }] },
+    { id: `cons-a-${index}`, role: "assistant", parts: [{ type: "text", text: `{"outcomes":[]}` + "r".repeat(chars) }] },
+  ];
+
+  // Mid-turn boundary inside an auto-consolidation turn must never leak assistant extraction output.
+  assert.deepEqual(nonConsolidationSlice(consolidationTurn(0, 16), 1, 2), []);
+
+  for (const budget of budgets) {
+    const limits = blockLimits(budget);
+
+    // 1. Leading pure auto-consolidation block (>= limits.block) followed by ordinary backlog (>= limits.recent).
+    const rootLeading = await mkdtemp(join(tmpdir(), "cm6-pure-cons-leading-"));
+    try {
+      const store = new JsonlAgentStore({ directory: join(rootLeading, "transcripts") });
+      const memory = createMemoryStore(join(rootLeading, "memory.json"), null);
+      const preference = "我习惯用深色主题";
+      const messages: UIMessage[] = [
+        ...consolidationTurn(0, limits.block),
+        msg("u0", "user", `${preference} ` + "x".repeat(limits.block)),
+        msg("a0", "assistant", "noted " + "y".repeat(limits.block)),
+        msg("u1", "user", "next step " + "z".repeat(limits.block)),
+        msg("a1", "assistant", "working " + "w".repeat(limits.block)),
+        msg("current", "user", "Continue with the remaining check."),
+      ];
+      await store.save("t", messages);
+
+      let summaryCalls = 0;
+      const compactor = new ContextCompactor({
+        store, threadId: "t", modelId: "fake", budget,
+        fixedContext: () => ({ instructions: "system", tools: [] }),
+        onMask: id => extraction.afterMask(id),
+        summarizer: {
+          complete: async ({ prompt }) => {
+            summaryCalls += 1;
+            if (summaryCalls > 5) throw new Error("Infinite background compaction loop detected");
+            assert.doesNotMatch(prompt, /AUTO_CONSOLIDATION_PAYLOAD/);
+            return { text: JSON.stringify(summary) };
+          },
+        },
+      });
+      const extractionModel = new MockLanguageModelV3({
+        doGenerate: async ({ prompt }) => {
+          const text = prompt.flatMap(m => m.role === "user" ? m.content.flatMap(p => p.type === "text" ? [p.text] : []) : []).join("\n");
+          const block = JSON.parse(text.slice("Original block:\n".length).split("\nTask:")[0]!) as Array<{ id: string; role: string; text: string }>;
+          assert.ok(block.every(item => !item.id.startsWith("cons-")));
+          const hasPreference = block.some(item => item.id === "u0" && item.text.includes(preference));
+          return {
+            content: [{
+              type: "text",
+              text: JSON.stringify({
+                proposals: hasPreference ? [{
+                  operation: "add", scope: "user", category: "preference", text: preference,
+                  sourceMessageId: "u0", sourceQuote: preference,
+                  identity: { subject: "user", attribute: "theme", value: "深色主题" },
+                }] : [],
+                outcomes: block.filter(item => item.role === "user").map(item => ({
+                  messageId: item.id,
+                  status: item.id === "u0" && hasPreference ? "extracted" : "no_memory",
+                })),
+              }),
+            }],
+            finishReason: { unified: "stop", raw: undefined },
+            usage: { inputTokens: { total: 10, noCache: 10, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 10, text: 10, reasoning: undefined } },
+            warnings: [],
+          };
+        },
+      });
+      const extraction = createMemoryExtraction({
+        store: memory, threadId: "t", getMessages: () => store.getMessages("t"),
+        model: extractionModel, budget, updated() {},
+      });
+      const background = createThreadBackground(compactor, extraction);
+
+      const prepared = await compactor.prepare(messages, new AbortController().signal);
+      assert.doesNotMatch(JSON.stringify(prepared), /AUTO_CONSOLIDATION_PAYLOAD|cons-u-0|cons-a-0/);
+      assert.equal(compactor.pending, true);
+
+      background.idle();
+      await settle(() => !compactor.pending && extraction.diagnostics().completed >= 1 && !extraction.diagnostics().running);
+      await background.close();
+
+      assert.ok(summaryCalls >= 1 && summaryCalls <= 3, `expected finite summary calls, got ${summaryCalls}`);
+      assert.equal(compactor.backgroundError, undefined);
+      const records = await store.getContextCompactions("t");
+      assert.ok(records.length >= 1);
+      const latest = records.at(-1)! as unknown as import("./context-compaction.js").ContextCompactionRecord;
+      assert.ok(latest.firstKeptMessageIndex >= 4, "compaction boundary must advance past leading consolidation turn and ordinary turn");
+      assert.equal(latest.firstKeptMessageId, messages[latest.firstKeptMessageIndex]?.id ?? null);
+      assert.equal(latest.sourcePrefixHash, compactPrefixHash(messages, latest.firstKeptMessageIndex));
+
+      const callsBeforeReuse = summaryCalls;
+      const reused = await compactor.prepare(messages, new AbortController().signal);
+      assert.equal(summaryCalls, callsBeforeReuse);
+      assert.match(JSON.stringify(reused), /Continue task/);
+
+      const savedMemory = await memory.readV7!();
+      assert.ok(savedMemory.ok);
+      assert.equal(savedMemory.value.entries.find(e => e.state === "active")?.text, preference);
+    } finally {
+      await rm(rootLeading, { recursive: true, force: true });
+    }
+
+    // 2. Trailing pure auto-consolidation block (>= limits.recent raw tokens) after an ordinary block, plus standalone pure consolidation prefix with overflow.
+    const rootTrailing = await mkdtemp(join(tmpdir(), "cm6-pure-cons-trailing-"));
+    try {
+      const store = new JsonlAgentStore({ directory: join(rootTrailing, "transcripts") });
+      const memory = createMemoryStore(join(rootTrailing, "memory.json"), null);
+
+      const trailingAfterOrdinary: UIMessage[] = [
+        msg("u-ord", "user", "first work " + "a".repeat(limits.block * 2)),
+        msg("a-ord", "assistant", "first reply " + "b".repeat(limits.block)),
+        ...consolidationTurn(0, limits.recent),
+        msg("u-tail", "user", "short follow-up"),
+      ];
+      await store.save("t-after-ord", trailingAfterOrdinary);
+      let afterOrdCalls = 0;
+      const afterOrdCompactor = new ContextCompactor({
+        store, threadId: "t-after-ord", modelId: "fake", budget,
+        fixedContext: () => ({ instructions: "system", tools: [] }),
+        summarizer: { complete: async ({ prompt }) => { afterOrdCalls += 1; assert.doesNotMatch(prompt, /AUTO_CONSOLIDATION_PAYLOAD/); return { text: JSON.stringify({ ...summary, goal: { text: "Continue task", evidenceMessageIds: ["u-ord"] } }) }; } },
+      });
+      const extractionModel = new MockLanguageModelV3({
+        doGenerate: async ({ prompt }) => {
+          const text = prompt.flatMap(m => m.role === "user" ? m.content.flatMap(p => p.type === "text" ? [p.text] : []) : []).join("\n");
+          const block = JSON.parse(text.slice("Original block:\n".length).split("\nTask:")[0]!) as Array<{ id: string; role: string }>;
+          return {
+            content: [{ type: "text", text: JSON.stringify({ proposals: [], outcomes: block.filter(item => item.role === "user").map(item => ({ messageId: item.id, status: "no_memory" })) }) }],
+            finishReason: { unified: "stop", raw: undefined },
+            usage: { inputTokens: { total: 5, noCache: 5, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 5, text: 5, reasoning: undefined } },
+            warnings: [],
+          };
+        },
+      });
+      const afterOrdExtraction = createMemoryExtraction({
+        store: memory, threadId: "t-after-ord", getMessages: () => store.getMessages("t-after-ord"),
+        model: extractionModel, budget, updated() {},
+      });
+      afterOrdExtraction.afterMask("u-tail");
+      const afterOrdBg = createThreadBackground(afterOrdCompactor, afterOrdExtraction);
+      await afterOrdCompactor.prepare(trailingAfterOrdinary, new AbortController().signal);
+      assert.equal(afterOrdCompactor.pending, true);
+      afterOrdBg.idle();
+      await settle(() => !afterOrdCompactor.pending && afterOrdExtraction.diagnostics().completed >= 1 && !afterOrdExtraction.diagnostics().running);
+      await afterOrdBg.close();
+      assert.equal(afterOrdCalls, 1);
+      assert.equal((await store.getContextCompactions("t-after-ord")).length, 1);
+
+      const messages: UIMessage[] = [
+        ...consolidationTurn(0, limits.recent),
+        msg("current", "user", "我喜欢喝乌龙茶 " + "q".repeat(limits.recent * 2)),
+      ];
+      await store.save("t", messages);
+
+      let summaryCalls = 0;
+      const compactor = new ContextCompactor({
+        store, threadId: "t", modelId: "fake", budget,
+        fixedContext: () => ({ instructions: "system", tools: [] }),
+        summarizer: { complete: async () => { summaryCalls += 1; return { text: JSON.stringify(summary) }; } },
+      });
+      const extraction = createMemoryExtraction({
+        store: memory, threadId: "t", getMessages: () => store.getMessages("t"),
+        model: extractionModel, budget, updated() {},
+      });
+      extraction.afterMask("current");
+      const background = createThreadBackground(compactor, extraction);
+
+      compactor.reportedOverflow(availableInputTokens(budget) + 1000);
+      const prepared = await compactor.prepare(messages, new AbortController().signal);
+      assert.doesNotMatch(JSON.stringify(prepared), /cons-u-0|cons-a-0/);
+      assert.equal(compactor.pending, false);
+
+      background.idle();
+      await settle(() => extraction.diagnostics().completed >= 1 && !extraction.diagnostics().running);
+      await background.close();
+
+      assert.equal(summaryCalls, 0);
+      assert.equal((await store.getContextCompactions("t")).length, 0);
+
+      // Destructive case: malformed summarizer output during background idle settles cleanly and still runs extraction.
+      const messagesWithOrdinary: UIMessage[] = [
+        ...consolidationTurn(1, limits.block),
+        msg("u0", "user", "ordinary work " + "x".repeat(limits.recent * 2)),
+        msg("a0", "assistant", "done " + "y".repeat(limits.block)),
+        msg("u-final", "user", "wrap up"),
+      ];
+      await store.save("t2", messagesWithOrdinary);
+      let brokenCalls = 0;
+      const brokenCompactor = new ContextCompactor({
+        store, threadId: "t2", modelId: "fake", budget,
+        fixedContext: () => ({}),
+        summarizer: { complete: async () => { brokenCalls += 1; return { text: "{malformed-json", finishReason: "stop" }; } },
+      });
+      const extraction2 = createMemoryExtraction({
+        store: memory, threadId: "t2", getMessages: () => store.getMessages("t2"),
+        model: extractionModel, budget, updated() {},
+      });
+      extraction2.afterMask("u-final");
+      const background2 = createThreadBackground(brokenCompactor, extraction2);
+      await brokenCompactor.prepare(messagesWithOrdinary, new AbortController().signal);
+      assert.equal(brokenCompactor.pending, true);
+      background2.idle();
+      await settle(() => !brokenCompactor.pending && extraction2.diagnostics().completed >= 1 && !extraction2.diagnostics().running);
+      await background2.close();
+      assert.equal(brokenCalls, 1);
+      assert.ok(brokenCompactor.backgroundError);
+      assert.equal((await store.getContextCompactions("t2")).length, 0);
+    } finally {
+      await rm(rootTrailing, { recursive: true, force: true });
+    }
+  }
 });

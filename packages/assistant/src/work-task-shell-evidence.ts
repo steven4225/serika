@@ -24,11 +24,49 @@ export function matchesTaskTestCommand(task: Pick<WorkTask, "acceptance">, crite
   return batch !== null && input.command === batch.command && input.cwd === batch.cwd;
 }
 
-/** A dispatched Shell may write even when it fails. Denied/not-started calls have no effect. */
-export function invalidatesTaskTest(tool: ExecutionToolRecord): boolean {
+export interface TaskTestToolInfo {
+  readonly risk?: string;
+  readonly idempotent?: boolean;
+}
+
+/** Built-in tools that are strictly read-only and idempotent when live registry metadata is absent. */
+export const BUILTIN_READ_ONLY_IDEMPOTENT_TOOLS = new Set([
+  "add",
+  "capability_status",
+  "memory_read",
+  "history_search",
+  "history_read",
+  "read_file",
+  "list_directory",
+  "search_files",
+  "herdr_pi_discover",
+  "herdr_pi_read",
+  "computer_check",
+  "computer_observe",
+  "web_fetch",
+  "web_search",
+  "feed_read",
+  "pomodoro_status",
+  "todoist_list_tasks",
+  "checkpoint_prepare",
+  "checkpoint_get",
+  "recipe_list",
+  "task_list",
+  "task_get",
+  "task_repeat_list",
+  "task_repeat_get",
+]);
+
+/** Any dispatched non-read-only or non-idempotent call may mutate state even when it fails. Denied/not-started calls have no effect. */
+export function invalidatesTaskTest(
+  tool: ExecutionToolRecord,
+  toolMetadata?: (toolName: string) => TaskTestToolInfo | undefined,
+): boolean {
   if (tool.status === "not_started") return false;
-  if (tool.status === "failed" && tool.startedAt === null) return false;
-  return ["write_file", "edit_file", "shell_exec", "computer_action"].includes(tool.toolName);
+  if ((tool.status === "failed" || tool.status === "requested") && tool.startedAt === null) return false;
+  const info = toolMetadata?.(tool.toolName);
+  if (info !== undefined) return info.risk !== "read" || info.idempotent !== true;
+  return !BUILTIN_READ_ONLY_IDEMPOTENT_TOOLS.has(tool.toolName);
 }
 
 export function shellCommand(tool: ExecutionToolRecord): TaskShellCommand | null {

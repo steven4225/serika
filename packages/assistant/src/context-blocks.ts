@@ -1,4 +1,5 @@
 import type { UIMessage } from "ai";
+import { isAutoConsolidationRequest } from "./consolidation.js";
 import { formatLocalTaskTime, MODEL_TIME_ZONE } from "./task-instructions.js";
 import { availableInputTokens, defaultContextBudget, estimateMessageTokens, estimateSerializedTokens, partitionMessagesForCompaction, splitMessageCompactionUnits, type ContextBudgetConfig } from "./context-budget.js";
 import { validateContextSummary, type ContextCompactionRecord, type ContextSummaryV2 } from "./context-compaction.js";
@@ -89,6 +90,11 @@ export function emergencyFloorIds(messages: readonly UIMessage[]): Set<string> {
 
 /** Preserve call/result units; one masking event removes a whole proportional block. */
 export function maskOldestBlock(messages: readonly UIMessage[], through: number, tokens: number): number {
+  let extraction = false;
+  const keep = messages.map(message => {
+    if (message.role === "user") extraction = isAutoConsolidationRequest(message);
+    return !extraction;
+  });
   const partition = partitionMessagesForCompaction(messages);
   const units = [...partition.history, ...partition.current].flatMap(unit => {
     if (unit.startIndex >= through) return [unit];
@@ -101,7 +107,11 @@ export function maskOldestBlock(messages: readonly UIMessage[], through: number,
   for (const unit of units) {
     if (!unit.completeToolCalls) break;
     if (unit.messages.some(message => message.role === "user") && unit.endIndex === messages.length - 1) break;
-    end = unit.endIndex + 1; size += estimateMessageTokens(unit.messages);
+    const visible = unit.messages.filter((_, offset) => keep[unit.startIndex + offset]);
+    if (visible.length > 0) {
+      size += estimateMessageTokens(visible);
+      end = unit.endIndex + 1;
+    }
     if (size >= tokens) break;
   }
   return end;
