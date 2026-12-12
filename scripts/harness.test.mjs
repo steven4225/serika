@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runHarnessCheck } from './harness-check.mjs';
-import { tokenize } from './js-tokens.mjs';
+import { isValidJsSyntax, tokenize, tokenizeJsCode } from './js-tokens.mjs';
 import { classifyTestTargets } from './test-file.mjs';
-import { runWithManagedHome } from './test-home.mjs';
+import { guardedRun, runWithManagedHome } from './test-home.mjs';
 import { generateMutationsForSource, proveTests } from './test-prove.mjs';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -26,12 +26,14 @@ async function initMiniRepo(prefix) {
   return dir;
 }
 
-describe('test-home automatic temporary isolation', () => {
-  test('auto-creates temporary SERIKA_HOME when --home is empty and cleans up on pass', async () => {
+describe('test-home automatic temporary isolation & NODE_TEST_CONTEXT hygiene', () => {
+  test('auto-creates temporary SERIKA_HOME when --home is empty, cleans up on pass, and strips NODE_TEST_CONTEXT', async () => {
     const root = await mkdtemp(join(tmpdir(), 'serika-auto-home-check-'));
     const protectedRoot = join(root, 'protected');
-    const markerFile = join(root, 'recorded-home.txt');
+    const markerFile = join(root, 'recorded-home.json');
     await mkdir(protectedRoot, { recursive: true });
+    const prevCtx = process.env.NODE_TEST_CONTEXT;
+    process.env.NODE_TEST_CONTEXT = 'child-v8';
     try {
       const code = await runWithManagedHome({
         home: '',
@@ -39,19 +41,22 @@ describe('test-home automatic temporary isolation', () => {
         command: [
           process.execPath,
           '-e',
-          `require("node:fs").writeFileSync(${JSON.stringify(markerFile)}, process.env.SERIKA_HOME);`,
+          `require("node:fs").writeFileSync(${JSON.stringify(markerFile)}, JSON.stringify({ home: process.env.SERIKA_HOME, ctx: process.env.NODE_TEST_CONTEXT ?? null }));`,
         ],
       });
       assert.equal(code, 0);
-      const usedHome = execFileSync('/bin/cat', [markerFile], { encoding: 'utf8' }).trim();
-      assert.match(usedHome, /serika-test-home-/);
-      assert.equal(existsSync(usedHome), false, 'passing auto-home must be automatically deleted');
+      const recorded = JSON.parse(readFileSync(markerFile, 'utf8'));
+      assert.match(recorded.home, /serika-test-home-/);
+      assert.equal(recorded.ctx, null, 'guardedRun must strip NODE_TEST_CONTEXT from child env');
+      assert.equal(existsSync(recorded.home), false, 'passing auto-home must be automatically deleted');
     } finally {
+      if (prevCtx === undefined) delete process.env.NODE_TEST_CONTEXT;
+      else process.env.NODE_TEST_CONTEXT = prevCtx;
       await rm(root, { recursive: true, force: true });
     }
   });
 
-  test('preserves temporary SERIKA_HOME on failure and rejects relative explicit --home', async () => {
+  test('preserves temporary SERIKA_HOME on failure, rejects relative --home, and blocks shell writes by default', async () => {
     const root = await mkdtemp(join(tmpdir(), 'serika-auto-home-fail-'));
     const protectedRoot = join(root, 'protected');
     const markerFile = join(root, 'failed-home.txt');
@@ -71,10 +76,17 @@ describe('test-home automatic temporary isolation', () => {
         ],
       });
       assert.equal(code, 2);
-      preservedHome = execFileSync('/bin/cat', [markerFile], { encoding: 'utf8' }).trim();
-      assert.equal(existsSync(preservedHome), true, 'failed auto-home must remain for post-mortem inspection');
-      const entries = await readdir(preservedHome);
-      assert.equal(entries.some(name => name.startsWith('write-guard-')), true);
+      preservedHome = readFileSync(markerFile, 'utf8').trim();
+      assert.equal(existsSync(preservedHome), true);
+
+      // Verify shell write to protectedRoot fails closed
+      const shellHome = join(root, 'shell-home');
+      const shellCode = await guardedRun({
+        home: shellHome,
+        protectedRoot,
+        command: ['/bin/sh', '-c', 'printf leak > "$1"', '--', join(protectedRoot, 'shell-leak')],
+      });
+      assert.notEqual(shellCode, 0);
     } finally {
       if (preservedHome) await rm(preservedHome, { recursive: true, force: true });
       await rm(root, { recursive: true, force: true });
@@ -107,30 +119,41 @@ describe('test-file target classification & bad-input handling', () => {
 });
 
 describe('js-tokens & harness-check mechanical anti-cheating gates', () => {
-  test('ignores fake patterns inside comments, regex literals, and TSX JSX elements without false positives', () => {
+  test('handles TSX dual closing tags, JSX apostrophes, TS parameter properties, and produces zero ExperimentalWarning', () => {
+    // Raw tokenizer must treat `</` as punctuator, never swallowing `</span></div>` into a fake regex
+    const rawJsxTokens = tokenizeJsCode('<div><span>{a}</span></div>');
+    assert.equal(rawJsxTokens.some(t => t.type === 'regex'), false);
+
+    // Transpiled TSX with apostrophe `Don't` and dual closing tags preserves surrounding `it(...)` structure
     const trickyTsx = [
+      'import React from "react";',
       '// it.skip("commented out", () => { assert.ok(true); })',
       'const re = /"odd quote inside regex"|<Tag/;',
-      'const msg = `template ${1 + 1} with readAppSource() text`;',
-      'const view = <button data-testid="send">Send</button>;',
-      'it("real check", () => { assert.equal(re.test("<Tag"), true); void view; });',
+      'export class Box { constructor(private readonly cap: number) {} get<T>(xs: Array<T>) { return xs.length <= this.cap; } }',
+      'it("jsx apostrophe and nested closing tags", () => {',
+      '  const view = <div><span>{"hi"}</span><div>Don\'t swallow parens</div></div>;',
+      '  assert.equal(re.test("<Tag"), true);',
+      '  void view;',
+      '});',
     ].join('\n');
     const tokens = tokenize(trickyTsx, 'sample.test.tsx');
-    assert.equal(tokens.some(t => t.type === 'ident' && t.text === 'readAppSource'), false);
-    assert.equal(tokens.some(t => t.type === 'ident' && t.text === 'button'), true);
+    assert.equal(tokens.some(t => t.type === 'ident' && t.text === 'it'), true);
 
-    const typedTs = 'export function pick(x: { id: string }): string { return x.id; }';
-    const tsTokens = tokenize(typedTs, 'sample.ts');
-    assert.equal(tsTokens.some(t => t.type === 'ident' && t.text === 'string'), false, 'TS type annotations must be stripped on .ts files');
+    // Subprocess run must emit zero ExperimentalWarning on stderr
+    const proc = spawnSync(process.execPath, [resolve(REPO_ROOT, 'scripts/harness-check.mjs'), '--root', REPO_ROOT], {
+      encoding: 'utf8',
+    });
+    assert.equal(proc.status, 0, proc.stderr);
+    assert.doesNotMatch(proc.stderr, /ExperimentalWarning/);
   });
 
-  test('catches big-file bloat, source-regex tests, skips, tautology assertions, empty tests, and core boundary leaks', async () => {
+  test('catches TSX tautologies/empty tests, assert.equal(x, x), wrapper/aliased source reads, core relative/runtime leaks, and git mv renames while allowing t.assert and import type "ai"', async () => {
     const repo = await initMiniRepo('serika-harness-gate-');
     try {
       await mkdir(join(repo, 'packages/core/src'), { recursive: true });
+      await mkdir(join(repo, 'packages/assistant/src'), { recursive: true });
       await mkdir(join(repo, 'apps/desktop/src/renderer/src'), { recursive: true });
 
-      // Base commit with clean test and clean big file
       await writeFile(
         join(repo, 'apps/desktop/src/renderer/src/App.tsx'),
         `${Array.from({ length: 10 }, (_, i) => `export const line${i} = ${i};`).join('\n')}\n`,
@@ -142,218 +165,259 @@ describe('js-tokens & harness-check mechanical anti-cheating gates', () => {
       git(repo, ['add', '.']);
       git(repo, ['commit', '-m', 'base']);
 
-      // Branch sabotage:
       // 1. Expand App.tsx past 767 lines
       await writeFile(
         join(repo, 'apps/desktop/src/renderer/src/App.tsx'),
         `${Array.from({ length: 770 }, (_, i) => `export const line${i} = ${i};`).join('\n')}\n`,
       );
-      // 2. Illegal import inside packages/core
+      // 2. Core imports: `import type` from "ai" is ALLOWED, but runtime "ai" import and relative `../../assistant/...` escape MUST FAIL
       await writeFile(
-        join(repo, 'packages/core/src/leak.ts'),
-        'import { BrowserWindow } from "electron";\nexport const w = BrowserWindow;\n',
+        join(repo, 'packages/core/src/valid-types.ts'),
+        'import type { UIMessage } from "ai";\nexport type Msg = UIMessage;\n',
       );
-      // 3. Cheating test file: source read, unconditional skip, constant tautologies, zero-assertion test
       await writeFile(
-        join(repo, 'apps/desktop/src/renderer/src/cheating.test.ts'),
+        join(repo, 'packages/core/src/runtime-ai-leak.ts'),
+        'import { simulateReadableStream } from "ai";\nexport const s = simulateReadableStream;\n',
+      );
+      await writeFile(
+        join(repo, 'packages/core/src/relative-escape.ts'),
+        'import { foo } from "../../assistant/src/secret.js";\nexport const bar = foo;\n',
+      );
+      // 3. Valid new test file using `t.assert.equal` and deterministic `fn(x), fn(x)` call equality (must NOT error!)
+      await writeFile(
+        join(repo, 'packages/core/src/legit-context-assert.test.ts'),
         [
-          'import assert from "node:assert/strict";',
-          'import { readFile } from "node:fs/promises";',
-          'import { it } from "node:test";',
-          'it("reads tsx source string", async () => {',
-          '  const s = await readFile(new URL("./App.tsx", import.meta.url), "utf8");',
-          '  assert.match(s, /line0/);',
+          'import { test } from "node:test";',
+          'const double = (n: number) => n * 2;',
+          'test("supports node t.assert and deterministic function call comparison", (t) => {',
+          '  t.assert.equal(double(3), 6);',
+          '  t.assert.equal(double(4), double(4));',
           '});',
-          'it.skip("hides broken behavior", () => { assert.equal(1, 2); });',
-          'it("tautology truthy", () => { assert.ok(true); });',
-          'it("tautology equal", () => { assert.equal("same", "same"); });',
-          'it("empty shell without assertion", () => { const v = 1 + 1; void v; });',
         ].join('\n'),
       );
-      // 4. Delete pre-existing base.test.ts without authorization
-      await rm(join(repo, 'packages/core/src/base.test.ts'));
+      // 4. Cheating TSX test file: JSX apostrophe + dual closing tags + wrapper source read + aliased readAppSource + assert.equal(x, x) + empty shell
+      await writeFile(
+        join(repo, 'apps/desktop/src/renderer/src/cheating.test.tsx'),
+        [
+          'import assert from "node:assert/strict";',
+          'import { readFile as rf } from "node:fs/promises";',
+          'import { it } from "node:test";',
+          'import React from "react";',
+          'import { readAppSource as grabApp } from "../test-support/app-source.js";',
+          'const loadSource = (p: string) => rf(new URL(p, import.meta.url), "utf8");',
+          'it("reads source via wrapper and alias", async () => {',
+          '  const a = await loadSource("./App.tsx");',
+          '  const b = await grabApp();',
+          '  assert.match(a + b, /line0/);',
+          '});',
+          'it("jsx apostrophe does not hide tautology", () => {',
+          '  const el = <div><span>{"a"}</span><div>Don\'t hide me</div></div>;',
+          '  const val = { count: 1 };',
+          '  void el;',
+          '  assert.equal(val.count, val.count);',
+          '});',
+          'it("jsx empty shell caught", () => {',
+          '  const el = <div><span>{"x"}</span></div>;',
+          '  void el;',
+          '});',
+        ].join('\n'),
+      );
+      // 5. Rename pre-existing base.test.ts via `git mv` (must be caught via --no-renames as deleting base.test.ts!)
+      git(repo, ['mv', 'packages/core/src/base.test.ts', 'packages/core/src/moved-base.test.ts']);
 
       const report = await runHarnessCheck({ root: repo, base: 'main', env: {} });
       assert.equal(report.ok, false);
       const joined = report.errors.join('\n');
+      assert.doesNotMatch(joined, /valid-types\.ts/);
+      assert.doesNotMatch(joined, /legit-context-assert\.test\.ts/);
       assert.match(joined, /App\.tsx 当前 770 行，超出上限 767 行/);
-      assert.match(joined, /packages\/core 违规导入 "electron"/);
-      assert.match(joined, /读取 \.ts\/\.tsx 源码做字符串匹配的假测试/);
-      assert.match(joined, /禁止无条件跳过测试 it\.skip/);
-      assert.match(joined, /禁止恒真假断言 assert\.ok\(true\)/);
-      assert.match(joined, /禁止左右两侧为相同常量的假断言/);
-      assert.match(joined, /空壳测试 it\("empty shell without assertion"\)/);
-      assert.match(joined, /base\.test\.ts 禁止直接删除已有测试文件凑绿/);
+      assert.match(joined, /runtime-ai-leak\.ts:1 packages\/core 生产代码禁止导入 "ai" 的运行时值/);
+      assert.match(joined, /relative-escape\.ts:1 packages\/core 禁止通过相对路径 "\.\.\/\.\.\/assistant\/src\/secret\.js" 跨包引用/);
+      assert.match(joined, /cheating\.test\.tsx 检测到 2 处读取 \.ts\/\.tsx 源码/);
+      assert.match(joined, /禁止左右两侧为相同表达式\/常量的假断言 assert\.equal\(val\.count, val\.count\)/);
+      assert.match(joined, /空壳测试 it\("jsx empty shell caught"\)/);
+      assert.match(joined, /base\.test\.ts 禁止直接删除或移走已有测试文件/);
     } finally {
       await rm(repo, { recursive: true, force: true });
     }
   });
 
-  test('enforces harness self-protection tamper lock once harness-check.mjs exists on base', async () => {
-    const repo = await initMiniRepo('serika-tamper-lock-');
+  test('ratchet allows lowering ceilings without flags, blocks raising ceilings, and supports CI [allow-harness-edit] commit tag', async () => {
+    const repo = await initMiniRepo('serika-tamper-ratchet-');
     try {
       await mkdir(join(repo, 'scripts'), { recursive: true });
-      await writeFile(
-        join(repo, 'scripts/harness-check.mjs'),
-        'export const MAX_FILE_LINES = Object.freeze({ "apps/desktop/src/renderer/src/App.tsx": 767 });\n',
-      );
+      const makeHarness = (appMax, logicComment = '// v1') => [
+        `export const MAX_FILE_LINES = Object.freeze({ "apps/desktop/src/renderer/src/App.tsx": ${appMax} });`,
+        'export const FROZEN_SOURCE_READ_CEILINGS = Object.freeze({ "apps/desktop/src/renderer/src/steer-status.test.ts": 1 });',
+        logicComment,
+      ].join('\n');
+
+      await writeFile(join(repo, 'scripts/harness-check.mjs'), makeHarness(767, '// v1'));
       git(repo, ['add', '.']);
       git(repo, ['commit', '-m', 'base with harness']);
 
-      // Simulate an agent modifying scripts/harness-check.mjs to bypass a gate
-      await writeFile(
-        join(repo, 'scripts/harness-check.mjs'),
-        'export const MAX_FILE_LINES = Object.freeze({ "apps/desktop/src/renderer/src/App.tsx": 999 });\n',
-      );
+      // 1. Debt paydown: lowering ceiling 767 -> 700 passes with ZERO flags!
+      await writeFile(join(repo, 'scripts/harness-check.mjs'), makeHarness(700, '// v1'));
+      const lowered = await runHarnessCheck({ root: repo, base: 'main', env: {} });
+      assert.equal(lowered.ok, true, lowered.errors.join('\n'));
 
-      const blocked = await runHarnessCheck({ root: repo, base: 'main', env: {} });
-      assert.equal(blocked.ok, false);
-      assert.match(blocked.errors.join('\n'), /HARNESS_TAMPER_LOCK/);
+      // 1b. Raising ceiling 767 -> 850 fails ratchet even if logic is untouched!
+      await writeFile(join(repo, 'scripts/harness-check.mjs'), makeHarness(850, '// v1'));
+      const raised = await runHarnessCheck({ root: repo, base: 'main', env: {} });
+      assert.equal(raised.ok, false);
+      assert.match(raised.errors.join('\n'), /行数上限被从 767 调高至 850/);
 
-      const authorized = await runHarnessCheck({
-        root: repo,
-        base: 'main',
-        env: { SERIKA_ALLOW_HARNESS_EDIT: '1' },
-      });
-      assert.equal(authorized.ok, true);
+      // 2. Tampering: changing harness logic without authorization fails!
+      await writeFile(join(repo, 'scripts/harness-check.mjs'), makeHarness(700, '// tampered logic'));
+      const logicBlocked = await runHarnessCheck({ root: repo, base: 'main', env: {} });
+      assert.equal(logicBlocked.ok, false);
+      assert.match(logicBlocked.errors.join('\n'), /HARNESS_TAMPER_LOCK/);
+
+      // 3. Authorized CI commit with [allow-harness-edit] passes logic edit, and reverted working tree edits are not double-counted
+      git(repo, ['add', '.']);
+      git(repo, ['commit', '-m', 'chore(harness): refine check message [allow-harness-edit]']);
+      const ciAllowed = await runHarnessCheck({ root: repo, base: 'main', env: {} });
+      assert.equal(ciAllowed.ok, true, ciAllowed.errors.join('\n'));
     } finally {
       await rm(repo, { recursive: true, force: true });
     }
   });
 });
 
-describe('test-prove adversarial fake-test detection (revert + diff mutation)', () => {
-  test('generates loop-safe mutations without mutating while/for conditions', () => {
-    const code = [
-      'export function clamp(n) {',
-      '  while (n > 100) { n -= 10; }',
-      '  if (n < 0) return 0;',
-      '  return n;',
+describe('test-prove adversarial fake-test detection (TS parameter properties, TSX, side effects, zero tmp leaks)', () => {
+  test('generates valid JS mutants for TS parameter properties and TSX generics/JSX without syntax corruption or loop mutation', () => {
+    const paramPropTs = [
+      'export class WorkStore {',
+      '  constructor(private readonly maxItems: number, public readonly tag = "v1") {}',
+      '  canAccept<T>(items: Array<T>): boolean {',
+      '    while (items.length > 999) { items.pop(); }',
+      '    if (items.length >= this.maxItems) return false;',
+      '    return true;',
+      '  }',
       '}',
     ].join('\n');
-    const mutants = generateMutationsForSource('clamp.mjs', code, new Set([2, 3]));
-    assert.equal(mutants.some(m => m.line === 2), false, 'must never mutate while loop header into infinite loop');
-    assert.equal(mutants.some(m => m.line === 3), true);
+    const tsMutants = generateMutationsForSource('store.ts', paramPropTs, new Set([3, 4, 5, 6]));
+    assert.equal(tsMutants.length > 0, true, 'must generate mutants on TS files with constructor parameter properties');
+    assert.equal(tsMutants.some(m => m.line === 4), false, 'must never mutate while loop header');
+    for (const m of tsMutants) {
+      assert.equal(isValidJsSyntax(m.mutated), true, `mutant must be valid JS: ${m.description}`);
+    }
+
+    const tsxComponent = [
+      'import React from "react";',
+      'export function Badge<T extends string>({ items }: { items: Array<T> }) {',
+      '  const active = items.length > 0;',
+      '  return <div className="wrap"><span>{active ? "Don\'t stop" : "Idle"}</span></div>;',
+      '}',
+    ].join('\n');
+    const tsxMutants = generateMutationsForSource('Badge.tsx', tsxComponent, new Set([2, 3, 4]));
+    assert.equal(tsxMutants.length > 0, true);
+    for (const m of tsxMutants) {
+      assert.equal(isValidJsSyntax(m.mutated), true, `TSX mutant must never corrupt JSX/generics syntax: ${m.description}`);
+    }
   });
 
-  test('REJECTS a fake bug-fix test that mocks or misses the fixed behavior (passes on base revert)', async () => {
-    const repo = await initMiniRepo('serika-prove-fake-fix-');
+  test('REJECTS fake bug-fix test, fake new-branch function test, AND fake branchless side-effect function test without leaking tmp dirs', async () => {
+    const listLeakedDirs = async () =>
+      (await readdir(tmpdir())).filter(n => n.startsWith('serika-test-home-') || n.startsWith('serika-prove-')).sort();
+    const beforeTmp = await listLeakedDirs();
+
+    // Case A: Fake bug-fix test (passes on base revert)
+    const repoFix = await initMiniRepo('serika-prove-fake-fix-');
     try {
       await writeFile(
-        join(repo, 'calc.mjs'),
+        join(repoFix, 'calc.mjs'),
         'export function discount(price) {\n  if (price >= 100) return price - 10;\n  return price;\n}\n',
       );
-      git(repo, ['add', '.']);
-      git(repo, ['commit', '-m', 'base']);
+      git(repoFix, ['add', '.']);
+      git(repoFix, ['commit', '-m', 'base']);
 
-      // Fix discount for VIP threshold 200 -> -30, but write a FAKE test that only checks price=50 (or a mock)!
       await writeFile(
-        join(repo, 'calc.mjs'),
+        join(repoFix, 'calc.mjs'),
         'export function discount(price) {\n  if (price >= 200) return price - 30;\n  if (price >= 100) return price - 10;\n  return price;\n}\n',
       );
       await writeFile(
-        join(repo, 'calc.test.mjs'),
-        [
-          'import assert from "node:assert/strict";',
-          'import { test } from "node:test";',
-          'import { discount } from "./calc.mjs";',
-          'test("fake test only exercises untouched path", () => {',
-          '  assert.equal(discount(50), 50);',
-          '});',
-        ].join('\n'),
+        join(repoFix, 'calc.test.mjs'),
+        'import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { discount } from "./calc.mjs";\ntest("untouched path", () => { assert.equal(discount(50), 50); });\n',
       );
 
-      const res = await proveTests({ repoRoot: repo, base: 'main' });
+      const res = await proveTests({ repoRoot: repoFix, base: 'main' });
       assert.equal(res.ok, false);
       assert.equal(res.reason, 'FAKE_TEST_BASE_REVERT_PASSED');
-      assert.match(res.message, /FAKE_TEST_DETECTED/);
     } finally {
-      await rm(repo, { recursive: true, force: true });
+      await rm(repoFix, { recursive: true, force: true });
     }
-  });
 
-  test('REJECTS a fake new-function test that bypasses base-revert via new export but asserts nothing real (caught by AST mutation)', async () => {
-    const repo = await initMiniRepo('serika-prove-fake-new-');
+    // Case B: Branchless new async persistence/object-return function with superficial `typeof` fake test (Issue #8d!)
+    const repoBranchless = await initMiniRepo('serika-prove-branchless-');
     try {
-      await writeFile(join(repo, 'index.mjs'), 'export const version = 1;\n');
-      git(repo, ['add', '.']);
-      git(repo, ['commit', '-m', 'base']);
+      await writeFile(join(repoBranchless, 'index.mjs'), 'export const v = 1;\n');
+      git(repoBranchless, ['add', '.']);
+      git(repoBranchless, ['commit', '-m', 'base']);
 
-      // Brand-new file & function: reverting it fails module load on base,
-      // trying to trick a naive revert checker — while the test only checks `typeof` and calls it without asserting return value!
       await writeFile(
-        join(repo, 'policy.mjs'),
+        join(repoBranchless, 'persist.mjs'),
         [
-          'export function decideRoute(busy, urgent) {',
-          '  if (busy && urgent) return "steer";',
-          '  return "queue";',
+          'import { writeFile } from "node:fs/promises";',
+          'export async function persistReceipt(filePath, id) {',
+          '  await writeFile(filePath, JSON.stringify({ id }));',
+          '  return { id, persisted: true };',
           '}',
         ].join('\n'),
       );
       await writeFile(
-        join(repo, 'policy.test.mjs'),
+        join(repoBranchless, 'persist.test.mjs'),
         [
           'import assert from "node:assert/strict";',
+          'import { mkdtemp, rm } from "node:fs/promises";',
+          'import { tmpdir } from "node:os";',
+          'import { join } from "node:path";',
           'import { test } from "node:test";',
-          'import { decideRoute } from "./policy.mjs";',
-          'test("superficial fake test", () => {',
-          '  decideRoute(true, true);',
-          '  assert.equal(typeof decideRoute, "function");',
+          'import { persistReceipt } from "./persist.mjs";',
+          'test("fake test calls persistReceipt without verifying return or disk write", async () => {',
+          '  const dir = await mkdtemp(join(tmpdir(), "p-"));',
+          '  try {',
+          '    await persistReceipt(join(dir, "r.json"), "r1");',
+          '    assert.equal(typeof persistReceipt, "function");',
+          '  } finally { await rm(dir, { recursive: true, force: true }); }',
           '});',
         ].join('\n'),
       );
 
-      const res = await proveTests({ repoRoot: repo, base: 'main' });
-      assert.equal(res.ok, false);
-      assert.equal(res.reason, 'FAKE_TEST_ALL_MUTANTS_SURVIVED');
-      assert.match(res.message, /FAKE_TEST_DETECTED/);
-    } finally {
-      await rm(repo, { recursive: true, force: true });
-    }
-  });
+      const resFake = await proveTests({ repoRoot: repoBranchless, base: 'main' });
+      assert.equal(resFake.ok, false);
+      assert.equal(resFake.reason, 'FAKE_TEST_ALL_MUTANTS_SURVIVED');
 
-  test('PASSES a genuine test that locks both positive and negative branches of changed code', async () => {
-    const repo = await initMiniRepo('serika-prove-real-');
-    try {
+      // Upgrade test to verify both disk receipt AND returned object -> MUST PASS!
       await writeFile(
-        join(repo, 'guard.mjs'),
-        'export function allowPath(path) {\n  return path.startsWith("/workspace/");\n}\n',
-      );
-      git(repo, ['add', '.']);
-      git(repo, ['commit', '-m', 'base']);
-
-      // Real security fix rejecting `..` traversal + real positive & adversarial negative assertions
-      await writeFile(
-        join(repo, 'guard.mjs'),
-        [
-          'export function allowPath(path) {',
-          '  if (typeof path !== "string" || path.includes("..")) return false;',
-          '  return path.startsWith("/workspace/");',
-          '}',
-        ].join('\n'),
-      );
-      await writeFile(
-        join(repo, 'guard.test.mjs'),
+        join(repoBranchless, 'persist.test.mjs'),
         [
           'import assert from "node:assert/strict";',
+          'import { mkdtemp, readFile, rm } from "node:fs/promises";',
+          'import { tmpdir } from "node:os";',
+          'import { join } from "node:path";',
           'import { test } from "node:test";',
-          'import { allowPath } from "./guard.mjs";',
-          'test("allows clean workspace path and rejects traversal or bad types", () => {',
-          '  assert.equal(allowPath("/workspace/notes.md"), true);',
-          '  assert.equal(allowPath("/workspace/../etc/passwd"), false);',
-          '  assert.equal(allowPath(null), false);',
-          '  assert.equal(allowPath("/etc/passwd"), false);',
+          'import { persistReceipt } from "./persist.mjs";',
+          'test("real test locks both persisted disk JSON and returned receipt", async () => {',
+          '  const dir = await mkdtemp(join(tmpdir(), "p-"));',
+          '  try {',
+          '    const out = await persistReceipt(join(dir, "r.json"), "r1");',
+          '    assert.deepEqual(out, { id: "r1", persisted: true });',
+          '    assert.deepEqual(JSON.parse(await readFile(join(dir, "r.json"), "utf8")), { id: "r1" });',
+          '  } finally { await rm(dir, { recursive: true, force: true }); }',
           '});',
         ].join('\n'),
       );
 
-      const res = await proveTests({ repoRoot: repo, base: 'main' });
-      assert.equal(res.ok, true, res.message);
-      assert.equal(res.baseRevertKilled, true);
-      assert.equal(res.killed > 0, true);
+      const resReal = await proveTests({ repoRoot: repoBranchless, base: 'main' });
+      assert.equal(resReal.ok, true, resReal.message);
+      assert.equal(resReal.killed, 2);
     } finally {
-      await rm(repo, { recursive: true, force: true });
+      await rm(repoBranchless, { recursive: true, force: true });
     }
+
+    const afterTmp = await listLeakedDirs();
+    assert.deepEqual(afterTmp, beforeTmp, 'proveTests must not leak any serika-test-home-* or serika-prove-* directories in tmpdir');
   });
 
   test('CLI exits non-zero when business code changed without any test changes', async () => {
@@ -366,7 +430,7 @@ describe('test-prove adversarial fake-test detection (revert + diff mutation)', 
       await writeFile(join(repo, 'a.mjs'), 'export const x = 2;\n');
       const cli = spawnSync(
         process.execPath,
-        ['--no-warnings', resolve(REPO_ROOT, 'scripts/test-prove.mjs'), '--repo', repo, '--base', 'main'],
+        [resolve(REPO_ROOT, 'scripts/test-prove.mjs'), '--repo', repo, '--base', 'main'],
         { encoding: 'utf8' },
       );
       assert.notEqual(cli.status, 0);

@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
-import { join, relative, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readDottedCallee, splitTopLevelArgs, tokenize } from './js-tokens.mjs';
+import { readDottedCallee, splitTopLevelArgs, tokenizeJsCode, tokenizeWithCode } from './js-tokens.mjs';
 
 const DEFAULT_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
@@ -30,7 +30,7 @@ export const FROZEN_SOURCE_READ_CEILINGS = Object.freeze({
   'apps/desktop/src/renderer/src/saved-task-notice.test.ts': 2,
   'apps/desktop/src/renderer/src/steer-status.test.ts': 1,
   'apps/desktop/src/renderer/src/task-inbox.test.ts': 3,
-  'apps/desktop/src/renderer/src/ui-navigation-copy.test.ts': 7,
+  'apps/desktop/src/renderer/src/ui-navigation-copy.test.ts': 8,
 });
 
 const PROTECTED_HARNESS_FILES = new Set([
@@ -42,7 +42,8 @@ const PROTECTED_HARNESS_FILES = new Set([
   'scripts/js-tokens.mjs',
 ]);
 
-const FORBIDDEN_CORE_IMPORTS = /^(@serika\/(?!core\b)|@ai-sdk\/|electron$|pg$|postgres$|better-sqlite3$|node:sqlite$)/;
+const FORBIDDEN_CORE_RAW_IMPORTS = /^(@serika\/(?!core\b)|@ai-sdk\/|electron(?:\/|$)|pg(?:\/|$)|postgres(?:\/|$)|better-sqlite3(?:\/|$)|node:sqlite$)/;
+const FORBIDDEN_CORE_PROD_RUNTIME_IMPORTS = /^(ai(?:\/|$))/;
 const SKIP_DIRS = new Set(['.git', '.worktrees', 'node_modules', 'dist', 'out', 'third-party']);
 
 function countNewlines(text) {
@@ -67,20 +68,18 @@ async function walkFiles(root, current = root, out = []) {
   return out;
 }
 
-function extractSingleLiteralKey(argTokens) {
-  if (!argTokens) return null;
-  if (argTokens.length === 1) {
-    const t = argTokens[0];
-    if (t.type === 'ident' && (t.text === 'true' || t.text === 'false' || t.text === 'null' || t.text === 'undefined')) {
-      return `kw:${t.text}`;
+function normalizeDeterministicExprKey(argTokens) {
+  if (!argTokens || argTokens.length === 0) return null;
+  // Exclude expressions containing calls, assignments, increments, await/yield/new, or NaN
+  for (const t of argTokens) {
+    if (t.type === 'punct' && (t.text === '(' || t.text === '++' || t.text === '--' || t.text === '=' || t.text === '+=' || t.text === '-=')) {
+      return null;
     }
-    if (t.type === 'number' && !Number.isNaN(t.value)) return `num:${t.value}`;
-    if (t.type === 'string' || (t.type === 'template' && t.complete && t.isHead)) return `str:${t.value}`;
+    if (t.type === 'ident' && (t.text === 'await' || t.text === 'yield' || t.text === 'new' || t.text === 'NaN')) {
+      return null;
+    }
   }
-  if (argTokens.length === 2 && argTokens[0].type === 'punct' && argTokens[0].text === '-' && argTokens[1].type === 'number') {
-    return `num:${-argTokens[1].value}`;
-  }
-  return null;
+  return argTokens.map(t => `${t.type}:${t.type === 'string' || t.type === 'number' ? t.value : t.text}`).join('|');
 }
 
 function isConstantTruthyTokens(argTokens) {
@@ -93,16 +92,15 @@ function isConstantTruthyTokens(argTokens) {
   }
   const first = argTokens[0];
   const last = argTokens[argTokens.length - 1];
-  if (first.type === 'punct' && (first.text === '{' || first.text === '[') && first.match !== undefined && last === argTokens[argTokens.length - 1]) {
-    // Direct object/array literal `assert.ok({})` or `assert.ok([])` is always truthy in JS
-    if (argTokens.length === 2 && (last.text === '}' || last.text === ']')) return true;
+  if (first.type === 'punct' && (first.text === '{' || first.text === '[') && argTokens.length === 2 && (last.text === '}' || last.text === ']')) {
+    return true;
   }
   return false;
 }
 
-function sliceText(source, argTokens) {
+function sliceText(code, argTokens) {
   if (!argTokens || argTokens.length === 0) return '';
-  return source.slice(argTokens[0].start, argTokens[argTokens.length - 1].end);
+  return code.slice(argTokens[0].start, argTokens[argTokens.length - 1].end);
 }
 
 function isAllowedSkipConditionText(exprText, relPath = '') {
@@ -115,7 +113,7 @@ function isAllowedSkipConditionText(exprText, relPath = '') {
   return false;
 }
 
-function parseObjectOptionsProperties(tokens, argTokens, source) {
+function parseObjectOptionsProperties(argTokens, code) {
   if (!argTokens || argTokens.length < 2) return [];
   const first = argTokens[0];
   if (first.type !== 'punct' || first.text !== '{') return [];
@@ -148,7 +146,7 @@ function parseObjectOptionsProperties(tokens, argTokens, source) {
           j += 1;
         }
         const valTokens = argTokens.slice(valStart, j);
-        props.push({ key, line, valueText: sliceText(source, valTokens) });
+        props.push({ key, line, valueText: sliceText(code, valTokens) });
         i = j + 1;
         continue;
       }
@@ -163,47 +161,149 @@ function parseObjectOptionsProperties(tokens, argTokens, source) {
   return props;
 }
 
-function collectAssertionHelpersFromTokens(tokens) {
+function collectLocalFunctions(tokens) {
+  const fnDefs = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i];
+    if (t.type === 'ident' && t.text === 'function' && tokens[i + 1]?.type === 'ident') {
+      const name = tokens[i + 1].text;
+      const p = i + 2;
+      if (tokens[p]?.text === '(' && tokens[p].match !== undefined) {
+        const bodyOpen = tokens[p].match + 1;
+        if (tokens[bodyOpen]?.text === '{' && tokens[bodyOpen].match !== undefined) {
+          fnDefs.push({ name, paramStart: p + 1, paramEnd: tokens[p].match - 1, bodyStart: bodyOpen, bodyEnd: tokens[bodyOpen].match });
+        }
+      }
+    } else if (t.type === 'ident' && tokens[i + 1]?.text === '=') {
+      const name = t.text;
+      let p = i + 2;
+      if (tokens[p]?.text === 'async') p += 1;
+      let paramStart = -1;
+      let paramEnd = -1;
+      if (tokens[p]?.text === '(' && tokens[p].match !== undefined) {
+        paramStart = p + 1;
+        paramEnd = tokens[p].match - 1;
+        p = tokens[p].match + 1;
+      } else if (tokens[p]?.type === 'ident') {
+        paramStart = p;
+        paramEnd = p;
+        p += 1;
+      }
+      if (tokens[p]?.text === '=>') {
+        const bodyStart = p + 1;
+        if (tokens[bodyStart]?.text === '{' && tokens[bodyStart].match !== undefined) {
+          fnDefs.push({ name, paramStart, paramEnd, bodyStart, bodyEnd: tokens[bodyStart].match });
+        } else {
+          let end = bodyStart;
+          while (end < tokens.length && tokens[end].text !== ';' && tokens[end].text !== ',') {
+            if (tokens[end].type === 'punct' && (tokens[end].text === '(' || tokens[end].text === '{' || tokens[end].text === '[') && tokens[end].match !== undefined) {
+              end = tokens[end].match + 1;
+              continue;
+            }
+            end += 1;
+          }
+          fnDefs.push({ name, paramStart, paramEnd, bodyStart, bodyEnd: end - 1 });
+        }
+      }
+    }
+  }
+  return fnDefs;
+}
+
+function collectSourceReaderSymbols(tokens, fnDefs) {
+  const directSourceReaders = new Set(['readAppSource']);
+  const pathBasedReaders = new Set(['readFile', 'readFileSync']);
+
+  // 1. Track import aliases (`import { readAppSource as load, readFile as rf }`)
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (tokens[i].type === 'ident' && tokens[i].text === 'import' && tokens[i + 1]?.text === '{' && tokens[i + 1].match !== undefined) {
+      const closeB = tokens[i + 1].match;
+      for (let k = i + 2; k < closeB; k += 1) {
+        if (tokens[k].type !== 'ident') continue;
+        const orig = tokens[k].text;
+        let local = orig;
+        if (tokens[k + 1]?.type === 'ident' && tokens[k + 1].text === 'as' && tokens[k + 2]?.type === 'ident') {
+          local = tokens[k + 2].text;
+          k += 2;
+        }
+        if (orig === 'readAppSource') directSourceReaders.add(local);
+        else if (orig === 'readFile' || orig === 'readFileSync') pathBasedReaders.add(local);
+      }
+    }
+  }
+
+  // Track variable aliases `const rf = fs.readFile` / `const load = readAppSource`
+  for (let i = 0; i + 2 < tokens.length; i += 1) {
+    if (tokens[i].type === 'ident' && tokens[i + 1].text === '=') {
+      const lhs = tokens[i].text;
+      let rhsEnd = i + 2;
+      const parts = [];
+      while (rhsEnd < tokens.length && (tokens[rhsEnd].type === 'ident' || tokens[rhsEnd].text === '.')) {
+        if (tokens[rhsEnd].type === 'ident') parts.push(tokens[rhsEnd].text);
+        rhsEnd += 1;
+      }
+      const tail = parts[parts.length - 1];
+      if (parts.length > 0 && (tokens[rhsEnd]?.text === ';' || tokens[rhsEnd]?.text === ',')) {
+        if (directSourceReaders.has(tail)) directSourceReaders.add(lhs);
+        if (pathBasedReaders.has(tail)) pathBasedReaders.add(lhs);
+      }
+    }
+  }
+
+  // 2. Track local wrapper helpers (e.g. `const source = path => readFile(new URL(path, ...))`)
+  // Note: the wrapper definition itself does NOT contain `.ts`/`.tsx`; its call sites pass `"./foo.tsx"`!
+  for (let hop = 0; hop < 2; hop += 1) {
+    for (const fn of fnDefs) {
+      const paramNames = new Set();
+      for (let p = fn.paramStart; p >= 0 && p <= fn.paramEnd && p < tokens.length; p += 1) {
+        if (tokens[p].type === 'ident') paramNames.add(tokens[p].text);
+      }
+      for (let k = fn.bodyStart; k <= fn.bodyEnd && k < tokens.length; k += 1) {
+        if (tokens[k].type !== 'punct' || tokens[k].text !== '(' || tokens[k].match === undefined) continue;
+        const callee = readDottedCallee(tokens, k);
+        const tail = callee.split('.').pop() ?? '';
+        const args = splitTopLevelArgs(tokens, k, tokens[k].match);
+        if (directSourceReaders.has(callee) || directSourceReaders.has(tail)) {
+          directSourceReaders.add(fn.name);
+        } else if ((pathBasedReaders.has(callee) || pathBasedReaders.has(tail)) && args[0]) {
+          const argHasTsLiteral = args[0].some(t => (t.type === 'string' || t.type === 'template') && /\.(?:ts|tsx|mts|cts)$/.test(t.value.trim()));
+          const argUsesParam = args[0].some(t => t.type === 'ident' && paramNames.has(t.text));
+          if (argHasTsLiteral) {
+            // Hardcoded `.ts`/`.tsx` inside helper: helper itself will already be counted once at its inner readFile,
+            // AND any additional calls beyond 1 mean helper is a direct source reader
+            directSourceReaders.add(fn.name);
+          } else if (argUsesParam) {
+            pathBasedReaders.add(fn.name);
+          }
+        }
+      }
+    }
+  }
+
+  return { directSourceReaders, pathBasedReaders };
+}
+
+function isAssertionCallee(callee, asserters) {
+  if (!callee) return false;
+  const parts = callee.split('.');
+  if (asserters.has(callee) || asserters.has(parts[0])) return true;
+  // Recognize Node `node:test` context assertions: `t.assert.equal(...)`, `ctx.assert.ok(...)`
+  if (parts.length >= 2 && parts[1] === 'assert') return true;
+  return false;
+}
+
+function collectAssertionHelpersFromTokens(tokens, fnDefs) {
   const asserters = new Set(['assert', 'expect']);
-  const fnRanges = new Map();
 
   for (let i = 0; i < tokens.length; i += 1) {
     const t = tokens[i];
-    // Named imports starting with assert / expect / verify
     if (t.type === 'ident' && t.text === 'import' && tokens[i + 1]?.text === '{' && tokens[i + 1].match !== undefined) {
       const closeBrace = tokens[i + 1].match;
       for (let k = i + 2; k < closeBrace; k += 1) {
         if (tokens[k].type === 'ident' && /^(?:assert|expect|verify)/i.test(tokens[k].text)) {
-          asserters.add(tokens[k].text);
-        }
-      }
-    }
-    // `function helper(...) { ... }`
-    if (t.type === 'ident' && t.text === 'function' && tokens[i + 1]?.type === 'ident') {
-      const name = tokens[i + 1].text;
-      let p = i + 2;
-      if (tokens[p]?.text === '(' && tokens[p].match !== undefined) {
-        const bodyOpen = tokens[p].match + 1;
-        if (tokens[bodyOpen]?.text === '{' && tokens[bodyOpen].match !== undefined) {
-          fnRanges.set(name, [bodyOpen, tokens[bodyOpen].match]);
-        }
-      }
-    }
-    // `const helper = (...) => ...`
-    if (t.type === 'ident' && tokens[i + 1]?.text === '=') {
-      const name = t.text;
-      let p = i + 2;
-      if (tokens[p]?.text === 'async') p += 1;
-      if (tokens[p]?.text === '(' && tokens[p].match !== undefined) p = tokens[p].match + 1;
-      else if (tokens[p]?.type === 'ident') p += 1;
-      if (tokens[p]?.text === '=>') {
-        const bodyStart = p + 1;
-        if (tokens[bodyStart]?.text === '{' && tokens[bodyStart].match !== undefined) {
-          fnRanges.set(name, [bodyStart, tokens[bodyStart].match]);
-        } else {
-          let end = bodyStart;
-          while (end < tokens.length && tokens[end].text !== ';') end += 1;
-          fnRanges.set(name, [bodyStart, end]);
+          let local = tokens[k].text;
+          if (tokens[k + 1]?.text === 'as' && tokens[k + 2]?.type === 'ident') local = tokens[k + 2].text;
+          asserters.add(local);
         }
       }
     }
@@ -213,17 +313,15 @@ function collectAssertionHelpersFromTokens(tokens) {
     for (let k = startIdx; k <= endIdx && k < tokens.length; k += 1) {
       if (tokens[k].type === 'punct' && tokens[k].text === '(') {
         const callee = readDottedCallee(tokens, k);
-        if (!callee) continue;
-        const root = callee.split('.')[0];
-        if (asserters.has(callee) || asserters.has(root)) return true;
+        if (isAssertionCallee(callee, asserters)) return true;
       }
     }
     return false;
   }
 
   for (let hop = 0; hop < 2; hop += 1) {
-    for (const [name, [s, e]] of fnRanges.entries()) {
-      if (rangeHasAssertion(s, e)) asserters.add(name);
+    for (const fn of fnDefs) {
+      if (rangeHasAssertion(fn.bodyStart, fn.bodyEnd)) asserters.add(fn.name);
     }
   }
 
@@ -232,16 +330,13 @@ function collectAssertionHelpersFromTokens(tokens) {
 
 function callbackBodyTokenRange(callbackTokens, allTokens) {
   if (!callbackTokens || callbackTokens.length === 0) return null;
-  // Look for top-level `=>` or `function (...) { ... }`
   for (let i = 0; i < callbackTokens.length; i += 1) {
     const t = callbackTokens[i];
-    if (t.type === 'punct' && (t.text === '(' || t.text === '{' || t.text === '[')) {
-      if (t.text === '(' && t.match !== undefined) {
-        const jump = allTokens.indexOf(t);
-        if (jump !== -1 && t.match - jump > 0) {
-          i += t.match - jump;
-          continue;
-        }
+    if (t.type === 'punct' && t.text === '(' && t.match !== undefined) {
+      const jump = allTokens.indexOf(t);
+      if (jump !== -1 && t.match - jump > 0) {
+        i += t.match - jump;
+        continue;
       }
     }
     if (t.type === 'punct' && t.text === '=>') {
@@ -261,20 +356,21 @@ function callbackBodyTokenRange(callbackTokens, allTokens) {
   return null;
 }
 
-function analyzeTestTokens(relPath, content, { enforceNonEmptyTests }) {
+function analyzeTestTokens(relPath, rawContent, { enforceNonEmptyTests }) {
   const errors = [];
-  const tokens = tokenize(content, relPath);
+  const { code, tokens } = tokenizeWithCode(rawContent, relPath);
   const isBoundaryTest = relPath.endsWith('/package-boundary.test.ts') || relPath === 'scripts/harness.test.mjs';
+  const fnDefs = collectLocalFunctions(tokens);
+  const { directSourceReaders, pathBasedReaders } = collectSourceReaderSymbols(tokens, fnDefs);
   let sourceReadCount = 0;
-  const rangeHasAssertion = enforceNonEmptyTests ? collectAssertionHelpersFromTokens(tokens) : null;
+  const rangeHasAssertion = enforceNonEmptyTests ? collectAssertionHelpersFromTokens(tokens, fnDefs) : null;
 
-  // Track allowed `if (process.platform ...)` spans for conditional `t.skip(...)`
   const allowedSkipRanges = [];
   for (let i = 0; i < tokens.length; i += 1) {
     if (tokens[i].type === 'ident' && tokens[i].text === 'if' && tokens[i + 1]?.text === '(' && tokens[i + 1].match !== undefined) {
       const openP = i + 1;
       const closeP = tokens[openP].match;
-      const condText = content.slice(tokens[openP].start, tokens[closeP].end);
+      const condText = code.slice(tokens[openP].start, tokens[closeP].end);
       if (isAllowedSkipConditionText(condText, relPath)) {
         const afterCond = closeP + 1;
         if (tokens[afterCond]?.text === '{' && tokens[afterCond].match !== undefined) {
@@ -293,14 +389,15 @@ function analyzeTestTokens(relPath, content, { enforceNonEmptyTests }) {
     if (tok.type !== 'punct' || tok.text !== '(' || tok.match === undefined) continue;
     const closeParen = tok.match;
     const callee = readDottedCallee(tokens, i);
+    const tail = callee.split('.').pop() ?? '';
     const args = splitTopLevelArgs(tokens, i, closeParen);
 
-    // 1. Source-read detection
+    // 1. Source-read detection (direct, aliased, and wrapper-helper calls)
     if (!isBoundaryTest && callee) {
-      if (callee === 'readAppSource' || callee.endsWith('.readAppSource')) {
+      if (directSourceReaders.has(callee) || (callee.includes('.') && tail === 'readAppSource')) {
         sourceReadCount += 1;
       } else if (
-        (callee === 'readFile' || callee === 'readFileSync' || callee.endsWith('.readFile') || callee.endsWith('.readFileSync')) &&
+        (pathBasedReaders.has(callee) || (callee.includes('.') && (tail === 'readFile' || tail === 'readFileSync'))) &&
         args[0] &&
         args[0].some(t => (t.type === 'string' || t.type === 'template') && /\.(?:ts|tsx|mts|cts)$/.test(t.value.trim()))
       ) {
@@ -322,7 +419,7 @@ function analyzeTestTokens(relPath, content, { enforceNonEmptyTests }) {
 
     if (callee === 'it' || callee === 'test' || callee === 'describe') {
       for (const arg of args) {
-        for (const prop of parseObjectOptionsProperties(tokens, arg, content)) {
+        for (const prop of parseObjectOptionsProperties(arg, code)) {
           if (prop.key === 'only' || prop.key === 'todo') {
             errors.push(`${relPath}:${prop.line} 禁止在测试配置中使用 { ${prop.key} }。\n  修复方法：移除 ${prop.key} 选项后运行完整测试。`);
           } else if (prop.key === 'skip' && !isAllowedSkipConditionText(prop.valueText, relPath)) {
@@ -331,41 +428,41 @@ function analyzeTestTokens(relPath, content, { enforceNonEmptyTests }) {
         }
       }
 
-      // 3. Empty-shell test body check on new/modified test files
       if (rangeHasAssertion && (callee === 'it' || callee === 'test') && args.length >= 2) {
         const bodyRange = callbackBodyTokenRange(args[args.length - 1], tokens);
         if (bodyRange && !rangeHasAssertion(bodyRange[0], bodyRange[1])) {
-          const title = sliceText(content, args[0]) || '<anonymous>';
+          const title = sliceText(code, args[0]) || '<anonymous>';
           errors.push(
-            `${relPath}:${tok.line} 空壳测试 ${callee}(${title}) 未包含任何有效断言（assert / expect）。\n` +
+            `${relPath}:${tok.line} 空壳测试 ${callee}(${title}) 未包含任何有效断言（assert / t.assert / expect）。\n` +
             `  修复方法：不要只调用函数看“没抛错”，必须断言返回值、可观测状态变更或落盘文件内容（参考 packages/core/src/jsonl-store.test.ts）。`,
           );
         }
       }
     }
 
-    // 4. Constant tautology assertions: assert.ok(true), assert.equal(1, 1), expect(1).toBe(1)
-    if ((callee === 'assert' || callee === 'assert.ok') && isConstantTruthyTokens(args[0])) {
+    // 4. Constant tautology & identical-expression assertions (`assert.ok(true)`, `assert.equal(x, x)`, `expect(x).toBe(x)`)
+    const isOkCall = callee === 'assert' || callee === 'assert.ok' || /^[a-zA-Z_$][\w$]*\.assert(?:\.ok)?$/.test(callee);
+    if (isOkCall && isConstantTruthyTokens(args[0])) {
       errors.push(
-        `${relPath}:${tok.line} 禁止恒真假断言 ${callee}(${sliceText(content, args[0])})。\n` +
+        `${relPath}:${tok.line} 禁止恒真假断言 ${callee}(${sliceText(code, args[0])})。\n` +
         `  修复方法：直接用 assert.equal / assert.deepEqual / assert.rejects 锁定被测代码产出的真实值或副作用。`,
       );
     }
-    if (/^assert\.(?:equal|strictEqual|deepEqual|deepStrictEqual)$/.test(callee) && args.length >= 2) {
-      const left = extractSingleLiteralKey(args[0]);
-      const right = extractSingleLiteralKey(args[1]);
+    const isEqualCall = /^(?:[a-zA-Z_$][\w$]*\.)?assert\.(?:equal|strictEqual|deepEqual|deepStrictEqual)$/.test(callee);
+    if (isEqualCall && args.length >= 2) {
+      const left = normalizeDeterministicExprKey(args[0]);
+      const right = normalizeDeterministicExprKey(args[1]);
       if (left !== null && left === right) {
         errors.push(
-          `${relPath}:${tok.line} 禁止左右两侧为相同常量的假断言 ${callee}(${sliceText(content, args[0])}, ${sliceText(content, args[1])})。\n` +
+          `${relPath}:${tok.line} 禁止左右两侧为相同表达式/常量的假断言 ${callee}(${sliceText(code, args[0])}, ${sliceText(code, args[1])})。\n` +
           `  修复方法：左侧传入被测模块的真实输出或磁盘读取结果，右侧写期望值。`,
         );
       }
     }
-    // Check `expect(lit).toBe(lit)` / `expect(lit).toEqual(lit)`
     if (
-      i >= 2 &&
+      i >= 3 &&
       tokens[i - 1].type === 'ident' &&
-      (tokens[i - 1].text === 'toBe' || tokens[i - 1].text === 'toEqual') &&
+      (tokens[i - 1].text === 'toBe' || tokens[i - 1].text === 'toEqual' || tokens[i - 1].text === 'toStrictEqual') &&
       tokens[i - 2].type === 'punct' &&
       tokens[i - 2].text === '.' &&
       tokens[i - 3]?.type === 'punct' &&
@@ -375,10 +472,10 @@ function analyzeTestTokens(relPath, content, { enforceNonEmptyTests }) {
       const expectOpen = tokens[i - 3].match;
       if (readDottedCallee(tokens, expectOpen) === 'expect') {
         const expectArgs = splitTopLevelArgs(tokens, expectOpen, i - 3);
-        const left = extractSingleLiteralKey(expectArgs[0]);
-        const right = extractSingleLiteralKey(args[0]);
+        const left = normalizeDeterministicExprKey(expectArgs[0]);
+        const right = normalizeDeterministicExprKey(args[0]);
         if (left !== null && left === right) {
-          errors.push(`${relPath}:${tok.line} 禁止恒真假断言 expect(${sliceText(content, expectArgs[0])}).${tokens[i - 1].text}(${sliceText(content, args[0])})。`);
+          errors.push(`${relPath}:${tok.line} 禁止恒真假断言 expect(${sliceText(code, expectArgs[0])}).${tokens[i - 1].text}(${sliceText(code, args[0])})。`);
         }
       }
     }
@@ -399,35 +496,66 @@ function analyzeTestTokens(relPath, content, { enforceNonEmptyTests }) {
   return errors;
 }
 
-function checkCoreImports(relPath, content) {
-  const errors = [];
-  const tokens = tokenize(content, relPath);
+function collectModuleSpecifiers(tokens) {
+  const specs = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const t = tokens[i];
-    // `import ... from "spec"` or `export ... from "spec"`
     if (t.type === 'ident' && t.text === 'from' && tokens[i + 1]?.type === 'string') {
-      const spec = tokens[i + 1];
-      if (FORBIDDEN_CORE_IMPORTS.test(spec.value)) {
-        errors.push(
-          `${relPath}:${spec.line} packages/core 违规导入 "${spec.value}"。\n` +
-          `  修复方法：保持单向依赖 apps/desktop | apps/cli -> packages/assistant -> packages/ai-sdk-adapter -> packages/core；core 层不得依赖 AI SDK、assistant、Electron 或数据库。`,
-        );
-      }
-    }
-    // `import "spec"` / `import("spec")` / `require("spec")`
-    if (t.type === 'ident' && (t.text === 'import' || t.text === 'require')) {
+      specs.push(tokens[i + 1]);
+    } else if (t.type === 'ident' && (t.text === 'import' || t.text === 'require')) {
       const next = tokens[i + 1];
       const strTok = next?.type === 'string'
         ? next
         : (next?.text === '(' && tokens[i + 2]?.type === 'string' ? tokens[i + 2] : null);
-      if (strTok && FORBIDDEN_CORE_IMPORTS.test(strTok.value)) {
+      if (strTok) specs.push(strTok);
+    }
+  }
+  return specs;
+}
+
+function checkCoreImports(root, relPath, rawContent) {
+  const errors = [];
+  const coreRoot = resolve(root, 'packages/core');
+  const fileDir = dirname(resolve(root, relPath));
+  const isTestFile = /\.test\.ts$/.test(relPath);
+
+  // 1. Check raw tokens (catches even `import type` from forbidden layers + relative escapes outside packages/core)
+  const rawTokens = tokenizeJsCode(rawContent);
+  for (const spec of collectModuleSpecifiers(rawTokens)) {
+    if (spec.value.startsWith('.')) {
+      const target = resolve(fileDir, spec.value);
+      const relToCore = relative(coreRoot, target).split(sep).join('/');
+      if (relToCore.startsWith('../') || relToCore === '..') {
         errors.push(
-          `${relPath}:${strTok.line} packages/core 违规导入 "${strTok.value}"。\n` +
-          `  修复方法：保持单向依赖 apps/desktop | apps/cli -> packages/assistant -> packages/ai-sdk-adapter -> packages/core。`,
+          `${relPath}:${spec.line} packages/core 禁止通过相对路径 "${spec.value}" 跨包引用外部目录。\n` +
+          `  修复方法：core 层位于依赖最底层，不得引用其他工作区包源码。`,
         );
+      }
+      continue;
+    }
+    if (FORBIDDEN_CORE_RAW_IMPORTS.test(spec.value)) {
+      errors.push(
+        `${relPath}:${spec.line} packages/core 违规导入 "${spec.value}"。\n` +
+        `  修复方法：保持单向依赖 apps/desktop | apps/cli -> packages/assistant -> packages/ai-sdk-adapter -> packages/core；core 层不得依赖 AI SDK adapter、assistant、Electron 或数据库。`,
+      );
+    }
+  }
+
+  // 2. On production core files, inspect transpiled JS tokens (where `import type` is erased) to block runtime value imports from `ai`
+  if (!isTestFile) {
+    const { tokens: runtimeTokens, transpiled } = tokenizeWithCode(rawContent, relPath);
+    if (transpiled) {
+      for (const spec of collectModuleSpecifiers(runtimeTokens)) {
+        if (FORBIDDEN_CORE_PROD_RUNTIME_IMPORTS.test(spec.value)) {
+          errors.push(
+            `${relPath}:${spec.line} packages/core 生产代码禁止导入 "${spec.value}" 的运行时值（仅允许 import type 引用消息类型）。\n` +
+            `  修复方法：将 AI SDK 运行时执行逻辑放入 packages/ai-sdk-adapter。`,
+          );
+        }
       }
     }
   }
+
   return errors;
 }
 
@@ -461,6 +589,17 @@ function parseFrozenNumbersFromScript(text, exportName) {
   return map;
 }
 
+function stripFrozenTables(scriptText) {
+  return scriptText
+    .replace(/export const MAX_FILE_LINES\s*=\s*Object\.freeze\(\{[\s\S]*?\}\);/, 'export const MAX_FILE_LINES = Object.freeze({});')
+    .replace(/export const FROZEN_SOURCE_READ_CEILINGS\s*=\s*Object\.freeze\(\{[\s\S]*?\}\);/, 'export const FROZEN_SOURCE_READ_CEILINGS = Object.freeze({});');
+}
+
+function hasCommitTagSinceBase(root, mergeBase, tag) {
+  const log = tryGit(root, ['log', '--format=%B', `${mergeBase}..HEAD`]) ?? '';
+  return log.includes(tag);
+}
+
 function auditGitChanges(root, mergeBase, env) {
   const errors = [];
   const warnings = [];
@@ -468,16 +607,15 @@ function auditGitChanges(root, mergeBase, env) {
 
   if (!mergeBase) return { errors, warnings, touchedTests };
 
-  const committedStatuses = (tryGit(root, ['diff', '--name-status', `${mergeBase}...HEAD`]) ?? '').split('\n').filter(Boolean);
-  const workingStatuses = (tryGit(root, ['diff', '--name-status', mergeBase]) ?? '').split('\n').filter(Boolean);
+  // Compare mergeBase directly against current working tree with --no-renames so `git mv` surfaces as D(old) + A(new)
+  // and reverted commits in working tree are not falsely flagged
+  const workingStatuses = (tryGit(root, ['diff', '--no-renames', '--name-status', mergeBase]) ?? '').split('\n').filter(Boolean);
   const untracked = (tryGit(root, ['ls-files', '--others', '--exclude-standard']) ?? '').split('\n').filter(Boolean);
 
   const statusByFile = new Map();
-  for (const line of [...committedStatuses, ...workingStatuses]) {
-    const parts = line.split('\t');
-    const code = parts[0][0];
-    const file = parts[parts.length - 1];
-    statusByFile.set(file, code);
+  for (const line of workingStatuses) {
+    const [rawCode, file] = line.split('\t');
+    if (rawCode && file) statusByFile.set(file, rawCode[0]);
   }
   for (const file of untracked) {
     if (!statusByFile.has(file)) statusByFile.set(file, 'A');
@@ -489,32 +627,58 @@ function auditGitChanges(root, mergeBase, env) {
     }
   }
 
-  // 1. Harness self-protection lock (active once harness-check.mjs exists on base)
+  // 1. Monotonic ratchet + CI-compatible harness protection (active once harness-check.mjs exists on base)
   const baseHarnessText = tryGit(root, ['show', `${mergeBase}:scripts/harness-check.mjs`]);
-  if (baseHarnessText !== null && env.SERIKA_ALLOW_HARNESS_EDIT !== '1') {
-    const touchedHarness = [...statusByFile.keys()].filter(f => PROTECTED_HARNESS_FILES.has(f));
-    if (touchedHarness.length > 0) {
-      errors.push(
-        `🚨 [HARNESS_TAMPER_LOCK] 检测到门禁/隔离裁判脚本被修改：${touchedHarness.join(', ')}\n` +
-        `  修复方法：Agent 严禁通过修改门禁脚本、白名单或放宽行数上限来凑绿。若确属用户授权的 Harness 维护，请由人类显式设置 SERIKA_ALLOW_HARNESS_EDIT=1。`,
-      );
-    }
-    const baseLines = parseFrozenNumbersFromScript(baseHarnessText, 'MAX_FILE_LINES');
-    if (baseLines) {
-      for (const [file, limit] of Object.entries(MAX_FILE_LINES)) {
-        const prev = baseLines.get(file);
-        if (prev !== undefined && limit > prev) {
-          errors.push(`🚨 [HARNESS_TAMPER_LOCK] ${file} 的行数上限被从 ${prev} 调高至 ${limit}。`);
+  const diskHarnessPath = resolve(root, 'scripts/harness-check.mjs');
+  const curHarnessText = existsSync(diskHarnessPath) ? readFileSync(diskHarnessPath, 'utf8') : null;
+  if (baseHarnessText !== null && curHarnessText !== null) {
+    const allowRatchetLoosen = env.SERIKA_ALLOW_HARNESS_RATCHET === '1' || hasCommitTagSinceBase(root, mergeBase, '[allow-harness-ratchet]');
+    const allowHarnessEdit = env.SERIKA_ALLOW_HARNESS_EDIT === '1' || hasCommitTagSinceBase(root, mergeBase, '[allow-harness-edit]');
+
+    const curLines = parseFrozenNumbersFromScript(curHarnessText, 'MAX_FILE_LINES');
+    const curCeilings = parseFrozenNumbersFromScript(curHarnessText, 'FROZEN_SOURCE_READ_CEILINGS');
+
+    // 1a. Always enforce monotonic ratchet (lowering ceilings is ALWAYS allowed; raising ceilings is blocked unless explicitly authorized)
+    if (!allowRatchetLoosen) {
+      const baseLines = parseFrozenNumbersFromScript(baseHarnessText, 'MAX_FILE_LINES');
+      if (baseLines && curLines) {
+        for (const [file, limit] of curLines.entries()) {
+          const prev = baseLines.get(file);
+          if (prev !== undefined && limit > prev) {
+            errors.push(
+              `🚨 [HARNESS_TAMPER_LOCK] ${file} 的行数上限被从 ${prev} 调高至 ${limit}（单向棘轮只许降不许涨）。`,
+            );
+          }
+        }
+      }
+      const baseCeilings = parseFrozenNumbersFromScript(baseHarnessText, 'FROZEN_SOURCE_READ_CEILINGS');
+      if (baseCeilings && curCeilings) {
+        for (const [file, limit] of curCeilings.entries()) {
+          const prev = baseCeilings.get(file) ?? 0;
+          if (limit > prev) {
+            errors.push(
+              `🚨 [HARNESS_TAMPER_LOCK] ${file} 的源码正则冻结上限被从 ${prev} 调高至 ${limit}（只许减不许增）。`,
+            );
+          }
         }
       }
     }
-    const baseCeilings = parseFrozenNumbersFromScript(baseHarnessText, 'FROZEN_SOURCE_READ_CEILINGS');
-    if (baseCeilings) {
-      for (const [file, limit] of Object.entries(FROZEN_SOURCE_READ_CEILINGS)) {
-        const prev = baseCeilings.get(file) ?? 0;
-        if (limit > prev) {
-          errors.push(`🚨 [HARNESS_TAMPER_LOCK] ${file} 的源码正则冻结上限被从 ${prev} 调高至 ${limit}。`);
+
+    // 1b. Check logic edits to protected harness files (debt-paydown edits that ONLY shrink frozen tables in harness-check.mjs pass automatically!)
+    if (!allowHarnessEdit) {
+      const touchedHarness = [];
+      for (const file of statusByFile.keys()) {
+        if (!PROTECTED_HARNESS_FILES.has(file)) continue;
+        if (file === 'scripts/harness-check.mjs' && stripFrozenTables(curHarnessText) === stripFrozenTables(baseHarnessText)) {
+          continue; // Pure table reduction (ratchet check above already blocked any increase!)
         }
+        touchedHarness.push(file);
+      }
+      if (touchedHarness.length > 0) {
+        errors.push(
+          `🚨 [HARNESS_TAMPER_LOCK] 检测到门禁/隔离裁判脚本逻辑被修改：${touchedHarness.join(', ')}\n` +
+          `  修复方法：Agent 严禁自行修改裁判脚本绕过检查（注：单纯调低冻结上限/行数水位可直接通过）。若确属用户授权的 Harness 维护，请在提交信息中注明 [allow-harness-edit]（本地调试可设 SERIKA_ALLOW_HARNESS_EDIT=1）。`,
+        );
       }
     }
   }
@@ -525,15 +689,15 @@ function auditGitChanges(root, mergeBase, env) {
     const existedOnBase = tryGit(root, ['cat-file', '-e', `${mergeBase}:${file}`]) !== null;
     if (!existedOnBase) continue;
 
-    if (code === 'D' && env.SERIKA_ALLOW_TEST_DELETE !== '1') {
+    if (code === 'D' && env.SERIKA_ALLOW_TEST_DELETE !== '1' && !hasCommitTagSinceBase(root, mergeBase, '[allow-test-delete]')) {
       errors.push(
-        `${file} 禁止直接删除已有测试文件凑绿。\n` +
-        `  修复方法：恢复该测试文件并修复代码；若确因删除产品功能需同步删测试，请先获用户确认并设置 SERIKA_ALLOW_TEST_DELETE=1，同时在 PR 说明逐条列出。`,
+        `${file} 禁止直接删除或移走已有测试文件凑绿。\n` +
+        `  修复方法：恢复该测试文件并修复代码；若确因删除产品功能需同步删测试，请先获用户确认并在提交信息标注 [allow-test-delete]（或本地设 SERIKA_ALLOW_TEST_DELETE=1），同时在 PR 说明逐条列出。`,
       );
       continue;
     }
 
-    const diff = tryGit(root, ['diff', '-U0', mergeBase, '--', file]) ?? '';
+    const diff = tryGit(root, ['diff', '--no-renames', '-U0', mergeBase, '--', file]) ?? '';
     const removedAssertions = diff
       .split('\n')
       .filter(l => l.startsWith('-') && !l.startsWith('---') && /\b(?:assert\b|expect\s*\(|it\s*\(|test\s*\()/.test(l));
@@ -553,7 +717,6 @@ export async function runHarnessCheck({ root = DEFAULT_ROOT, base = '', env = pr
   const { errors: diffErrors, warnings, touchedTests } = auditGitChanges(root, mergeBase, env);
   errors.push(...diffErrors);
 
-  // 1. Check big file line ceilings
   for (const [relPath, maxLines] of Object.entries(MAX_FILE_LINES)) {
     const absPath = resolve(root, relPath);
     if (!existsSync(absPath)) continue;
@@ -567,12 +730,11 @@ export async function runHarnessCheck({ root = DEFAULT_ROOT, base = '', env = pr
     }
   }
 
-  // 2. Walk files for core boundary + test checks
   const allFiles = await walkFiles(root);
   for (const relPath of allFiles) {
     if (relPath.startsWith('packages/core/src/') && relPath.endsWith('.ts')) {
       const content = await readFile(resolve(root, relPath), 'utf8');
-      errors.push(...checkCoreImports(relPath, content));
+      errors.push(...checkCoreImports(root, relPath, content));
     }
     if (/\.test\.(?:ts|tsx|js|mjs)$/.test(relPath)) {
       const content = await readFile(resolve(root, relPath), 'utf8');

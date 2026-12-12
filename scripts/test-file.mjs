@@ -5,7 +5,6 @@ import { fileURLToPath } from 'node:url';
 import { runWithManagedHome } from './test-home.mjs';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
-const DESKTOP_ROOT = resolve(REPO_ROOT, 'apps/desktop');
 const TEST_FILE_PATTERN = /\.test\.(?:ts|tsx|js|mjs)$/;
 
 function splitArgs(argv) {
@@ -20,10 +19,10 @@ function splitArgs(argv) {
   };
 }
 
-function suggestTestSibling(absPath) {
+function suggestTestSibling(absPath, repoRoot) {
   const candidate = absPath.replace(/\.(ts|tsx|js|mjs)$/, '.test.$1');
   if (candidate !== absPath && existsSync(candidate)) {
-    return relative(REPO_ROOT, candidate).split(sep).join('/');
+    return relative(repoRoot, candidate).split(sep).join('/');
   }
   return null;
 }
@@ -46,7 +45,7 @@ export function classifyTestTargets(rawFiles, repoRoot = REPO_ROOT) {
       throw new Error(`[test:file] 找不到测试文件：${rel}`);
     }
     if (!TEST_FILE_PATTERN.test(rel)) {
-      const sibling = suggestTestSibling(abs);
+      const sibling = suggestTestSibling(abs, repoRoot);
       const hint = sibling ? `。如果你想跑对应单测，请执行：pnpm test:file ${sibling}` : '';
       throw new Error(`[test:file] 不是 *.test.{ts,tsx,js,mjs} 测试文件：${rel}${hint}`);
     }
@@ -78,10 +77,7 @@ export function classifyTestTargets(rawFiles, repoRoot = REPO_ROOT) {
 
 function buildRuntimeIfNeeded(repoRoot) {
   const tscResult = spawnSync('pnpm', ['build:runtime'], { cwd: repoRoot, stdio: 'inherit' });
-  if (tscResult.status !== 0) {
-    return tscResult.status ?? 1;
-  }
-  return 0;
+  return tscResult.status ?? 1;
 }
 
 async function runCommandIsolated(command, cwd = REPO_ROOT) {

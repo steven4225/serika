@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { watch } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -23,17 +23,6 @@ export async function metadata(root) {
   return entries;
 }
 
-function detectActiveDailyDaemon(realRoot) {
-  if (process.platform === 'win32') return false;
-  try {
-    const out = execFileSync('ps', ['-axo', 'command='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    return out.split('\n').some(line =>
-      (line.includes('task-worker-entry.js') || line.includes('resident-entry.js')) && line.includes(realRoot));
-  } catch {
-    return false;
-  }
-}
-
 export async function guardedRun({ home, command, protectedRoot = join(userInfo().homedir, '.serika') }) {
   const isolatedHome = canonical(home), temporaryRoots = [canonical(tmpdir()), ...(process.platform === "win32" ? [] : [canonical("/tmp")])], realRoot = canonical(protectedRoot);
   assert.ok(temporaryRoots.some(root => isolatedHome.startsWith(root + sep)), '--home must be an absolute temporary directory');
@@ -43,10 +32,7 @@ export async function guardedRun({ home, command, protectedRoot = join(userInfo(
   const violationFile = join(output, 'violations.jsonl');
   await writeFile(violationFile, '');
   const isRealUserSerikaHome = realRoot === canonical(join(userInfo().homedir, '.serika'));
-  const envConcurrent = process.env.SERIKA_B2_RECORD_CONCURRENT_HOME;
-  const recordConcurrentChanges = isRealUserSerikaHome && (
-    envConcurrent === '1' || (envConcurrent !== '0' && detectActiveDailyDaemon(realRoot))
-  );
+  const recordConcurrentChanges = process.env.SERIKA_B2_RECORD_CONCURRENT_HOME === '1' && isRealUserSerikaHome;
   const before = await metadata(realRoot);
   const report = { runId: randomUUID(), startedAt: new Date().toISOString(), home: isolatedHome, protectedRoot: realRoot,
     command, recordConcurrentChanges, before, after: null, events: [], exitCode: null, signal: null, status: 'failed' };
@@ -72,7 +58,9 @@ export async function guardedRun({ home, command, protectedRoot = join(userInfo(
   const nodeOptions = existingNodeOptions.includes(preloadFlag)
     ? existingNodeOptions.trim()
     : `${existingNodeOptions} ${preloadFlag}`.trim();
-  const env = { ...process.env, TMPDIR: canonical(tmpdir()), HOME: isolatedHome, SERIKA_HOME: isolatedHome, RUNLOOM_HOME: isolatedHome,
+  const baseEnv = { ...process.env };
+  delete baseEnv.NODE_TEST_CONTEXT;
+  const env = { ...baseEnv, TMPDIR: canonical(tmpdir()), HOME: isolatedHome, SERIKA_HOME: isolatedHome, RUNLOOM_HOME: isolatedHome,
     SERIKA_TEST_HOME: isolatedHome, SERIKA_TEST_PROTECTED_ROOT: realRoot, SERIKA_TEST_VIOLATIONS: violationFile,
     NODE_OPTIONS: nodeOptions };
   const forward = stop;
@@ -95,8 +83,8 @@ export async function guardedRun({ home, command, protectedRoot = join(userInfo(
     await writeFile(join(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');
     console.log(JSON.stringify({ testHomeGuard: report.status, evidence: join(output, 'result.json'),
       violations: report.violations.length, changes: report.events.length, metadataUnchanged: report.metadataUnchanged }));
-    if (isRealUserSerikaHome && report.status === 'failed' && report.exitCode === 0 && !report.violations.length && (!report.metadataUnchanged || report.events.length > 0)) {
-      console.error('[test-home] 未检测到测试子进程直接写入受保护目录（violations=0），但测试期间 ~/.serika 发生了并发变更。若本机日用常驻进程正在运行，请设置 SERIKA_B2_RECORD_CONCURRENT_HOME=1 重跑。');
+    if (isRealUserSerikaHome && report.status === 'failed' && !report.violations.length && (!report.metadataUnchanged || report.events.length > 0)) {
+      console.error('[test-home] 未检测到测试 Node 子进程写入受保护目录（violations=0），但测试期间 ~/.serika 发生了并发变更。若本机日用常驻进程正在运行，请显式设置 SERIKA_B2_RECORD_CONCURRENT_HOME=1 重跑。');
     }
   }
   return report.status === 'passed' ? 0 : report.exitCode || 1;

@@ -1,11 +1,10 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { cp, mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
-import { stripTypeScriptTypes } from 'node:module';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { tokenize } from './js-tokens.mjs';
+import { isValidJsSyntax, readDottedCallee, tokenizeJsCode, transpileToJs } from './js-tokens.mjs';
 
 const DEFAULT_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const TEST_FILE_RE = /\.test\.(?:ts|tsx|js|mjs)$/;
@@ -34,14 +33,13 @@ function resolveMergeBase(root, requestedBase) {
 }
 
 function collectChangedPaths(root, mergeBase) {
-  const committed = (tryGit(root, ['diff', '--name-status', `${mergeBase}...HEAD`]) ?? '').split('\n').filter(Boolean);
-  const working = (tryGit(root, ['diff', '--name-status', mergeBase]) ?? '').split('\n').filter(Boolean);
+  const working = (tryGit(root, ['diff', '--no-renames', '--name-status', mergeBase]) ?? '').split('\n').filter(Boolean);
   const untracked = (tryGit(root, ['ls-files', '--others', '--exclude-standard']) ?? '').split('\n').filter(Boolean);
 
   const statusByFile = new Map();
-  for (const line of [...committed, ...working]) {
-    const parts = line.split('\t');
-    statusByFile.set(parts[parts.length - 1], parts[0][0]);
+  for (const line of working) {
+    const [rawCode, file] = line.split('\t');
+    if (rawCode && file) statusByFile.set(file, rawCode[0]);
   }
   for (const file of untracked) {
     if (!statusByFile.has(file)) statusByFile.set(file, 'A');
@@ -49,15 +47,18 @@ function collectChangedPaths(root, mergeBase) {
 
   const testFiles = [];
   const prodFiles = [];
+  const deletedProdFiles = [];
   for (const [file, code] of statusByFile.entries()) {
-    if (code === 'D') continue;
-    if (TEST_FILE_RE.test(file)) {
-      testFiles.push(file);
-    } else if (PROD_CODE_RE.test(file) && !IGNORED_PROD_RE.test(file) && !file.startsWith('docs/')) {
-      prodFiles.push(file);
+    const isTest = TEST_FILE_RE.test(file);
+    const isProd = !isTest && PROD_CODE_RE.test(file) && !IGNORED_PROD_RE.test(file) && !file.startsWith('docs/');
+    if (code === 'D') {
+      if (isProd) deletedProdFiles.push(file);
+      continue;
     }
+    if (isTest) testFiles.push(file);
+    else if (isProd) prodFiles.push(file);
   }
-  return { statusByFile, testFiles, prodFiles };
+  return { statusByFile, testFiles, prodFiles, deletedProdFiles };
 }
 
 function parseChangedLineNumbers(diffText) {
@@ -72,21 +73,104 @@ function parseChangedLineNumbers(diffText) {
   return changed;
 }
 
-export function generateMutationsForSource(relPath, source, changedLines) {
-  const tokens = tokenize(source, relPath);
-  const rawLines = source.split('\n');
-  const candidates = [];
+function findStatementEndIdx(tokens, startIdx, blockCloseIdx) {
+  let k = startIdx;
+  const startGenLine = tokens[startIdx].genLine;
+  while (k < blockCloseIdx) {
+    const cur = tokens[k];
+    if (cur.type === 'punct' && (cur.text === '(' || cur.text === '{' || cur.text === '[') && cur.match !== undefined && cur.match < blockCloseIdx) {
+      k = cur.match + 1;
+      continue;
+    }
+    if (cur.type === 'punct' && cur.text === ';') {
+      return k;
+    }
+    // ASI newline boundary when next token is on a new generated line and current token isn't binary/continuation
+    if (
+      k > startIdx &&
+      tokens[k + 1] &&
+      tokens[k + 1].genLine > Math.max(startGenLine, cur.genLine) &&
+      !(cur.type === 'punct' && /^[.,+*/%&|^?:=-]$|^=>$/.test(cur.text))
+    ) {
+      return k;
+    }
+    k += 1;
+  }
+  return blockCloseIdx - 1;
+}
 
-  // Identify loop header paren ranges (`while (...)`, `for (...)`) so we never create infinite loops
+function findStatementBlocks(tokens) {
+  const blocks = [];
+  const BLOCK_PREV_PUNCTS = new Set([')', '=>']);
+  const BLOCK_PREV_KEYWORDS = new Set(['else', 'try', 'finally', 'do']);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i];
+    if (t.type !== 'punct' || t.text !== '{' || t.match === undefined) continue;
+    const prev = tokens[i - 1];
+    if (!prev) continue;
+    if (
+      (prev.type === 'punct' && BLOCK_PREV_PUNCTS.has(prev.text)) ||
+      (prev.type === 'ident' && BLOCK_PREV_KEYWORDS.has(prev.text))
+    ) {
+      blocks.push([i, t.match]);
+    }
+  }
+  return blocks;
+}
+
+export function hasExecutableRuntimeCode(rawSource, relPath = 'file.ts') {
+  try {
+    const { code } = transpileToJs(rawSource, relPath);
+    const tokens = tokenizeJsCode(code);
+    return tokens.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export function generateMutationsForSource(relPath, rawSource, changedLines) {
+  let jsCode;
+  let lookupLine;
+  try {
+    const transpiled = transpileToJs(rawSource, relPath);
+    jsCode = transpiled.code;
+    lookupLine = transpiled.lookupLine;
+  } catch {
+    return [];
+  }
+
+  const tokens = tokenizeJsCode(jsCode, lookupLine);
+  const rawLines = rawSource.split('\n');
+  const candidates = [];
+  const seenMutated = new Set();
+
+  function addCandidate(line, description, mutatedJs) {
+    if (seenMutated.has(mutatedJs) || mutatedJs === jsCode) return;
+    if (!isValidJsSyntax(mutatedJs)) return;
+    seenMutated.add(mutatedJs);
+    candidates.push({ file: relPath, line, description, mutated: mutatedJs });
+  }
+
   const loopParenRanges = [];
+  const loopBodyRanges = [];
   for (let i = 0; i < tokens.length; i += 1) {
     if (tokens[i].type === 'ident' && (tokens[i].text === 'while' || tokens[i].text === 'for')) {
       if (tokens[i + 1]?.text === '(' && tokens[i + 1].match !== undefined) {
-        loopParenRanges.push([i + 1, tokens[i + 1].match]);
+        const closeP = tokens[i + 1].match;
+        loopParenRanges.push([i + 1, closeP]);
+        const bodyTok = tokens[closeP + 1];
+        if (bodyTok?.text === '{' && bodyTok.match !== undefined) {
+          loopBodyRanges.push([closeP + 1, bodyTok.match]);
+        } else if (bodyTok) {
+          loopBodyRanges.push([closeP + 1, findStatementEndIdx(tokens, closeP + 1, tokens.length)]);
+        }
       }
+    } else if (tokens[i].type === 'ident' && tokens[i].text === 'do' && tokens[i + 1]?.text === '{' && tokens[i + 1].match !== undefined) {
+      loopBodyRanges.push([i + 1, tokens[i + 1].match]);
     }
   }
   const inLoopHeader = idx => loopParenRanges.some(([s, e]) => idx >= s && idx <= e);
+  const inLoopBody = idx => loopBodyRanges.some(([s, e]) => idx >= s && idx <= e);
   const onChangedLine = line => (!changedLines || changedLines.has(line)) && !rawLines[line - 1]?.includes('process.platform');
 
   for (let i = 0; i < tokens.length; i += 1) {
@@ -100,26 +184,16 @@ export function generateMutationsForSource(relPath, source, changedLines) {
       if (closeP > openP + 1) {
         const condStart = tokens[openP + 1].start;
         const condEnd = tokens[closeP - 1].end;
-        const orig = source.slice(condStart, condEnd).trim();
-        if (orig !== 'false' && orig !== 'true' && !orig.includes('process.platform')) {
-          candidates.push({
-            file: relPath,
-            line: tok.line,
-            description: `if (${orig.slice(0, 40)}) -> if (false)`,
-            mutated: `${source.slice(0, condStart)}false${source.slice(condEnd)}`,
-          });
-          candidates.push({
-            file: relPath,
-            line: tok.line,
-            description: `if (${orig.slice(0, 40)}) -> if (true)`,
-            mutated: `${source.slice(0, condStart)}true${source.slice(condEnd)}`,
-          });
+        const orig = jsCode.slice(condStart, condEnd).trim();
+        if (orig !== 'false' && orig !== 'true') {
+          addCandidate(tok.line, `if (${orig.slice(0, 40)}) -> if (false)`, `${jsCode.slice(0, condStart)}false${jsCode.slice(condEnd)}`);
+          addCandidate(tok.line, `if (${orig.slice(0, 40)}) -> if (true)`, `${jsCode.slice(0, condStart)}true${jsCode.slice(condEnd)}`);
         }
       }
       continue;
     }
 
-    // 2. Comparison / equality operator flips
+    // 2. Comparison / equality operator flips (safe on pure transpiled JS: no TS generics or JSX tags exist!)
     const OP_FLIPS = {
       '===': '!==',
       '!==': '===',
@@ -132,51 +206,68 @@ export function generateMutationsForSource(relPath, source, changedLines) {
     };
     if (tok.type === 'punct' && OP_FLIPS[tok.text]) {
       const replacement = OP_FLIPS[tok.text];
-      candidates.push({
-        file: relPath,
-        line: tok.line,
-        description: `运算符 ${tok.text} -> ${replacement}`,
-        mutated: `${source.slice(0, tok.start)}${replacement}${source.slice(tok.end)}`,
-      });
+      addCandidate(tok.line, `运算符 ${tok.text} -> ${replacement}`, `${jsCode.slice(0, tok.start)}${replacement}${jsCode.slice(tok.end)}`);
       continue;
     }
 
-    // 3. `return <literal / negation>` sabotage
+    // 3. `return <expr>` sabotage (primitives, negations, AND object/call/identifier expressions)
     if (tok.type === 'ident' && tok.text === 'return' && tokens[i + 1]) {
       const next = tokens[i + 1];
       if (next.type === 'punct' && (next.text === ';' || next.text === '}')) continue;
+      if (next.genLine > tok.genLine) continue; // bare `return` with ASI
+
       if (next.type === 'ident' && (next.text === 'true' || next.text === 'false')) {
         const flipped = next.text === 'true' ? 'false' : 'true';
-        candidates.push({
-          file: relPath,
-          line: tok.line,
-          description: `return ${next.text} -> return ${flipped}`,
-          mutated: `${source.slice(0, next.start)}${flipped}${source.slice(next.end)}`,
-        });
+        addCandidate(tok.line, `return ${next.text} -> return ${flipped}`, `${jsCode.slice(0, next.start)}${flipped}${jsCode.slice(next.end)}`);
       } else if (next.type === 'number' && !Number.isNaN(next.value)) {
         const flipped = next.value === 0 ? '1' : '0';
-        candidates.push({
-          file: relPath,
-          line: tok.line,
-          description: `return ${next.text} -> return ${flipped}`,
-          mutated: `${source.slice(0, next.start)}${flipped}${source.slice(next.end)}`,
-        });
+        addCandidate(tok.line, `return ${next.text} -> return ${flipped}`, `${jsCode.slice(0, next.start)}${flipped}${jsCode.slice(next.end)}`);
       } else if (next.type === 'string') {
         const flipped = next.value === '__serika_mutant__' ? '"__serika_alt__"' : '"__serika_mutant__"';
-        candidates.push({
-          file: relPath,
-          line: tok.line,
-          description: `return ${next.text} -> return ${flipped}`,
-          mutated: `${source.slice(0, next.start)}${flipped}${source.slice(next.end)}`,
-        });
+        addCandidate(tok.line, `return ${next.text} -> return ${flipped}`, `${jsCode.slice(0, next.start)}${flipped}${jsCode.slice(next.end)}`);
       } else if (next.type === 'punct' && next.text === '!' && tokens[i + 2]) {
-        candidates.push({
-          file: relPath,
-          line: tok.line,
-          description: '移除 return 后的逻辑取反 !',
-          mutated: `${source.slice(0, next.start)} ${source.slice(next.end)}`,
-        });
+        addCandidate(tok.line, '移除 return 后的逻辑取反 !', `${jsCode.slice(0, next.start)} ${jsCode.slice(next.end)}`);
+      } else if (!(next.type === 'ident' && (next.text === 'null' || next.text === 'undefined'))) {
+        // Non-primitive return (`return { id }`, `return compute(x)`, `return items`) -> `return null`
+        const stmtEnd = findStatementEndIdx(tokens, i, tokens.length);
+        const exprEndToken = tokens[stmtEnd]?.text === ';' ? tokens[stmtEnd - 1] : tokens[stmtEnd];
+        if (exprEndToken && exprEndToken.end > next.start) {
+          const preview = jsCode.slice(next.start, exprEndToken.end).replace(/\s+/g, ' ').slice(0, 32);
+          addCandidate(tok.line, `return ${preview} -> return null`, `${jsCode.slice(0, next.start)}null${jsCode.slice(exprEndToken.end)}`);
+        }
       }
+    }
+  }
+
+  // 4. Side-effect statements inside function/control-flow blocks (`await write(...)`, `store.save(...)`)
+  for (const [openB, closeB] of findStatementBlocks(tokens)) {
+    let idx = openB + 1;
+    while (idx < closeB) {
+      const stmtFirst = tokens[idx];
+      const stmtEnd = findStatementEndIdx(tokens, idx, closeB);
+      const nextIdx = stmtEnd + 1;
+
+      if (onChangedLine(stmtFirst.line) && !inLoopBody(idx)) {
+        const isAwaitStmt = stmtFirst.type === 'ident' && stmtFirst.text === 'await';
+        let isCallStmt = false;
+        if (!isAwaitStmt && stmtFirst.type === 'ident' && !['const', 'let', 'var', 'return', 'throw', 'if', 'for', 'while', 'switch', 'try', 'function', 'class', 'super'].includes(stmtFirst.text)) {
+          // Check if statement starts with `callee(...)` (not `console.*`)
+          let p = idx;
+          while (p < stmtEnd && (tokens[p].type === 'ident' || tokens[p].text === '.' || tokens[p].text === '?.')) p += 1;
+          if (tokens[p]?.text === '(') {
+            const callee = readDottedCallee(tokens, p);
+            if (callee && !callee.startsWith('console.') && callee !== 'super') isCallStmt = true;
+          }
+        }
+        if (isAwaitStmt || isCallStmt) {
+          const endTok = tokens[stmtEnd];
+          if (endTok && endTok.end > stmtFirst.start) {
+            const preview = jsCode.slice(stmtFirst.start, endTok.end).replace(/\s+/g, ' ').slice(0, 36);
+            addCandidate(stmtFirst.line, `移除副作用语句 ${preview}`, `${jsCode.slice(0, stmtFirst.start)}void 0;${jsCode.slice(endTok.end)}`);
+          }
+        }
+      }
+      idx = Math.max(idx + 1, nextIdx);
     }
   }
 
@@ -214,6 +305,10 @@ function isMissingSymbolOutput(output) {
   return /ERR_MODULE_NOT_FOUND|Cannot find module|does not provide an export named|is not a function|is not exported/i.test(output);
 }
 
+function isSyntaxCrashOutput(output) {
+  return /\bSyntaxError:|Transform failed with \d+ error/i.test(output);
+}
+
 function runtimeDistTarget(wtDir, relPath) {
   const m = relPath.match(/^(packages\/[^/]+|apps\/cli)\/src\/(.+)\.ts$/);
   if (!m) return null;
@@ -221,15 +316,14 @@ function runtimeDistTarget(wtDir, relPath) {
 }
 
 async function syncWorkingTreeToScratch(srcRoot, wtDir) {
-  const modified = (tryGit(srcRoot, ['diff', '--name-status', 'HEAD']) ?? '').split('\n').filter(Boolean);
+  const modified = (tryGit(srcRoot, ['diff', '--no-renames', '--name-status', 'HEAD']) ?? '').split('\n').filter(Boolean);
   const untracked = (tryGit(srcRoot, ['ls-files', '--others', '--exclude-standard']) ?? '').split('\n').filter(Boolean);
 
   for (const line of modified) {
-    const parts = line.split('\t');
-    const code = parts[0][0];
-    const rel = parts[parts.length - 1];
+    const [rawCode, rel] = line.split('\t');
+    if (!rawCode || !rel) continue;
     const dst = resolve(wtDir, rel);
-    if (code === 'D') {
+    if (rawCode[0] === 'D') {
       await rm(dst, { force: true });
     } else if (existsSync(resolve(srcRoot, rel))) {
       await mkdir(dirname(dst), { recursive: true });
@@ -246,36 +340,17 @@ async function syncWorkingTreeToScratch(srcRoot, wtDir) {
   }
 }
 
-function execCmd(cwd, cmd, args, timeout = TEST_TIMEOUT_MS) {
-  const childEnv = { ...process.env };
-  delete childEnv.NODE_TEST_CONTEXT;
-  const res = spawnSync(cmd, args, {
-    cwd,
-    encoding: 'utf8',
-    timeout,
-    env: childEnv,
-  });
-  const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
-  const timedOut = res.error?.code === 'ETIMEDOUT' || res.signal === 'SIGTERM';
-  return {
-    ok: !timedOut && res.status === 0,
-    status: timedOut ? 124 : (res.status ?? 1),
-    timedOut,
-    output: combined,
-  };
-}
-
 export async function proveTests({ repoRoot = DEFAULT_ROOT, base = '', explicitTests = [] } = {}) {
   const mergeBase = resolveMergeBase(repoRoot, base);
-  const { testFiles: detectedTests, prodFiles } = collectChangedPaths(repoRoot, mergeBase);
+  const { testFiles: detectedTests, prodFiles, deletedProdFiles } = collectChangedPaths(repoRoot, mergeBase);
   const testFiles = explicitTests.length > 0 ? explicitTests : detectedTests;
 
   if (testFiles.length === 0) {
-    if (prodFiles.length > 0) {
+    if (prodFiles.length > 0 || deletedProdFiles.length > 0) {
       return {
         ok: false,
         reason: 'NO_TESTS_FOR_CHANGES',
-        message: `❌ [test:prove] 检测到业务代码改动（${prodFiles.join(', ')}），但没有任何新增或修改的测试文件可供验真。`,
+        message: `❌ [test:prove] 检测到业务代码改动（${[...prodFiles, ...deletedProdFiles].join(', ')}），但没有任何新增或修改的测试文件可供验真。`,
       };
     }
     return { ok: true, skipped: true, message: 'ℹ️ [test:prove] 当前无业务或测试改动，无需回退验真。' };
@@ -283,6 +358,31 @@ export async function proveTests({ repoRoot = DEFAULT_ROOT, base = '', explicitT
 
   const scratchRoot = await mkdtemp(join(tmpdir(), 'serika-prove-'));
   const wtDir = join(scratchRoot, 'wt');
+  const homesRoot = join(scratchRoot, 'homes');
+  await mkdir(homesRoot, { recursive: true });
+  let runSeq = 0;
+
+  function execCmd(cwd, cmd, args, timeout = TEST_TIMEOUT_MS) {
+    runSeq += 1;
+    const childEnv = { ...process.env, SERIKA_TEST_HOME: join(homesRoot, `run-${runSeq}`) };
+    delete childEnv.NODE_TEST_CONTEXT;
+    delete childEnv.SERIKA_TEST_PROTECTED_ROOT;
+    delete childEnv.SERIKA_TEST_VIOLATIONS;
+    const res = spawnSync(cmd, args, {
+      cwd,
+      encoding: 'utf8',
+      timeout,
+      env: childEnv,
+    });
+    const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
+    const timedOut = res.error?.code === 'ETIMEDOUT' || res.signal === 'SIGTERM';
+    return {
+      ok: !timedOut && res.status === 0,
+      status: timedOut ? 124 : (res.status ?? 1),
+      timedOut,
+      output: combined,
+    };
+  }
 
   try {
     execFileSync('git', ['worktree', 'add', '--detach', wtDir, 'HEAD'], { cwd: repoRoot, stdio: 'ignore' });
@@ -299,14 +399,14 @@ export async function proveTests({ repoRoot = DEFAULT_ROOT, base = '', explicitT
       }
     }
 
-    const touchesDesktop = [...prodFiles, ...testFiles].some(f => f.startsWith('apps/desktop/'));
+    const touchesDesktop = [...prodFiles, ...deletedProdFiles, ...testFiles].some(f => f.startsWith('apps/desktop/'));
 
     const runTargetTests = ({ noBuild }) => {
       if (isMonorepo) {
-        const args = ['--no-warnings', 'scripts/test-file.mjs', ...(noBuild ? ['--no-build'] : []), ...testFiles];
+        const args = ['scripts/test-file.mjs', ...(noBuild ? ['--no-build'] : []), ...testFiles];
         return execCmd(wtDir, process.execPath, args, TEST_TIMEOUT_MS);
       }
-      return execCmd(wtDir, process.execPath, ['--no-warnings', '--test', ...testFiles], TEST_TIMEOUT_MS);
+      return execCmd(wtDir, process.execPath, ['--test', ...testFiles], TEST_TIMEOUT_MS);
     };
 
     // Stage 1: Current code must pass tests (and typecheck if desktop touched)
@@ -325,7 +425,7 @@ export async function proveTests({ repoRoot = DEFAULT_ROOT, base = '', explicitT
       }
     }
 
-    if (prodFiles.length === 0) {
+    if (prodFiles.length === 0 && deletedProdFiles.length === 0) {
       return {
         ok: true,
         reason: 'TEST_ONLY_GREEN',
@@ -336,35 +436,46 @@ export async function proveTests({ repoRoot = DEFAULT_ROOT, base = '', explicitT
     // Snapshot current production files & collect changed lines for Stage 3
     const currentProdContents = new Map();
     const allMutationCandidates = [];
+    let anyExecutableProdCode = false;
+
     for (const file of prodFiles) {
       const abs = join(wtDir, file);
       if (!existsSync(abs)) continue;
       const text = await readFile(abs, 'utf8');
       currentProdContents.set(file, text);
+      if (hasExecutableRuntimeCode(text, file)) anyExecutableProdCode = true;
 
       const existedOnBase = tryGit(wtDir, ['cat-file', '-e', `${mergeBase}:${file}`]) !== null;
       let changedLines = null;
       if (existedOnBase) {
-        const diff = tryGit(wtDir, ['diff', '-U0', mergeBase, '--', file]) ?? '';
+        const diff = tryGit(wtDir, ['diff', '--no-renames', '-U0', mergeBase, '--', file]) ?? '';
         changedLines = parseChangedLineNumbers(diff);
       }
       allMutationCandidates.push(...generateMutationsForSource(file, text, changedLines));
     }
 
-    // Stage 2: Base Revert Probe
+    // Stage 2: Base Revert Probe (restore both modified/added prodFiles AND deletedProdFiles)
     let baseRevertKilled = false;
     let baseRevertInconclusive = false;
 
     for (const file of prodFiles) {
       const abs = join(wtDir, file);
-      const baseBlob = tryGit(wtDir, ['show', `${mergeBase}:${file}`]);
-      if (baseBlob === null) {
+      const existedOnBase = tryGit(wtDir, ['cat-file', '-e', `${mergeBase}:${file}`]) !== null;
+      if (!existedOnBase) {
         await rm(abs, { force: true });
         const distJs = runtimeDistTarget(wtDir, file);
         if (distJs) await rm(distJs, { force: true });
       } else {
-        // Preserve trailing newline deleted by trim() in tryGit
         const rawBase = execFileSync('git', ['show', `${mergeBase}:${file}`], { cwd: wtDir, encoding: 'utf8' });
+        await mkdir(dirname(abs), { recursive: true });
+        await writeFile(abs, rawBase);
+      }
+    }
+    for (const file of deletedProdFiles) {
+      const existedOnBase = tryGit(wtDir, ['cat-file', '-e', `${mergeBase}:${file}`]) !== null;
+      if (existedOnBase) {
+        const rawBase = execFileSync('git', ['show', `${mergeBase}:${file}`], { cwd: wtDir, encoding: 'utf8' });
+        const abs = join(wtDir, file);
         await mkdir(dirname(abs), { recursive: true });
         await writeFile(abs, rawBase);
       }
@@ -389,19 +500,24 @@ export async function proveTests({ repoRoot = DEFAULT_ROOT, base = '', explicitT
           ok: false,
           reason: 'FAKE_TEST_BASE_REVERT_PASSED',
           message:
-            `❌ [FAKE_TEST_DETECTED] 回退业务代码（${prodFiles.join(', ')}）到基准版本后，你的新测试（${testFiles.join(', ')}）依然编译并全部通过！\n` +
+            `❌ [FAKE_TEST_DETECTED] 回退业务代码（${[...prodFiles, ...deletedProdFiles].join(', ')}）到基准版本后，你的新测试（${testFiles.join(', ')}）依然编译并全部通过！\n` +
             `  原因：该测试并未真实验证本次业务改动（常见于只测了 Mock 替身、恒真条件或原本就通过的旧路径）。\n` +
             `  修复方法：调用真实被测模块，针对本次修改前会失败、修改后才通过的真实输入与边界做精确断言。`,
         };
       }
-      if (isMissingSymbolOutput(revertRun.output)) {
+      if (isMissingSymbolOutput(revertRun.output) || isSyntaxCrashOutput(revertRun.output)) {
         baseRevertInconclusive = true;
       } else {
         baseRevertKilled = true;
       }
     }
 
-    // Restore current production files & rebuild runtime dist once for fast Stage 3 mutations
+    // Restore current production files & re-delete deletedProdFiles, then rebuild runtime dist once
+    for (const file of deletedProdFiles) {
+      await rm(join(wtDir, file), { force: true });
+      const distJs = runtimeDistTarget(wtDir, file);
+      if (distJs) await rm(distJs, { force: true });
+    }
     for (const [file, content] of currentProdContents.entries()) {
       const abs = join(wtDir, file);
       await mkdir(dirname(abs), { recursive: true });
@@ -414,8 +530,9 @@ export async function proveTests({ repoRoot = DEFAULT_ROOT, base = '', explicitT
       }
     }
 
-    // Stage 3: Diff-Scoped Code Mutation Probe
+    // Stage 3: Diff-Scoped Code Mutation Probe (pure syntax-checked JS mutants)
     const mutants = selectDiverseMutants(allMutationCandidates, MAX_MUTANTS);
+    let testedMutants = 0;
     let killed = 0;
     const survived = [];
 
@@ -423,19 +540,11 @@ export async function proveTests({ repoRoot = DEFAULT_ROOT, base = '', explicitT
       const distTarget = isMonorepo ? runtimeDistTarget(wtDir, mutant.file) : null;
       if (distTarget && existsSync(distTarget)) {
         const origDist = await readFile(distTarget, 'utf8');
-        let transpiled;
-        try {
-          transpiled = stripTypeScriptTypes(mutant.mutated, { mode: 'transform' });
-        } catch {
-          try {
-            transpiled = stripTypeScriptTypes(mutant.mutated, { mode: 'strip' });
-          } catch {
-            continue;
-          }
-        }
-        await writeFile(distTarget, transpiled);
+        await writeFile(distTarget, mutant.mutated);
         try {
           const run = runTargetTests({ noBuild: true });
+          if (isSyntaxCrashOutput(run.output)) continue;
+          testedMutants += 1;
           if (!run.ok) killed += 1;
           else survived.push(mutant);
         } finally {
@@ -444,9 +553,12 @@ export async function proveTests({ repoRoot = DEFAULT_ROOT, base = '', explicitT
       } else {
         const abs = join(wtDir, mutant.file);
         const origSrc = currentProdContents.get(mutant.file);
+        if (origSrc === undefined) continue;
         await writeFile(abs, mutant.mutated);
         try {
           const run = runTargetTests({ noBuild: true });
+          if (isSyntaxCrashOutput(run.output)) continue;
+          testedMutants += 1;
           if (!run.ok) killed += 1;
           else survived.push(mutant);
         } finally {
@@ -455,39 +567,49 @@ export async function proveTests({ repoRoot = DEFAULT_ROOT, base = '', explicitT
       }
     }
 
-    if (mutants.length > 0 && killed === 0) {
+    if (testedMutants > 0 && killed === 0) {
       const list = survived.map(s => `  - ${s.file}:${s.line} (${s.description})`).join('\n');
       return {
         ok: false,
         reason: 'FAKE_TEST_ALL_MUTANTS_SURVIVED',
         message:
-          `❌ [FAKE_TEST_DETECTED] 对本次改动的业务代码施加了 ${mutants.length} 处逻辑破坏（翻转条件 / 篡改返回值），新测试居然 100% 照样通过（0/${mutants.length} 被捕获）：\n${list}\n` +
-          `  修复方法：测试只导入或调用了新函数却没有校验真实结果/副作用；请补充正反分支与破坏性输入的精确断言。`,
+          `❌ [FAKE_TEST_DETECTED] 对本次改动的业务代码施加了 ${testedMutants} 处逻辑破坏（翻转条件 / 篡改返回值 / 移除副作用），新测试居然 100% 照样通过（0/${testedMutants} 被捕获）：\n${list}\n` +
+          `  修复方法：测试只导入或调用了函数却没有校验真实结果/副作用；请补充正反分支与落盘结果的精确断言。`,
       };
     }
 
-    if (baseRevertInconclusive && mutants.length > 0 && killed * 2 < mutants.length) {
-      const list = survived.map(s => `  - ${s.file}:${s.line} (${s.description})`).join('\n');
-      return {
-        ok: false,
-        reason: 'WEAK_TEST_LOW_MUTATION_SCORE',
-        message:
-          `❌ [WEAK_TEST_DETECTED] 新增符号无法仅靠回退旧版验真，而在改动行变异测试中仅捕获了 ${killed}/${mutants.length} 处破坏（低于 50%），以下分支完全未被测试覆盖：\n${list}\n` +
-          `  修复方法：为上述存活分支补充边界与负例断言。`,
-      };
+    if (baseRevertInconclusive) {
+      if (testedMutants === 0 && anyExecutableProdCode && deletedProdFiles.length === 0) {
+        return {
+          ok: false,
+          reason: 'UNPROVEN_NEW_CODE',
+          message:
+            `❌ [UNPROVEN_TEST] 新增/改签名的业务代码（${prodFiles.join(', ')}）无法通过回退旧版验真，且未生成任何可执行变异探针（0 变异），无法证明测试有效。`,
+        };
+      }
+      if (testedMutants > 0 && killed * 2 < testedMutants) {
+        const list = survived.map(s => `  - ${s.file}:${s.line} (${s.description})`).join('\n');
+        return {
+          ok: false,
+          reason: 'WEAK_TEST_LOW_MUTATION_SCORE',
+          message:
+            `❌ [WEAK_TEST_DETECTED] 新增符号无法仅靠回退旧版验真，而在改动行变异测试中仅捕获了 ${killed}/${testedMutants} 处破坏（低于 50%），以下分支完全未被测试覆盖：\n${list}\n` +
+            `  修复方法：为上述存活分支补充边界与负例断言。`,
+        };
+      }
     }
 
     const summaryParts = [];
     if (baseRevertKilled) summaryParts.push('旧版代码回退已复现失败');
     else if (baseRevertInconclusive) summaryParts.push('基准版本含新增符号/签名变更');
-    if (mutants.length > 0) summaryParts.push(`改动逻辑变异捕获 ${killed}/${mutants.length}`);
+    if (testedMutants > 0) summaryParts.push(`改动逻辑变异捕获 ${killed}/${testedMutants}`);
 
     let msg = `✅ [test:prove] 测试真实性验证通过（${summaryParts.join('，')}）。`;
     if (survived.length > 0) {
       msg += `\nℹ️ 提示：仍有 ${survived.length} 处边界分支变异未被触发，可按需补强：\n` +
         survived.map(s => `  - ${s.file}:${s.line} (${s.description})`).join('\n');
     }
-    return { ok: true, baseRevertKilled, killed, totalMutants: mutants.length, survived, message: msg };
+    return { ok: true, baseRevertKilled, killed, totalMutants: testedMutants, survived, message: msg };
   } finally {
     tryGit(repoRoot, ['worktree', 'remove', '--force', wtDir]);
     await rm(scratchRoot, { recursive: true, force: true });
