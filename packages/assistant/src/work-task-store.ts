@@ -8,7 +8,7 @@ import { taskLifecycleStatuses, type TaskLifecycleStatus } from "./task-lifecycl
 import { creationReceipt, readCreationReceipt, type CreationReceipt } from "./creation-idempotency.js";
 import { matchesFileWritePath, readFileWriteReceipt, hasMatchingFileReadback, type ExecutionRecordStore, type ExecutionToolRecord } from "./execution-record-store.js";
 import { artifactReceiptPath, rejectSymlinkComponents, validateWorkspacePath } from "./workspace-path.js";
-import { invalidatesTaskTest, matchesTaskTestCommand } from "./work-task-shell-evidence.js";
+import { invalidatesTaskTest, matchesTaskTestCommand, type TaskTestToolInfo } from "./work-task-shell-evidence.js";
 import { workTaskPhase } from "./work-task-phase.js";
 
 export const WORK_TASK_FILE_MAX_BYTES = 512 * 1024;
@@ -498,18 +498,21 @@ class WorkTaskStoreImpl implements WorkTaskStore {
   readonly #now: () => Date;
   readonly #generateId: () => string;
   readonly #executionRecords: Pick<ExecutionRecordStore, "getRun"> | undefined;
+  readonly #toolMetadata: ((toolName: string) => TaskTestToolInfo | undefined) | undefined;
 
   constructor(tasks: TaskFilePort, options: {
     workspace: string;
     now?: () => Date;
     generateId?: () => string;
     executionRecords?: Pick<ExecutionRecordStore, "getRun">;
+    toolMetadata?: ((toolName: string) => TaskTestToolInfo | undefined) | undefined;
   }) {
     this.#tasks = tasks;
     this.#root = resolve(options.workspace);
     this.#now = options.now ?? (() => new Date());
     this.#generateId = options.generateId ?? randomUUID;
     this.#executionRecords = options.executionRecords;
+    this.#toolMetadata = options.toolMetadata;
   }
 
   async claimThread(threadId: string): Promise<FlockHandle> {
@@ -839,7 +842,7 @@ class WorkTaskStoreImpl implements WorkTaskStore {
     }
     if (candidate.kind === "tool") {
       if (tool.inputTruncated || tool.resultTruncated || !this.#validShellReceipt(tool, candidate) ||
-          run.tools.slice(run.tools.indexOf(tool) + 1).some(invalidatesTaskTest)) {
+          run.tools.slice(run.tools.indexOf(tool) + 1).some((item) => invalidatesTaskTest(item, this.#toolMetadata))) {
         raise("WORK_TASK_INVALID_INPUT", "Shell evidence does not match its execution receipt");
       }
       return;
@@ -975,7 +978,13 @@ class WorkTaskStoreImpl implements WorkTaskStore {
 
 export function createWorkTaskStore(
   tasks: TaskFilePort,
-  options: { workspace: string; now?: () => Date; generateId?: () => string; executionRecords?: Pick<ExecutionRecordStore, "getRun"> },
+  options: {
+    workspace: string;
+    now?: () => Date;
+    generateId?: () => string;
+    executionRecords?: Pick<ExecutionRecordStore, "getRun">;
+    toolMetadata?: ((toolName: string) => TaskTestToolInfo | undefined) | undefined;
+  },
 ): WorkTaskStore {
   return new WorkTaskStoreImpl(tasks, options);
 }

@@ -4,8 +4,12 @@ import { matchesFileWritePath, readFileWriteReceipt, hasMatchingFileReadback, ty
 import { rejectSymlinkComponents, validateWorkspacePath } from "./workspace-path.js";
 import { READ_FILE_MAX_BYTES } from "./read-file.js";
 import type { WorkTask, AcceptanceStatus, WorkTaskEvidence } from "./work-task-store.js";
-import { invalidatesTaskTest, matchesTaskTestCommand, shellCommand } from "./work-task-shell-evidence.js";
-export interface VerificationEnvironment { workspaceRoot: string | undefined; executionRecords: ExecutionRecordStore }
+import { invalidatesTaskTest, matchesTaskTestCommand, shellCommand, type TaskTestToolInfo } from "./work-task-shell-evidence.js";
+export interface VerificationEnvironment {
+  workspaceRoot: string | undefined;
+  executionRecords: ExecutionRecordStore;
+  toolMetadata?: ((toolName: string) => TaskTestToolInfo | undefined) | undefined;
+}
 
 function taskOwnsRun(task: WorkTask, run: ExecutionRunRecord): boolean {
   return run.threadId === task.threadId && run.workTaskId === task.id &&
@@ -37,7 +41,7 @@ export async function verifyAutomaticCriterion(
     }).at(-1);
     const succeeded = matchingShell?.status === "completed" && matchingShell.shell?.exitCode === 0 &&
       !matchingShell.resultTruncated && matchingShell.shell.timedOut === false && matchingShell.shell.cancelled === false &&
-      !latestRun.tools.slice(latestRun.tools.indexOf(matchingShell) + 1).some(invalidatesTaskTest);
+      !latestRun.tools.slice(latestRun.tools.indexOf(matchingShell) + 1).some((item) => invalidatesTaskTest(item, app.toolMetadata));
     return matchingShell === undefined || !succeeded
       ? { status: "failed", evidence: [], note: "No matching successful Shell receipt after the latest potentially mutating file, Shell or computer action was found. Run the required tests last; use the supplied test batch for multiple checks." }
       : {
