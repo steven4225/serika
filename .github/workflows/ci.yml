@@ -18,6 +18,8 @@ jobs:
         node: [22.13.0, 26.4.0]
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
@@ -25,8 +27,9 @@ jobs:
         with:
           cache: true
       - run: pnpm install --frozen-lockfile
+      - run: pnpm harness:check
       - run: pnpm typecheck
-      - run: SERIKA_TEST_HOME="$(mktemp -d)" pnpm test
+      - run: pnpm test
       - run: pnpm build
 
   runtime-minimum:
@@ -68,4 +71,4 @@ jobs:
         with:
           cache: true
       - run: pnpm install --frozen-lockfile
-      - run: SERIKA_TEST_HOME="$(mktemp -d)" pnpm desktop:check
+      - run: pnpm desktop:check
