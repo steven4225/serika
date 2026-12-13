@@ -1,3 +1,6 @@
+// [Golden Test Example — 运行时与存储落盘契约]
+// 标准写法：临时隔离目录 + 直调真实模块 + 必配真实破坏负例（畸形 JSON、重复项、并发 CAS、符号链接逃逸）
+// + 直接回读磁盘原始字节与精确错误码做断言，不测 Mock 替身。
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
