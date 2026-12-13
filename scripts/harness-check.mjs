@@ -627,57 +627,103 @@ function auditGitChanges(root, mergeBase, env) {
     }
   }
 
+  const ratchetOverrideSource = env.SERIKA_ALLOW_HARNESS_RATCHET === '1'
+    ? 'SERIKA_ALLOW_HARNESS_RATCHET=1'
+    : (hasCommitTagSinceBase(root, mergeBase, '[allow-harness-ratchet]') ? '[allow-harness-ratchet]' : '');
+  const editOverrideSource = env.SERIKA_ALLOW_HARNESS_EDIT === '1'
+    ? 'SERIKA_ALLOW_HARNESS_EDIT=1'
+    : (hasCommitTagSinceBase(root, mergeBase, '[allow-harness-edit]') ? '[allow-harness-edit]' : '');
+  const testDeleteOverrideSource = env.SERIKA_ALLOW_TEST_DELETE === '1'
+    ? 'SERIKA_ALLOW_TEST_DELETE=1'
+    : (hasCommitTagSinceBase(root, mergeBase, '[allow-test-delete]') ? '[allow-test-delete]' : '');
+
   // 1. Monotonic ratchet + CI-compatible harness protection (active once harness-check.mjs exists on base)
   const baseHarnessText = tryGit(root, ['show', `${mergeBase}:scripts/harness-check.mjs`]);
   const diskHarnessPath = resolve(root, 'scripts/harness-check.mjs');
   const curHarnessText = existsSync(diskHarnessPath) ? readFileSync(diskHarnessPath, 'utf8') : null;
-  if (baseHarnessText !== null && curHarnessText !== null) {
-    const allowRatchetLoosen = env.SERIKA_ALLOW_HARNESS_RATCHET === '1' || hasCommitTagSinceBase(root, mergeBase, '[allow-harness-ratchet]');
-    const allowHarnessEdit = env.SERIKA_ALLOW_HARNESS_EDIT === '1' || hasCommitTagSinceBase(root, mergeBase, '[allow-harness-edit]');
-
+  if (baseHarnessText !== null && curHarnessText === null) {
+    if (!editOverrideSource) {
+      errors.push(
+        '🚨 [HARNESS_TAMPER_LOCK] 检测到门禁脚本 scripts/harness-check.mjs 被删除或移走。\n' +
+        '  修复方法：恢复 scripts/harness-check.mjs；严禁通过删除门禁脚本绕过检查。',
+      );
+    } else {
+      warnings.push(
+        `⚠️ [HARNESS_OVERRIDE_AUDIT] 门禁脚本 scripts/harness-check.mjs 删除已通过 ${editOverrideSource} 豁免，审阅 PR 时请确认已获用户明确授权。`,
+      );
+    }
+  } else if (baseHarnessText !== null && curHarnessText !== null) {
+    const baseLines = parseFrozenNumbersFromScript(baseHarnessText, 'MAX_FILE_LINES');
     const curLines = parseFrozenNumbersFromScript(curHarnessText, 'MAX_FILE_LINES');
+    const baseCeilings = parseFrozenNumbersFromScript(baseHarnessText, 'FROZEN_SOURCE_READ_CEILINGS');
     const curCeilings = parseFrozenNumbersFromScript(curHarnessText, 'FROZEN_SOURCE_READ_CEILINGS');
 
-    // 1a. Always enforce monotonic ratchet (lowering ceilings is ALWAYS allowed; raising ceilings is blocked unless explicitly authorized)
-    if (!allowRatchetLoosen) {
-      const baseLines = parseFrozenNumbersFromScript(baseHarnessText, 'MAX_FILE_LINES');
-      if (baseLines && curLines) {
-        for (const [file, limit] of curLines.entries()) {
-          const prev = baseLines.get(file);
-          if (prev !== undefined && limit > prev) {
-            errors.push(
-              `🚨 [HARNESS_TAMPER_LOCK] ${file} 的行数上限被从 ${prev} 调高至 ${limit}（单向棘轮只许降不许涨）。`,
+    // 1a. Always enforce monotonic ratchet (lowering ceilings is ALWAYS allowed; raising or deleting active file caps is blocked)
+    const ratchetViolations = [];
+    if (baseLines && !curLines) {
+      ratchetViolations.push('🚨 [HARNESS_TAMPER_LOCK] MAX_FILE_LINES 冻结表结构被破坏或移除。');
+    } else if (baseLines && curLines) {
+      for (const [file, prev] of baseLines.entries()) {
+        const cur = curLines.get(file);
+        if (cur === undefined) {
+          if (existsSync(resolve(root, file))) {
+            ratchetViolations.push(
+              `🚨 [HARNESS_TAMPER_LOCK] ${file} 仍存在于仓库中，禁止从 MAX_FILE_LINES 中删除其行数上限（原上限 ${prev} 行）。`,
             );
           }
+        } else if (cur > prev) {
+          ratchetViolations.push(
+            `🚨 [HARNESS_TAMPER_LOCK] ${file} 的行数上限被从 ${prev} 调高至 ${cur}（单向棘轮只许降不许涨）。`,
+          );
         }
       }
-      const baseCeilings = parseFrozenNumbersFromScript(baseHarnessText, 'FROZEN_SOURCE_READ_CEILINGS');
-      if (baseCeilings && curCeilings) {
-        for (const [file, limit] of curCeilings.entries()) {
-          const prev = baseCeilings.get(file) ?? 0;
-          if (limit > prev) {
-            errors.push(
-              `🚨 [HARNESS_TAMPER_LOCK] ${file} 的源码正则冻结上限被从 ${prev} 调高至 ${limit}（只许减不许增）。`,
-            );
-          }
+    }
+    if (baseCeilings && !curCeilings) {
+      ratchetViolations.push('🚨 [HARNESS_TAMPER_LOCK] FROZEN_SOURCE_READ_CEILINGS 冻结表结构被破坏或移除。');
+    } else if (baseCeilings && curCeilings) {
+      for (const [file, limit] of curCeilings.entries()) {
+        const prev = baseCeilings.get(file) ?? 0;
+        if (limit > prev) {
+          ratchetViolations.push(
+            `🚨 [HARNESS_TAMPER_LOCK] ${file} 的源码正则冻结上限被从 ${prev} 调高至 ${limit}（只许减不许增）。`,
+          );
         }
       }
     }
 
-    // 1b. Check logic edits to protected harness files (debt-paydown edits that ONLY shrink frozen tables in harness-check.mjs pass automatically!)
-    if (!allowHarnessEdit) {
-      const touchedHarness = [];
-      for (const file of statusByFile.keys()) {
-        if (!PROTECTED_HARNESS_FILES.has(file)) continue;
-        if (file === 'scripts/harness-check.mjs' && stripFrozenTables(curHarnessText) === stripFrozenTables(baseHarnessText)) {
-          continue; // Pure table reduction (ratchet check above already blocked any increase!)
-        }
-        touchedHarness.push(file);
+    if (ratchetViolations.length > 0) {
+      if (!ratchetOverrideSource) {
+        errors.push(...ratchetViolations);
+      } else {
+        warnings.push(
+          `⚠️ [HARNESS_OVERRIDE_AUDIT] 棘轮上限放宽（${ratchetViolations.length} 处）已通过 ${ratchetOverrideSource} 豁免，审阅 PR 时请确认已获用户明确授权。`,
+        );
       }
-      if (touchedHarness.length > 0) {
+    }
+
+    // 1b. Check logic edits to protected harness files (debt-paydown edits that ONLY shrink frozen tables in harness-check.mjs pass automatically!)
+    const touchedHarness = [];
+    for (const file of statusByFile.keys()) {
+      if (!PROTECTED_HARNESS_FILES.has(file)) continue;
+      if (
+        file === 'scripts/harness-check.mjs' &&
+        curLines &&
+        curCeilings &&
+        stripFrozenTables(curHarnessText) === stripFrozenTables(baseHarnessText)
+      ) {
+        continue; // Pure table reduction (ratchet check above already blocked any increase or active-file cap removal!)
+      }
+      touchedHarness.push(file);
+    }
+    if (touchedHarness.length > 0) {
+      if (!editOverrideSource) {
         errors.push(
           `🚨 [HARNESS_TAMPER_LOCK] 检测到门禁/隔离裁判脚本逻辑被修改：${touchedHarness.join(', ')}\n` +
           `  修复方法：Agent 严禁自行修改裁判脚本绕过检查（注：单纯调低冻结上限/行数水位可直接通过）。若确属用户授权的 Harness 维护，请在提交信息中注明 [allow-harness-edit]（本地调试可设 SERIKA_ALLOW_HARNESS_EDIT=1）。`,
+        );
+      } else {
+        warnings.push(
+          `⚠️ [HARNESS_OVERRIDE_AUDIT] 门禁脚本修改（${touchedHarness.join(', ')}）已通过 ${editOverrideSource} 豁免，审阅 PR 时请确认已获用户明确授权。`,
         );
       }
     }
@@ -689,11 +735,17 @@ function auditGitChanges(root, mergeBase, env) {
     const existedOnBase = tryGit(root, ['cat-file', '-e', `${mergeBase}:${file}`]) !== null;
     if (!existedOnBase) continue;
 
-    if (code === 'D' && env.SERIKA_ALLOW_TEST_DELETE !== '1' && !hasCommitTagSinceBase(root, mergeBase, '[allow-test-delete]')) {
-      errors.push(
-        `${file} 禁止直接删除或移走已有测试文件凑绿。\n` +
-        `  修复方法：恢复该测试文件并修复代码；若确因删除产品功能需同步删测试，请先获用户确认并在提交信息标注 [allow-test-delete]（或本地设 SERIKA_ALLOW_TEST_DELETE=1），同时在 PR 说明逐条列出。`,
-      );
+    if (code === 'D') {
+      if (!testDeleteOverrideSource) {
+        errors.push(
+          `${file} 禁止直接删除或移走已有测试文件凑绿。\n` +
+          `  修复方法：恢复该测试文件并修复代码；若确因删除产品功能需同步删测试，请先获用户确认并在提交信息标注 [allow-test-delete]（或本地设 SERIKA_ALLOW_TEST_DELETE=1），同时在 PR 说明逐条列出。`,
+        );
+      } else {
+        warnings.push(
+          `⚠️ [HARNESS_OVERRIDE_AUDIT] 已有测试文件删除（${file}）已通过 ${testDeleteOverrideSource} 豁免，审阅 PR 时请确认已获用户明确授权并在 PR 说明逐条列出。`,
+        );
+      }
       continue;
     }
 

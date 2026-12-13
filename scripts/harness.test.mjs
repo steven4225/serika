@@ -242,42 +242,62 @@ describe('js-tokens & harness-check mechanical anti-cheating gates', () => {
     }
   });
 
-  test('ratchet allows lowering ceilings without flags, blocks raising ceilings, and supports CI [allow-harness-edit] commit tag', async () => {
+  test('ratchet allows lowering ceilings without flags, blocks raising or deleting active caps, and emits HARNESS_OVERRIDE_AUDIT on override', async () => {
     const repo = await initMiniRepo('serika-tamper-ratchet-');
     try {
       await mkdir(join(repo, 'scripts'), { recursive: true });
-      const makeHarness = (appMax, logicComment = '// v1') => [
-        `export const MAX_FILE_LINES = Object.freeze({ "apps/desktop/src/renderer/src/App.tsx": ${appMax} });`,
+      await mkdir(join(repo, 'apps/desktop/src/renderer/src'), { recursive: true });
+      await writeFile(join(repo, 'apps/desktop/src/renderer/src/App.tsx'), 'export const app = 1;\n');
+      const makeHarness = (linesEntries, logicComment = '// v1') => [
+        `export const MAX_FILE_LINES = Object.freeze({ ${linesEntries} });`,
         'export const FROZEN_SOURCE_READ_CEILINGS = Object.freeze({ "apps/desktop/src/renderer/src/steer-status.test.ts": 1 });',
         logicComment,
       ].join('\n');
 
-      await writeFile(join(repo, 'scripts/harness-check.mjs'), makeHarness(767, '// v1'));
+      await writeFile(join(repo, 'scripts/harness-check.mjs'), makeHarness('"apps/desktop/src/renderer/src/App.tsx": 767', '// v1'));
       git(repo, ['add', '.']);
       git(repo, ['commit', '-m', 'base with harness']);
+      git(repo, ['checkout', '-b', 'feat/ratchet-check']);
 
       // 1. Debt paydown: lowering ceiling 767 -> 700 passes with ZERO flags!
-      await writeFile(join(repo, 'scripts/harness-check.mjs'), makeHarness(700, '// v1'));
+      await writeFile(join(repo, 'scripts/harness-check.mjs'), makeHarness('"apps/desktop/src/renderer/src/App.tsx": 700', '// v1'));
       const lowered = await runHarnessCheck({ root: repo, base: 'main', env: {} });
       assert.equal(lowered.ok, true, lowered.errors.join('\n'));
+      assert.equal(lowered.warnings.length, 0);
 
       // 1b. Raising ceiling 767 -> 850 fails ratchet even if logic is untouched!
-      await writeFile(join(repo, 'scripts/harness-check.mjs'), makeHarness(850, '// v1'));
+      await writeFile(join(repo, 'scripts/harness-check.mjs'), makeHarness('"apps/desktop/src/renderer/src/App.tsx": 850', '// v1'));
       const raised = await runHarnessCheck({ root: repo, base: 'main', env: {} });
       assert.equal(raised.ok, false);
       assert.match(raised.errors.join('\n'), /行数上限被从 767 调高至 850/);
 
-      // 2. Tampering: changing harness logic without authorization fails!
-      await writeFile(join(repo, 'scripts/harness-check.mjs'), makeHarness(700, '// tampered logic'));
+      // 1c. Deleting an active file's key from MAX_FILE_LINES must be blocked by ratchet (cannot bypass stripFrozenTables)!
+      await writeFile(join(repo, 'scripts/harness-check.mjs'), makeHarness('', '// v1'));
+      const keyDeleted = await runHarnessCheck({ root: repo, base: 'main', env: {} });
+      assert.equal(keyDeleted.ok, false);
+      assert.match(keyDeleted.errors.join('\n'), /禁止从 MAX_FILE_LINES 中删除其行数上限/);
+
+      // 1d. Deleting scripts/harness-check.mjs itself must fail closed!
+      await rm(join(repo, 'scripts/harness-check.mjs'));
+      const scriptDeleted = await runHarnessCheck({ root: repo, base: 'main', env: {} });
+      assert.equal(scriptDeleted.ok, false);
+      assert.match(scriptDeleted.errors.join('\n'), /门禁脚本 scripts\/harness-check\.mjs 被删除或移走/);
+
+      // 2. Tampering: even when committed on a feature branch, changing harness logic without tag fails!
+      await writeFile(join(repo, 'scripts/harness-check.mjs'), makeHarness('"apps/desktop/src/renderer/src/App.tsx": 700', '// tampered logic'));
+      git(repo, ['add', '.']);
+      git(repo, ['commit', '-m', 'chore(harness): unauthorized logic edit']);
       const logicBlocked = await runHarnessCheck({ root: repo, base: 'main', env: {} });
       assert.equal(logicBlocked.ok, false);
       assert.match(logicBlocked.errors.join('\n'), /HARNESS_TAMPER_LOCK/);
 
-      // 3. Authorized CI commit with [allow-harness-edit] passes logic edit, and reverted working tree edits are not double-counted
+      // 3. Authorized CI commit with [allow-harness-edit] passes logic edit AND emits HARNESS_OVERRIDE_AUDIT warning
+      await writeFile(join(repo, 'scripts/harness-check.mjs'), makeHarness('"apps/desktop/src/renderer/src/App.tsx": 700', '// authorized logic v2'));
       git(repo, ['add', '.']);
       git(repo, ['commit', '-m', 'chore(harness): refine check message [allow-harness-edit]']);
       const ciAllowed = await runHarnessCheck({ root: repo, base: 'main', env: {} });
       assert.equal(ciAllowed.ok, true, ciAllowed.errors.join('\n'));
+      assert.match(ciAllowed.warnings.join('\n'), /HARNESS_OVERRIDE_AUDIT.*\[allow-harness-edit\]/);
     } finally {
       await rm(repo, { recursive: true, force: true });
     }
@@ -314,6 +334,20 @@ describe('test-prove adversarial fake-test detection (TS parameter properties, T
     assert.equal(tsxMutants.length > 0, true);
     for (const m of tsxMutants) {
       assert.equal(isValidJsSyntax(m.mutated), true, `TSX mutant must never corrupt JSX/generics syntax: ${m.description}`);
+    }
+
+    // Concise arrow TSX components, ternary arrows, and logical &&/|| arrows must all produce syntax-valid mutants
+    const conciseCases = [
+      ['StatusPill.tsx', 'import React from "react";\nexport const StatusPill = ({ text }: { text: string }) => <span className="pill">{text}</span>;'],
+      ['label.ts', 'export const labelFor = (busy: boolean) => busy ? "运行中" : "空闲";'],
+      ['gate.ts', 'export const canRun = (a: boolean, b: boolean) => a && b;'],
+    ];
+    for (const [file, code] of conciseCases) {
+      const muts = generateMutationsForSource(file, code, new Set([1, 2]));
+      assert.equal(muts.length > 0, true, `concise arrow ${file} must produce mutants`);
+      for (const m of muts) {
+        assert.equal(isValidJsSyntax(m.mutated), true, `${file} mutant must be valid JS: ${m.description}`);
+      }
     }
   });
 
@@ -414,6 +448,52 @@ describe('test-prove adversarial fake-test detection (TS parameter properties, T
       assert.equal(resReal.killed, 2);
     } finally {
       await rm(repoBranchless, { recursive: true, force: true });
+    }
+
+    // Case C: Concise arrow ternary function rejects superficial fake test, passes complete branch test, and pure re-export barrel does not deadlock
+    const repoArrow = await initMiniRepo('serika-prove-concise-arrow-');
+    try {
+      await writeFile(join(repoArrow, 'base.mjs'), 'export const base = 1;\n');
+      git(repoArrow, ['add', '.']);
+      git(repoArrow, ['commit', '-m', 'base']);
+
+      await writeFile(join(repoArrow, 'status.mjs'), 'export const labelFor = (busy) => busy ? "running" : "idle";\n');
+      await writeFile(join(repoArrow, 'index.mjs'), 'export { labelFor } from "./status.mjs";\n');
+      await writeFile(
+        join(repoArrow, 'status.test.mjs'),
+        'import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { labelFor } from "./index.mjs";\ntest("fake typeof check", () => { labelFor(true); assert.equal(typeof labelFor, "function"); });\n',
+      );
+      const arrowFake = await proveTests({ repoRoot: repoArrow, base: 'main' });
+      assert.equal(arrowFake.ok, false);
+      assert.equal(arrowFake.reason, 'FAKE_TEST_ALL_MUTANTS_SURVIVED');
+
+      await writeFile(
+        join(repoArrow, 'status.test.mjs'),
+        'import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { labelFor } from "./index.mjs";\ntest("locks both ternary branches", () => { assert.equal(labelFor(true), "running"); assert.equal(labelFor(false), "idle"); });\n',
+      );
+      const arrowReal = await proveTests({ repoRoot: repoArrow, base: 'main' });
+      assert.equal(arrowReal.ok, true, arrowReal.message);
+      assert.equal(arrowReal.killed >= 2, true);
+    } finally {
+      await rm(repoArrow, { recursive: true, force: true });
+    }
+
+    // Case D: Pure barrel / declarative re-export (0 mutable statements) passes Stage 1 without false UNPROVEN_NEW_CODE deadlock
+    const repoBarrel = await initMiniRepo('serika-prove-barrel-');
+    try {
+      await writeFile(join(repoBarrel, 'core.mjs'), 'export const VERSION = "2.0";\n');
+      git(repoBarrel, ['add', '.']);
+      git(repoBarrel, ['commit', '-m', 'base']);
+
+      await writeFile(join(repoBarrel, 'barrel.mjs'), 'export { VERSION as CURRENT_VERSION } from "./core.mjs";\n');
+      await writeFile(
+        join(repoBarrel, 'barrel.test.mjs'),
+        'import assert from "node:assert/strict";\nimport { test } from "node:test";\nimport { CURRENT_VERSION } from "./barrel.mjs";\ntest("re-exports version", () => { assert.equal(CURRENT_VERSION, "2.0"); });\n',
+      );
+      const barrelRes = await proveTests({ repoRoot: repoBarrel, base: 'main' });
+      assert.equal(barrelRes.ok, true, barrelRes.message);
+    } finally {
+      await rm(repoBarrel, { recursive: true, force: true });
     }
 
     const afterTmp = await listLeakedDirs();

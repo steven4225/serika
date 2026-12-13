@@ -73,6 +73,11 @@ function parseChangedLineNumbers(diffText) {
   return changed;
 }
 
+const CONTINUATION_PUNCTS = new Set([
+  '.', '?.', '+', '-', '*', '/', '%', '&&', '||', '??', '?', ':', '=', '+=', '-=', '*=', '/=',
+  '==', '!=', '===', '!==', '<', '<=', '>', '>=', '&', '|', '^', '=>',
+]);
+
 function findStatementEndIdx(tokens, startIdx, blockCloseIdx) {
   let k = startIdx;
   const startGenLine = tokens[startIdx].genLine;
@@ -85,18 +90,68 @@ function findStatementEndIdx(tokens, startIdx, blockCloseIdx) {
     if (cur.type === 'punct' && cur.text === ';') {
       return k;
     }
-    // ASI newline boundary when next token is on a new generated line and current token isn't binary/continuation
+    // ASI newline boundary when next token is on a new generated line and neither side is a continuation punctuator
     if (
       k > startIdx &&
       tokens[k + 1] &&
       tokens[k + 1].genLine > Math.max(startGenLine, cur.genLine) &&
-      !(cur.type === 'punct' && /^[.,+*/%&|^?:=-]$|^=>$/.test(cur.text))
+      !(cur.type === 'punct' && (CONTINUATION_PUNCTS.has(cur.text) || cur.text === ',')) &&
+      !(tokens[k + 1].type === 'punct' && CONTINUATION_PUNCTS.has(tokens[k + 1].text))
     ) {
       return k;
     }
     k += 1;
   }
   return blockCloseIdx - 1;
+}
+
+function findExpressionEndIdx(tokens, startIdx, limitIdx = tokens.length) {
+  let k = startIdx;
+  while (k < limitIdx) {
+    const cur = tokens[k];
+    if (cur.type === 'punct' && (cur.text === '(' || cur.text === '{' || cur.text === '[') && cur.match !== undefined && cur.match < limitIdx) {
+      k = cur.match + 1;
+      continue;
+    }
+    if (cur.type === 'punct' && (cur.text === ';' || cur.text === ',' || cur.text === ')' || cur.text === ']' || cur.text === '}')) {
+      return Math.max(startIdx, k - 1);
+    }
+    if (
+      k > startIdx &&
+      tokens[k + 1] &&
+      tokens[k + 1].genLine > cur.genLine &&
+      !(cur.type === 'punct' && CONTINUATION_PUNCTS.has(cur.text)) &&
+      !(tokens[k + 1].type === 'punct' && (CONTINUATION_PUNCTS.has(tokens[k + 1].text) || tokens[k + 1].text === '(' || tokens[k + 1].text === '['))
+    ) {
+      return k;
+    }
+    k += 1;
+  }
+  return limitIdx - 1;
+}
+
+function findMatchingTernaryColonIdx(tokens, questionIdx, limitIdx = tokens.length) {
+  let depth = 0;
+  let k = questionIdx + 1;
+  while (k < limitIdx) {
+    const cur = tokens[k];
+    if (cur.type === 'punct' && (cur.text === '(' || cur.text === '{' || cur.text === '[') && cur.match !== undefined && cur.match < limitIdx) {
+      k = cur.match + 1;
+      continue;
+    }
+    if (cur.type === 'punct') {
+      if (cur.text === '?') {
+        depth += 1;
+      } else if (cur.text === ':') {
+        if (depth === 0) return k;
+        depth -= 1;
+      } else if (depth === 0 && (cur.text === ';' || cur.text === ')' || cur.text === ']' || cur.text === '}')) {
+        return -1;
+      }
+    }
+    k += 1;
+  }
+  return -1;
 }
 
 function findStatementBlocks(tokens) {
@@ -118,11 +173,13 @@ function findStatementBlocks(tokens) {
   return blocks;
 }
 
-export function hasExecutableRuntimeCode(rawSource, relPath = 'file.ts') {
+export function hasExecutableRuntimeCode(rawSource, relPath = 'file.ts', changedLines = null) {
   try {
-    const { code } = transpileToJs(rawSource, relPath);
-    const tokens = tokenizeJsCode(code);
-    return tokens.length > 0;
+    const { code, lookupLine } = transpileToJs(rawSource, relPath);
+    const tokens = tokenizeJsCode(code, lookupLine);
+    if (!changedLines) return tokens.length > 0;
+    if (changedLines.size === 0) return false;
+    return tokens.some(t => changedLines.has(t.line));
   } catch {
     return false;
   }
@@ -193,7 +250,7 @@ export function generateMutationsForSource(relPath, rawSource, changedLines) {
       continue;
     }
 
-    // 2. Comparison / equality operator flips (safe on pure transpiled JS: no TS generics or JSX tags exist!)
+    // 2. Comparison / equality / logical operator flips (safe on pure transpiled JS: no TS generics or JSX tags exist!)
     const OP_FLIPS = {
       '===': '!==',
       '!==': '===',
@@ -203,10 +260,64 @@ export function generateMutationsForSource(relPath, rawSource, changedLines) {
       '<=': '>',
       '>': '<=',
       '>=': '<',
+      '&&': '||',
+      '||': '&&',
     };
     if (tok.type === 'punct' && OP_FLIPS[tok.text]) {
       const replacement = OP_FLIPS[tok.text];
       addCandidate(tok.line, `运算符 ${tok.text} -> ${replacement}`, `${jsCode.slice(0, tok.start)}${replacement}${jsCode.slice(tok.end)}`);
+      continue;
+    }
+
+    // 2b. Ternary conditional `cond ? consequent : alternate` branch collapse
+    if (tok.type === 'punct' && tok.text === '?') {
+      const colonIdx = findMatchingTernaryColonIdx(tokens, i);
+      if (colonIdx > i + 1 && colonIdx + 1 < tokens.length) {
+        const consStart = tokens[i + 1].start;
+        const consEnd = tokens[colonIdx - 1].end;
+        const altStartTok = tokens[colonIdx + 1];
+        const altEndIdx = findExpressionEndIdx(tokens, colonIdx + 1);
+        const altEndTok = tokens[altEndIdx];
+        if (altStartTok && altEndTok && altEndTok.end >= altStartTok.start && consEnd > consStart) {
+          const consText = jsCode.slice(consStart, consEnd).trim();
+          const altText = jsCode.slice(altStartTok.start, altEndTok.end).trim();
+          if (consText && altText && consText !== altText) {
+            addCandidate(
+              tok.line,
+              `三元分支 ? ${consText.slice(0, 20)} : ${altText.slice(0, 20)} -> 恒走假分支`,
+              `${jsCode.slice(0, consStart)}(${altText})${jsCode.slice(consEnd)}`,
+            );
+            addCandidate(
+              tok.line,
+              `三元分支 ? ${consText.slice(0, 20)} : ${altText.slice(0, 20)} -> 恒走真分支`,
+              `${jsCode.slice(0, altStartTok.start)}(${consText})${jsCode.slice(altEndTok.end)}`,
+            );
+          }
+        }
+      }
+      continue;
+    }
+
+    // 2c. Concise arrow function expression body `(...) => <expr>` (covers arrow React components, selectors, formatters)
+    if (tok.type === 'punct' && tok.text === '=>' && tokens[i + 1] && !(tokens[i + 1].type === 'punct' && tokens[i + 1].text === '{')) {
+      const bodyFirst = tokens[i + 1];
+      const bodyEndIdx = findExpressionEndIdx(tokens, i + 1);
+      const bodyEndTok = tokens[bodyEndIdx];
+      if (bodyEndTok && bodyEndTok.end >= bodyFirst.start) {
+        if (bodyEndIdx === i + 1 && bodyFirst.type === 'ident' && (bodyFirst.text === 'true' || bodyFirst.text === 'false')) {
+          const flipped = bodyFirst.text === 'true' ? 'false' : 'true';
+          addCandidate(tok.line, `=> ${bodyFirst.text} -> => ${flipped}`, `${jsCode.slice(0, bodyFirst.start)}${flipped}${jsCode.slice(bodyFirst.end)}`);
+        } else if (bodyEndIdx === i + 1 && bodyFirst.type === 'number' && !Number.isNaN(bodyFirst.value)) {
+          const flipped = bodyFirst.value === 0 ? '1' : '0';
+          addCandidate(tok.line, `=> ${bodyFirst.text} -> => ${flipped}`, `${jsCode.slice(0, bodyFirst.start)}${flipped}${jsCode.slice(bodyFirst.end)}`);
+        } else if (bodyEndIdx === i + 1 && bodyFirst.type === 'string') {
+          const flipped = bodyFirst.value === '__serika_mutant__' ? '"__serika_alt__"' : '"__serika_mutant__"';
+          addCandidate(tok.line, `=> ${bodyFirst.text} -> => ${flipped}`, `${jsCode.slice(0, bodyFirst.start)}${flipped}${jsCode.slice(bodyFirst.end)}`);
+        } else if (!(bodyEndIdx === i + 1 && bodyFirst.type === 'ident' && (bodyFirst.text === 'null' || bodyFirst.text === 'undefined'))) {
+          const preview = jsCode.slice(bodyFirst.start, bodyEndTok.end).replace(/\s+/g, ' ').slice(0, 32);
+          addCandidate(tok.line, `=> ${preview} -> => null`, `${jsCode.slice(0, bodyFirst.start)}null${jsCode.slice(bodyEndTok.end)}`);
+        }
+      }
       continue;
     }
 
@@ -443,7 +554,6 @@ export async function proveTests({ repoRoot = DEFAULT_ROOT, base = '', explicitT
       if (!existsSync(abs)) continue;
       const text = await readFile(abs, 'utf8');
       currentProdContents.set(file, text);
-      if (hasExecutableRuntimeCode(text, file)) anyExecutableProdCode = true;
 
       const existedOnBase = tryGit(wtDir, ['cat-file', '-e', `${mergeBase}:${file}`]) !== null;
       let changedLines = null;
@@ -451,6 +561,7 @@ export async function proveTests({ repoRoot = DEFAULT_ROOT, base = '', explicitT
         const diff = tryGit(wtDir, ['diff', '--no-renames', '-U0', mergeBase, '--', file]) ?? '';
         changedLines = parseChangedLineNumbers(diff);
       }
+      if (hasExecutableRuntimeCode(text, file, changedLines)) anyExecutableProdCode = true;
       allMutationCandidates.push(...generateMutationsForSource(file, text, changedLines));
     }
 
@@ -579,12 +690,12 @@ export async function proveTests({ repoRoot = DEFAULT_ROOT, base = '', explicitT
     }
 
     if (baseRevertInconclusive) {
-      if (testedMutants === 0 && anyExecutableProdCode && deletedProdFiles.length === 0) {
+      if (mutants.length > 0 && testedMutants === 0 && anyExecutableProdCode && deletedProdFiles.length === 0) {
         return {
           ok: false,
           reason: 'UNPROVEN_NEW_CODE',
           message:
-            `❌ [UNPROVEN_TEST] 新增/改签名的业务代码（${prodFiles.join(', ')}）无法通过回退旧版验真，且未生成任何可执行变异探针（0 变异），无法证明测试有效。`,
+            `❌ [UNPROVEN_TEST] 新增/改签名的业务代码（${prodFiles.join(', ')}）无法通过回退旧版验真，且 ${mutants.length} 个候选变异探针均未能成功执行（0 有效变异），无法证明测试有效。`,
         };
       }
       if (testedMutants > 0 && killed * 2 < testedMutants) {
@@ -603,6 +714,7 @@ export async function proveTests({ repoRoot = DEFAULT_ROOT, base = '', explicitT
     if (baseRevertKilled) summaryParts.push('旧版代码回退已复现失败');
     else if (baseRevertInconclusive) summaryParts.push('基准版本含新增符号/签名变更');
     if (testedMutants > 0) summaryParts.push(`改动逻辑变异捕获 ${killed}/${testedMutants}`);
+    else if (baseRevertInconclusive) summaryParts.push('改动为纯类型/声明或无分支导出，已通过隔离编译与单测校验');
 
     let msg = `✅ [test:prove] 测试真实性验证通过（${summaryParts.join('，')}）。`;
     if (survived.length > 0) {
