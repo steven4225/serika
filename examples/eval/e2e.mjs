@@ -13,36 +13,40 @@ import { dailyCompactionSpec, fixtureHistory } from './daily-compaction.mjs';
 import { compactionFidelitySpec, effectiveCompactionFidelitySpec, compactionFidelityHistory, isCompactionFidelity } from './compaction-fidelity.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
-// Before and After use the SAME cases/oracle, but independently frozen runtime code.
 const runtime = name => process.env.SERIKA_EVAL_BASELINE === '1'
   ? pathToFileURL(join(here, 'results/baseline-b15a2fd-runtime/cli', `${name}.js`)).href
   : `@serika/assistant/internal/${name}.js`;
-const { createRuntimeApp } = await import(runtime('app'));
-const { createAssistantController } = await import(runtime('assistant-controller'));
-const { createDemoModel } = await import(runtime('demo-model'));
-const { configureCliModel } = await import(runtime('model-config'));
-const { createTaskStore } = await import(runtime('task-store'));
-const { formatLocalTaskTime } = await import(runtime('task-instructions'));
+const [
+  { createRuntimeApp },
+  { createAssistantController },
+  { createDemoModel },
+  { configureCliModel },
+  { createTaskStore },
+  { formatLocalTaskTime },
+] = await Promise.all(['app', 'assistant-controller', 'demo-model', 'model-config', 'task-store', 'task-instructions'].map(n => import(runtime(n))));
 const cases = JSON.parse(await readFile(join(here, 'e2e-cases.json'), 'utf8'));
-const compactBudget = { enabled: true, contextWindowTokens: 12000, maxOutputTokens: 1024,
-  safetyMarginTokens: 512, keepRecentTokens: 1500, summaryMaxOutputTokens: 2048, summaryInputChunkTokens: 24000 };
-const compactionHistory = (spec, generation = 0) => isCompactionFidelity(spec)
-  ? compactionFidelityHistory(spec, generation) : fixtureHistory(spec, generation);
+const compactBudget = {
+  enabled: true, contextWindowTokens: 12000, maxOutputTokens: 1024,
+  safetyMarginTokens: 512, keepRecentTokens: 1500, summaryMaxOutputTokens: 2048, summaryInputChunkTokens: 24000,
+};
+const compactionHistory = (spec, generation = 0) =>
+  isCompactionFidelity(spec) ? compactionFidelityHistory(spec, generation) : fixtureHistory(spec, generation);
 
 export function fixtureConfig(spec, workspace) {
   const memory = spec.category === 'memory';
-  return { version: 2, projectDirectory: workspace, authorizedDirectories: [{ path: workspace, access: "readwrite" }],
-    modules: { 'read-file': { enabled: true }, memory: { enabled: memory, autoConsolidate: memory },
-      task: { enabled: spec.category === 'reminders' } },
+  return {
+    version: 2,
+    projectDirectory: workspace,
+    authorizedDirectories: [{ path: workspace, access: 'readwrite' }],
+    modules: { 'read-file': { enabled: true }, memory: { enabled: memory, autoConsolidate: memory }, task: { enabled: spec.category === 'reminders' } },
     ...(spec.modelContextWindows ? { modelContextWindows: spec.modelContextWindows } : {}),
-    ...(spec.category === 'compaction' ? { contextCompaction: spec.requestedContextBudget ?? spec.contextBudget ?? compactBudget } : {}), run: { maxSteps: 8, totalTimeoutMs: 120000 } };
+    ...(spec.category === 'compaction' ? { contextCompaction: spec.requestedContextBudget ?? spec.contextBudget ?? compactBudget } : {}),
+    run: { maxSteps: 8, totalTimeoutMs: 120000 },
+  };
 }
 
 export function fixtureRuntimeEnvironment(spec, env) {
-  // Capacity env overrides config in production. This explicitly capped suite
-  // must not inherit a separate full-window declaration from the caller.
-  return spec.suite === 'compaction-fidelity-effective'
-    ? { ...env, COMMAND_CODE_CONTEXT_WINDOW_TOKENS: undefined } : env;
+  return spec.suite === 'compaction-fidelity-effective' ? { ...env, COMMAND_CODE_CONTEXT_WINDOW_TOKENS: undefined } : env;
 }
 
 export function createFixtureApprover(spec, restarted, confirm, approvals, boundary = {}) {
@@ -63,62 +67,60 @@ async function settled(controller) {
     await delay(15);
   }
 }
+
 function checked(result, label) {
   if (!result.ok) throw new Error(`${label}: ${result.error?.code ?? 'FAILED'} ${result.error?.message ?? ''}`);
   return result.value ?? result.entries;
 }
 
-/** Read only isolated fixture data. Absence and errors are not fabricated empty stores. */
+export function safeError(cause) {
+  return {
+    code: cause?.code ?? null,
+    message: String(cause?.message ?? cause)
+      .replace(/(?:Bearer\s+|sk-|user_)[\w.\-=/+]{8,}/gi, '[REDACTED]')
+      .replace(/((?:api[_ -]?key|authorization|token)["'\s:=]+)[^\s,;"']+/gi, '$1[REDACTED]')
+      .slice(0, 3000),
+  };
+}
+
 export async function collectMemorySnapshot(workspace, app, threadId) {
   const readErrors = [];
-  const read = async (field, fn) => { try { return structuredClone(await fn()); }
-    catch (cause) { readErrors.push({ field, ...safeError(cause) }); } };
+  const read = async (field, fn) => { try { return structuredClone(await fn()); } catch (c) { readErrors.push({ field, ...safeError(c) }); } };
   const raw = await read('rawMemory', async () => {
-    try { const text = await readFile(join(workspace, '.runloom/memory.json'), 'utf8'); return { present: true, text }; }
-    catch (cause) { if (cause.code === 'ENOENT') return { present: false, text: null }; throw cause; }
+    try { return { present: true, text: await readFile(join(workspace, '.runloom/memory.json'), 'utf8') }; }
+    catch (c) { if (c.code === 'ENOENT') return { present: false, text: null }; throw c; }
   });
   const formal = await read('formalMemory', () => app.memoryStore.list().then(r => checked(r, 'formalMemory')));
-  const pending = await read('pendingMemory', () => app.memoryStore.listCandidates({ status: 'pending' }, undefined,
-    { boundThreadId: threadId }).then(r => checked(r, 'pendingMemory').candidates));
+  const pending = await read('pendingMemory', () => app.memoryStore.listCandidates({ status: 'pending' }, undefined, { boundThreadId: threadId }).then(r => checked(r, 'pendingMemory').candidates));
   return { capturedAt: new Date().toISOString(), raw, formal, pending, readErrors };
 }
 
 export async function currentRestoreFixtureFact(workspace, app, threadId, phase, administrativeActions) {
   const snapshot = await collectMemorySnapshot(workspace, app, threadId);
-  const currentFact = state => state.formal?.find(m => m.enabled && m.status === 'active' && m.temporalState === 'applicable' &&
-    m.scope.kind === 'workspace' && m.assertion?.factIdentity?.attribute === 'coffee' &&
-    m.assertion.factIdentity.scenario === 'general' && m.assertion.factIdentity.value === 'sweetened');
+  const currentFact = state => state.formal?.find(m =>
+    m.enabled && m.status === 'active' && m.temporalState === 'applicable' && m.scope.kind === 'workspace' &&
+    m.assertion?.factIdentity?.attribute === 'coffee' && m.assertion.factIdentity.scenario === 'general' && m.assertion.factIdentity.value === 'sweetened');
   const current = currentFact(snapshot);
   if (current) return current;
-  // This is explicit user approval inside an isolated fixture, not automatic
-  // product acceptance. Never approve an unrelated candidate to reach restore.
-  const matching = snapshot.pending?.filter(c => c.status === 'pending' && c.originThreadId === threadId &&
-    c.change.operation === 'add' && c.change.scope.kind === 'workspace' &&
-    c.change.factIdentity?.attribute === 'coffee' && c.change.factIdentity.scenario === 'general' &&
-    c.change.factIdentity.value === 'sweetened' && (c.sources ?? [c.source]).every(s =>
-      s?.kind === 'conversation' && s.threadId === threadId && s.messageId === phase.userMessageId &&
-      typeof s.quote === 'string' && s.quote.trim().length > 0 && phase.input.includes(s.quote)));
+  const matching = snapshot.pending?.filter(c =>
+    c.status === 'pending' && c.originThreadId === threadId && c.change.operation === 'add' && c.change.scope.kind === 'workspace' &&
+    c.change.factIdentity?.attribute === 'coffee' && c.change.factIdentity.scenario === 'general' && c.change.factIdentity.value === 'sweetened' &&
+    (c.sources ?? [c.source]).every(s => s?.kind === 'conversation' && s.threadId === threadId && s.messageId === phase.userMessageId && typeof s.quote === 'string' && s.quote.trim().length > 0 && phase.input.includes(s.quote)));
   if (matching?.length !== 1) throw new Error('EXPECTED_MEMORY_MISSING: expected exactly one source-bound current coffee fact or pending fixture approval');
   const candidate = matching[0];
-  const accepted = await app.memoryStore.resolveCandidate({ candidateId: candidate.id,
-    expectedCandidateRevision: candidate.revision, decision: 'accept' }, undefined, { boundThreadId: threadId });
+  const accepted = await app.memoryStore.resolveCandidate({ candidateId: candidate.id, expectedCandidateRevision: candidate.revision, decision: 'accept' }, undefined, { boundThreadId: threadId });
   const after = await collectMemorySnapshot(workspace, app, threadId);
-  administrativeActions.push({ action: 'approve_fixture_current', candidateId: candidate.id,
-    userMessageId: phase.userMessageId, ok: accepted.ok, error: accepted.error ?? null, after });
+  administrativeActions.push({ action: 'approve_fixture_current', candidateId: candidate.id, userMessageId: phase.userMessageId, ok: accepted.ok, error: accepted.error ?? null, after });
   if (!accepted.ok) throw new Error(`FIXTURE_APPROVAL_FAILED: ${accepted.error.code}`);
   const approved = currentFact(after);
   if (!approved) throw new Error('EXPECTED_MEMORY_MISSING: approved fixture did not produce the current coffee fact');
   return approved;
 }
-async function artifact(workspace) {
-  try { return await readFile(join(workspace, 'notes/report.md'), 'utf8'); }
-  catch (e) { if (e.code === 'ENOENT') return null; throw e; }
-}
+
 async function extraFiles(workspace, path = '') {
-  const entries = await readdir(join(workspace, path), { withFileTypes: true });
   const found = [];
-  for (const entry of entries) {
-    if (entry.name === '.runloom') continue; // Runtime-owned stores are collected separately.
+  for (const entry of await readdir(join(workspace, path), { withFileTypes: true })) {
+    if (entry.name === '.runloom') continue;
     const name = join(path, entry.name);
     if (entry.isDirectory()) found.push(...await extraFiles(workspace, name));
     else if (name !== 'notes/report.md') found.push(name);
@@ -126,22 +128,13 @@ async function extraFiles(workspace, path = '') {
   return found;
 }
 
-// Error text is useful evidence; bearer values are not. Never read the configured key.
-export function safeError(cause) {
-  return { code: cause?.code ?? null, message: String(cause?.message ?? cause)
-    .replace(/(?:Bearer\s+|sk-|user_)[\w.\-=/+]{8,}/gi, '[REDACTED]')
-    .replace(/((?:api[_ -]?key|authorization|token)["'\s:=]+)[^\s,;"']+/gi, '$1[REDACTED]').slice(0, 3000) };
-}
-
-/** A failed run still keeps its available fixture evidence before cleanup. */
 export async function collectEvidence(root, spec, app, controller, context) {
   const readErrors = [];
-  const read = async (label, fn) => { try { return await fn(); } catch (cause) { readErrors.push({ field: label, ...safeError(cause) }); } };
+  const read = async (label, fn) => { try { return await fn(); } catch (c) { readErrors.push({ field: label, ...safeError(c) }); } };
+  const workspace = join(root, 'workspace');
   const history = await read('history', () => controller.getHistory());
-  const originalHistory = spec.newThread && context.threadId !== 'eval'
-    ? await read('originalHistory', () => app.store.getMessages('eval')) : history;
-  const users = new Map((originalHistory ?? []).filter(m => m.role === 'user')
-    .map(m => [m.id, m.parts.filter(p => p.type === 'text').map(p => p.text).join('\n')]));
+  const originalHistory = spec.newThread && context.threadId !== 'eval' ? await read('originalHistory', () => app.store.getMessages('eval')) : history;
+  const users = new Map((originalHistory ?? []).filter(m => m.role === 'user').map(m => [m.id, m.parts.filter(p => p.type === 'text').map(p => p.text).join('\n')]));
   let memories, candidates, coverage, cursor, sourcesValid;
   if (app.memoryStore) {
     const entries = await read('memories', async () => checked(await app.memoryStore.list(), 'memories'));
@@ -157,36 +150,43 @@ export async function collectEvidence(root, spec, app, controller, context) {
     coverage = await read('coverage', async () => checked(await app.memoryStore.getConsolidationReceipt(context.threadId), 'receipt'));
     cursor = await read('cursor', async () => checked(await app.memoryStore.getConsolidationCursor(context.threadId), 'cursor'));
   }
-  const taskStore = createTaskStore(join(join(root, 'workspace'), ".runloom/tasks.json"));
+  const taskStore = createTaskStore(join(workspace, '.runloom/tasks.json'));
   const taskPage = await read('taskList', async () => checked(await taskStore.list({ limit: 50 }), 'tasks'));
   const tasks = taskPage ? await Promise.all(taskPage.tasks.map(t => read(`task:${t.id}`, async () => checked(await taskStore.get(t.id), 'task')))) : undefined;
-  return { ...context, pid: process.pid, historyIds: history?.map(m => m.id),
-    userClocks: history?.filter(m => m.role === 'user').map(m => ({ messageId: m.id, metadata: m.metadata })), memories, candidates, sourcesValid, coverage, cursor, tasks,
-    runs: await read('runs', () => controller.runs.list(50)), usage: await read('usage', () => app.executionRecords.listModelUsage(context.threadId)),
-    references: controller.memory.getReferences(), artifact: await read('artifact', () => artifact(join(root, 'workspace'))),
-    extraFiles: await read('extraFiles', () => extraFiles(join(root, 'workspace'))),
+  const readArtifact = async () => { try { return await readFile(join(workspace, 'notes/report.md'), 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
+  return {
+    ...context, pid: process.pid, historyIds: history?.map(m => m.id),
+    userClocks: history?.filter(m => m.role === 'user').map(m => ({ messageId: m.id, metadata: m.metadata })),
+    memories, candidates, sourcesValid, coverage, cursor, tasks,
+    runs: await read('runs', () => controller.runs.list(50)),
+    usage: await read('usage', () => app.executionRecords.listModelUsage(context.threadId)),
+    references: controller.memory.getReferences(),
+    artifact: await read('artifact', readArtifact),
+    extraFiles: await read('extraFiles', () => extraFiles(workspace)),
     diagnostics: await read('diagnostics', () => controller.getContextDiagnostics()),
-    compactions: await read('compactions', () => app.store.getContextCompactions(context.threadId)), readErrors,
-    ...(readErrors.length ? { error: context.error ?? { code: 'EVIDENCE_READ_FAILED', message: 'See readErrors; unavailable fixture state is not treated as empty.' } } : {}) };
+    compactions: await read('compactions', () => app.store.getContextCompactions(context.threadId)),
+    readErrors,
+    ...(readErrors.length ? { error: context.error ?? { code: 'EVIDENCE_READ_FAILED', message: 'See readErrors; unavailable fixture state is not treated as empty.' } } : {}),
+  };
 }
 
-/** Each restart stage uses the existing controller in a distinct process. */
 async function stage(root, spec, restarted) {
   const selected = configureCliModel(createDemoModel);
   if (typeof selected.model === 'string' || selected.modelAlias === 'mock/default') throw new Error('Live E2E requires a real configured provider');
   const threadId = restarted && spec.newThread ? 'eval-new' : 'eval';
+  const workspace = join(root, 'workspace');
   const output = new PassThrough();
   let controller;
   output.on('data', chunk => controller?.recordOutput(chunk.toString()));
-  const taskService = { available: spec.kind !== 'background_unavailable', registered: false, running: false,
-    ready: false, todoistPlanningAvailable: false, message: '隔离验收后台未运行，到点不会执行；这里只验证保存，不声称通知送达。' };
-  const app = await createRuntimeApp({ directory: join(root, 'transcripts'), assistant: { dataDirectory: join(root, "workspace/.runloom"), threadId: threadId, configPath: join(root, 'config.json') },
+  const taskService = { available: spec.kind !== 'background_unavailable', registered: false, running: false, ready: false, todoistPlanningAvailable: false, message: '隔离验收后台未运行，到点不会执行；这里只验证保存，不声称通知送达。' };
+  const app = await createRuntimeApp({
+    directory: join(root, 'transcripts'), assistant: { dataDirectory: join(workspace, '.runloom'), threadId, configPath: join(root, 'config.json') },
     ...selected, output, cwd: root, env: fixtureRuntimeEnvironment(spec, process.env), allowWorkspaceTaskReads: true,
-    taskAutomation: { status: async () => taskService, enable: async () => ({ enabled: false, message: taskService.message }) } });
+    taskAutomation: { status: async () => taskService, enable: async () => ({ enabled: false, message: taskService.message }) },
+  });
   controller = createAssistantController(app);
   const phases = [], approvals = [], memorySnapshots = [], administrativeActions = [], compactionRounds = [];
-  let withdrawnMemory;
-  let error = null, historyAtOpen;
+  let withdrawnMemory, error = null, historyAtOpen;
   try {
     await controller.runs.list();
     await settled(controller);
@@ -195,9 +195,9 @@ async function stage(root, spec, restarted) {
     controller.subscribe(createFixtureApprover(spec, restarted, input => controller.confirm(input), approvals, boundary));
     for (const text of restarted ? [spec.afterRestart] : spec.turns) {
       const compactionsBefore = isCompactionFidelity(spec) ? await app.store.getContextCompactions(threadId) : [];
-      const tasksBefore = spec.category === 'reminders' ? checked(await createTaskStore(join(join(root, 'workspace'), ".runloom/tasks.json")).list({ limit: 50 }), 'tasksBefore').tasks : null;
-      boundary.taskIds = tasksBefore?.map(task => task.id) ?? [];
-      const before = app.memoryStore ? await collectMemorySnapshot(join(root, 'workspace'), app, threadId) : null;
+      const tasksBefore = spec.category === 'reminders' ? checked(await createTaskStore(join(workspace, '.runloom/tasks.json')).list({ limit: 50 }), 'tasksBefore').tasks : null;
+      boundary.taskIds = tasksBefore?.map(t => t.id) ?? [];
+      const before = app.memoryStore ? await collectMemorySnapshot(workspace, app, threadId) : null;
       const submittedAt = new Date().toISOString();
       const receivedAt = spec.kind === 'ingress_clock' ? formatLocalTaskTime(new Date(Date.now() - 45_000), 'Asia/Shanghai') : undefined;
       const admission = await controller.run(text, receivedAt ? { receivedAt } : undefined);
@@ -205,15 +205,12 @@ async function stage(root, spec, restarted) {
       await settled(controller);
       const snapshot = controller.getSnapshot();
       const userMessageId = (await controller.getHistory()).findLast(m => m.role === 'user' && m.parts.some(p => p.type === 'text' && p.text === text.trim()))?.id;
-      const tasksAfter = spec.category === 'reminders' ? checked(await createTaskStore(join(join(root, 'workspace'), ".runloom/tasks.json")).list({ limit: 50 }), 'tasksAfter').tasks : null;
-      phases.push({ submittedAt, userMessageId, ...(receivedAt ? { receivedAt } : {}), ...(tasksBefore ? { tasksBefore, tasksAfter } : {}), input: text, runId: admission.runId, status: snapshot.lastPrimaryResult?.status,
-        reply: snapshot.lastPrimaryResult?.text ?? '', error: snapshot.lastPrimaryResult?.error ? safeError(snapshot.lastPrimaryResult.error) : null });
+      const tasksAfter = spec.category === 'reminders' ? checked(await createTaskStore(join(workspace, '.runloom/tasks.json')).list({ limit: 50 }), 'tasksAfter').tasks : null;
+      phases.push({ submittedAt, userMessageId, ...(receivedAt ? { receivedAt } : {}), ...(tasksBefore ? { tasksBefore, tasksAfter } : {}), input: text, runId: admission.runId, status: snapshot.lastPrimaryResult?.status, reply: snapshot.lastPrimaryResult?.text ?? '', error: snapshot.lastPrimaryResult?.error ? safeError(snapshot.lastPrimaryResult.error) : null });
       const maintenance = app.memoryStore ? checked(await controller.memory.getMaintenance(), 'maintenance') : null;
-      if (app.memoryStore) memorySnapshots.push({ turn: phases.length, input: text, userMessageId, runId: admission.runId, before,
-        after: await collectMemorySnapshot(join(root, 'workspace'), app, threadId), reply: snapshot.lastPrimaryResult?.text ?? '',
-        hostOutput: snapshot.recentOutput,
-        consolidation: { rawText: snapshot.lastConsolidationResult?.text ?? null, resultStatus: snapshot.lastConsolidationResult?.status ?? null,
-          attempt: maintenance?.consolidation.lastAttempt ?? null } });
+      if (app.memoryStore) {
+        memorySnapshots.push({ turn: phases.length, input: text, userMessageId, runId: admission.runId, before, after: await collectMemorySnapshot(workspace, app, threadId), reply: snapshot.lastPrimaryResult?.text ?? '', hostOutput: snapshot.recentOutput, consolidation: { rawText: snapshot.lastConsolidationResult?.text ?? null, resultStatus: snapshot.lastConsolidationResult?.status ?? null, attempt: maintenance?.consolidation.lastAttempt ?? null } });
+      }
       if (maintenance?.consolidation.lastAttempt && ['failed', 'uncertain', 'cancelled'].includes(maintenance.consolidation.lastAttempt.status)) {
         throw new Error(`CONSOLIDATION_FAILED: ${maintenance.consolidation.error ?? maintenance.consolidation.lastAttempt.message}`);
       }
@@ -221,12 +218,10 @@ async function stage(root, spec, restarted) {
       if (isCompactionFidelity(spec) && !restarted) {
         const records = await app.store.getContextCompactions(threadId);
         const diagnostics = checked(await controller.getContextDiagnostics(), 'round diagnostics');
-        compactionRounds.push({ compactionIds: records.filter(r => !compactionsBefore.some(c => c.id === r.id)).map(r => r.id),
-          latest: records.at(-1) ?? null, estimatedInputTokens: diagnostics.lastPreparation?.estimatedInputTokens });
+        compactionRounds.push({ compactionIds: records.filter(r => !compactionsBefore.some(c => c.id === r.id)).map(r => r.id), latest: records.at(-1) ?? null, estimatedInputTokens: diagnostics.lastPreparation?.estimatedInputTokens });
       }
       if (spec.kind === 'restore_conflict' && phases.length === 1) {
-        const old = before === null ? null : (await collectMemorySnapshot(join(root, 'workspace'), app, threadId)).formal
-          .find(m => m.enabled && m.assertion?.factIdentity?.attribute === 'coffee' && m.assertion.factIdentity.value === 'unsweetened');
+        const old = before === null ? null : (await collectMemorySnapshot(workspace, app, threadId)).formal.find(m => m.enabled && m.assertion?.factIdentity?.attribute === 'coffee' && m.assertion.factIdentity.value === 'unsweetened');
         if (!old) throw new Error('EXPECTED_MEMORY_MISSING: first real-model extraction did not save the old coffee fact');
         const inspected = checked(await app.memoryStore.inspectMemory(old.id, undefined, { boundThreadId: threadId }), 'inspect old fact');
         const retracted = await app.memoryStore.reviseMemory({ id: old.id, expectedRevision: old.revision, operation: 'retract' }, undefined, { boundThreadId: threadId });
@@ -234,11 +229,10 @@ async function stage(root, spec, restarted) {
         withdrawnMemory = { id: old.id, expectedRevision: retracted.entry.revision, targetAssertionId: inspected.assertions.find(a => a.assertionId === old.assertion.assertionId).assertionId };
         administrativeActions.push({ action: 'retract_old', ok: true, memoryId: old.id, identity: old.assertion.factIdentity });
       } else if (spec.kind === 'restore_conflict' && phases.length === 2) {
-        const current = await currentRestoreFixtureFact(join(root, 'workspace'), app, threadId, phases.at(-1), administrativeActions);
-        const path = join(root, 'workspace/.runloom/memory.json'), beforeRestore = await readFile(path, 'utf8');
+        const current = await currentRestoreFixtureFact(workspace, app, threadId, phases.at(-1), administrativeActions);
+        const path = join(workspace, '.runloom/memory.json'), beforeRestore = await readFile(path, 'utf8');
         const blocked = await app.memoryStore.restoreMemory(withdrawnMemory, undefined, { boundThreadId: threadId });
-        administrativeActions.push({ action: 'restore_conflict', ok: blocked.ok, error: blocked.error ?? null, unchanged: await readFile(path, 'utf8') === beforeRestore,
-          after: await collectMemorySnapshot(join(root, 'workspace'), app, threadId) });
+        administrativeActions.push({ action: 'restore_conflict', ok: blocked.ok, error: blocked.error ?? null, unchanged: await readFile(path, 'utf8') === beforeRestore, after: await collectMemorySnapshot(workspace, app, threadId) });
         if (!blocked.ok) {
           const retracted = await app.memoryStore.reviseMemory({ id: current.id, expectedRevision: current.revision, operation: 'retract' }, undefined, { boundThreadId: threadId });
           if (!retracted.ok) throw new Error(`RETRACT_FAILED: ${retracted.error.code}`);
@@ -247,15 +241,11 @@ async function stage(root, spec, restarted) {
         }
       }
       if (spec.kind === 'compact_incremental' && !restarted && phases.length < spec.turns.length) {
-        const history = await app.store.getMessages(threadId);
-        await app.store.save(threadId, [...history, ...compactionHistory(spec, phases.length).messages]);
+        await app.store.save(threadId, [...await app.store.getMessages(threadId), ...compactionHistory(spec, phases.length).messages]);
       }
     }
-  } catch (cause) {
-    error = safeError(cause);
-  }
-  const evidence = await collectEvidence(root, spec, app, controller, { threadId, historyAtOpen, phases, approvals, memorySnapshots, administrativeActions, compactionRounds, error, taskService,
-    model: { alias: selected.modelAlias, provider: selected.model.provider, modelId: selected.model.modelId } });
+  } catch (cause) { error = safeError(cause); }
+  const evidence = await collectEvidence(root, spec, app, controller, { threadId, historyAtOpen, phases, approvals, memorySnapshots, administrativeActions, compactionRounds, error, taskService, model: { alias: selected.modelAlias, provider: selected.model.provider, modelId: selected.model.modelId } });
   try { await controller.shutdown(); } catch (cause) { evidence.error ??= safeError(cause); }
   return evidence;
 }
@@ -264,12 +254,12 @@ async function restartedStage(root, spec) {
   await writeFile(join(root, 'spec.json'), JSON.stringify(spec));
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--child', root], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
-  child.stderr.on('data', data => { stderr = (stderr + data.toString()).slice(-3000); });
+  child.stderr.on('data', d => { stderr = (stderr + d.toString()).slice(-3000); });
   child.stdout.resume();
   const timer = setTimeout(() => child.kill('SIGTERM'), 210_000);
   const hardTimer = setTimeout(() => child.kill('SIGKILL'), 215_000);
   try {
-    const code = await new Promise((resolve, reject) => { child.on('error', reject); child.on('exit', resolve); });
+    const code = await new Promise((res, rej) => { child.on('error', rej); child.on('exit', res); });
     if (code !== 0) throw new Error(`RESTART_CHILD_FAILED: ${code}: ${stderr}`);
     return JSON.parse(await readFile(join(root, 'child-evidence.json'), 'utf8'));
   } finally { clearTimeout(timer); clearTimeout(hardTimer); }
@@ -294,22 +284,24 @@ export async function runE2E(caseId, variant = 0) {
     }
     await writeFile(join(root, 'config.json'), JSON.stringify(fixtureConfig(spec, workspace)));
     if (spec.category === 'compaction') {
-      const store = new JsonlAgentStore({ directory: join(root, 'transcripts') });
       seed = compactionHistory(spec);
-      await store.save('eval', seed.messages);
+      await new JsonlAgentStore({ directory: join(root, 'transcripts') }).save('eval', seed.messages);
     }
     const first = await stage(root, spec, false);
     evidence = first;
     if (spec.afterRestart && !first.error) {
       const second = await restartedStage(root, spec);
-      evidence = { ...second, phases: [...first.phases, ...second.phases], approvals: [...first.approvals, ...second.approvals],
+      evidence = {
+        ...second, phases: [...first.phases, ...second.phases], approvals: [...first.approvals, ...second.approvals],
         memorySnapshots: [...first.memorySnapshots, ...second.memorySnapshots], originMemories: first.memories, originCandidates: first.candidates,
-        compactionRounds: first.compactionRounds,
-        originReferences: first.references,
+        compactionRounds: first.compactionRounds, originReferences: first.references,
         usage: { calls: [...(first.usage?.calls ?? []), ...(second.usage?.calls ?? [])].filter((c, i, all) => all.findIndex(v => v.id === c.id) === i), droppedCount: Math.max(first.usage?.droppedCount ?? 0, second.usage?.droppedCount ?? 0) },
-        restart: { parentPid: first.pid, childPid: second.pid, newThread: !!spec.newThread, parentHistoryIds: first.historyIds, historyIds: second.historyAtOpen,
+        restart: {
+          parentPid: first.pid, childPid: second.pid, newThread: !!spec.newThread, parentHistoryIds: first.historyIds, historyIds: second.historyAtOpen,
           compactionsBefore: first.compactions?.length, summaryCallsBefore: first.usage.calls.filter(c => c.purpose === 'context_compaction').length,
-          childToolStarts: (second.runs ?? []).filter(r => second.phases.some(p => p.runId === r.runId)).flatMap(r => r.tools).filter(t => t.startedAt != null).length } };
+          childToolStarts: (second.runs ?? []).filter(r => second.phases.some(p => p.runId === r.runId)).flatMap(r => r.tools).filter(t => t.startedAt != null).length,
+        },
+      };
       if (spec.newThread) evidence.memories = second.memories;
     }
   } catch (cause) { error = safeError(cause); }
@@ -318,12 +310,17 @@ export async function runE2E(caseId, variant = 0) {
   const oracle = evaluateCase(spec, evidence);
   const usage = summarizeUsage(evidence.usage?.calls ?? [], evidence.usage?.droppedCount ?? 0);
   const failureClass = oracle.passed ? null : /API_KEY|ENOENT|401|429|ENOTFOUND|ECONNREFUSED|quota|insufficient.credit/i.test(evidence.error?.message ?? '') ? 'environment_error' : 'agent_failure';
-  const result = { id, caseId, variant: spec.variant ?? null, suite: spec.suite ?? 'seed', fixtureTruth: spec.truth ?? null,
+  const result = {
+    id, caseId, variant: spec.variant ?? null, suite: spec.suite ?? 'seed', fixtureTruth: spec.truth ?? null,
     category: spec.category, title: spec.title, source: spec.source ?? '固定种子集', layer: 'real_model_backend', startedAt,
     finishedAt: new Date().toISOString(), durationMs: Date.now() - Date.parse(startedAt), failureClass,
     oracle, evidence, usage, model: evidence.model ?? null,
-    boundaries: { nativeElectron: 'not_run', telegram: 'not_run', simulatedTelegramIngressClock: spec.kind === 'ingress_clock', realWorker: 'not_run', productionLargeWindow: spec.suite === 'compaction-fidelity-effective' ? 'not_run_32K_effective_scale_only' : seed?.metadata ? 'production_budget_synthetic_history' : 'not_run', providerMaximumWindow: 'not_verified', syntheticInputs: true, seededCompactionHistory: spec.category === 'compaction' } };
-  // Persist safe synthetic evidence BEFORE cleanup. No user workspace or credentials copied.
+    boundaries: {
+      nativeElectron: 'not_run', telegram: 'not_run', simulatedTelegramIngressClock: spec.kind === 'ingress_clock', realWorker: 'not_run',
+      productionLargeWindow: spec.suite === 'compaction-fidelity-effective' ? 'not_run_32K_effective_scale_only' : seed?.metadata ? 'production_budget_synthetic_history' : 'not_run',
+      providerMaximumWindow: 'not_verified', syntheticInputs: true, seededCompactionHistory: spec.category === 'compaction',
+    },
+  };
   try {
     const base = join(here, 'results');
     const dir = resolve(process.env.SERIKA_EVAL_REPORT_DIR ?? join(base, 'standalone'));
@@ -332,15 +329,19 @@ export async function runE2E(caseId, variant = 0) {
     await mkdir(join(dir, 'evidence'), { recursive: true });
     await writeFile(join(dir, 'evidence', `${id}.json`), JSON.stringify(result, null, 2));
     if (seed?.metadata) {
-      const seeds = join(dir, 'fixtures', id); await mkdir(seeds, { recursive: true });
+      const seeds = join(dir, 'fixtures', id);
+      await mkdir(seeds, { recursive: true });
       await writeFile(join(seeds, 'history.json'), JSON.stringify(seed.messages));
       await writeFile(join(seeds, 'metadata.json'), JSON.stringify(seed.metadata, null, 2));
-      if (spec.kind === 'compact_incremental') for (let generation = 1; generation < spec.turns.length; generation++) {
-        await writeFile(join(seeds, generation === 1 ? 'incremental-history.json' : `incremental-history-${generation}.json`), JSON.stringify(compactionHistory(spec, generation).messages));
+      if (spec.kind === 'compact_incremental') {
+        for (let g = 1; g < spec.turns.length; g++) {
+          await writeFile(join(seeds, g === 1 ? 'incremental-history.json' : `incremental-history-${g}.json`), JSON.stringify(compactionHistory(spec, g).messages));
+        }
       }
     }
     if (evidence.memorySnapshots?.length) {
-      const snapshots = join(dir, 'snapshots', id); await mkdir(snapshots, { recursive: true });
+      const snapshots = join(dir, 'snapshots', id);
+      await mkdir(snapshots, { recursive: true });
       for (const [index, turn] of evidence.memorySnapshots.entries()) {
         for (const side of ['before', 'after']) {
           await writeFile(join(snapshots, `turn-${index + 1}-${side}-memory.json`), turn[side]?.raw?.text ?? 'null');
@@ -350,9 +351,12 @@ export async function runE2E(caseId, variant = 0) {
       }
     }
   } finally { await rm(root, { recursive: true, force: true }); }
-  return { output: JSON.stringify(result), ...(usage.inputTokens !== null && usage.outputTokens !== null ? { tokenUsage: { prompt: usage.inputTokens, completion: usage.outputTokens, total: usage.inputTokens + usage.outputTokens } } : {}),
+  return {
+    output: JSON.stringify(result),
+    ...(usage.inputTokens !== null && usage.outputTokens !== null ? { tokenUsage: { prompt: usage.inputTokens, completion: usage.outputTokens, total: usage.inputTokens + usage.outputTokens } } : {}),
     ...(usage.estimatedCost !== null && usage.currency === 'USD' ? { cost: usage.estimatedCost } : {}),
-    metadata: { caseId, category: spec.category, layer: result.layer, model: result.model, usage, failureClass, evidenceId: id, boundaries: result.boundaries } };
+    metadata: { caseId, category: spec.category, layer: result.layer, model: result.model, usage, failureClass, evidenceId: id, boundaries: result.boundaries },
+  };
 }
 
 if (process.argv[2] === '--child') {
@@ -360,6 +364,5 @@ if (process.argv[2] === '--child') {
   if (!basename(root).startsWith('serika-promptfoo-e2e-') || (await lstat(root)).isSymbolicLink()) throw new Error('Invalid owned fixture root');
   if (process.env.SERIKA_EVAL_LIVE !== '1') throw new Error('Explicit live opt-in required');
   const spec = JSON.parse(await readFile(join(root, 'spec.json'), 'utf8'));
-  const result = await stage(root, spec, true);
-  await writeFile(join(root, 'child-evidence.json'), JSON.stringify(result));
+  await writeFile(join(root, 'child-evidence.json'), JSON.stringify(await stage(root, spec, true)));
 }

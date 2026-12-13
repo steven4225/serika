@@ -2,15 +2,12 @@ import { type ToolSet, type UIMessage } from "ai";
 import { AgentError, type AfterToolCallInput, type AgentLoopInput } from "@serika/core";
 import { abortReason, awaitWithSignal, invocationDeadline, throwIfAborted } from "./abort.js";
 import type { ToolRegistry } from "./registries.js";
-import {
-  toolError, toolPrecheckError, validateToolExecutionDecision,
-  type PendingToolCall,
-} from "./tool-errors.js";
+import { toolError, toolPrecheckError, validateToolExecutionDecision, type PendingToolCall } from "./tool-errors.js";
 
-const STEER_SUPERSEDED_TEXT =
+export const STEER_SUPERSEDED_TEXT =
   "STEER_SUPERSEDED: This proposed call was not dispatched because the user changed direction. Replan; no effect occurred.";
 
-function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
+export function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
   return typeof value === "object" && value !== null && Symbol.asyncIterator in value;
 }
 
@@ -29,23 +26,21 @@ export interface ReadBatchEnv<TContext> {
   markSuperseded(): void;
   superseded(call: PendingToolCall): Promise<boolean>;
   failCall(call: PendingToolCall, error: AgentError): Promise<void>;
-  runAfterToolCall(build: () => AfterToolCallInput): Promise<{ kind: "feedback"; text: string } | { kind: "stop"; message: string } | undefined>;
+  runAfterToolCall(
+    build: () => AfterToolCallInput,
+  ): Promise<{ kind: "feedback"; text: string } | { kind: "stop"; message: string } | undefined>;
 }
 
-/**
- * Executes one wave (up to maxConcurrent) of contiguous auto-approved read+idempotent
- * calls concurrently while committing parts, events and afterToolCall in exact call order.
- */
 export async function tryExecuteReadBatch<TContext>(
   env: ReadBatchEnv<TContext>,
 ): Promise<{ handled: false } | { handled: true; nextIndex: number; toolFeedback: string | undefined }> {
   const { input, orderedCalls, startIndex, maxConcurrent, executableTools, tools, modelMessages, assistantParts, messages, runStart } = env;
   const { definition, signal } = input;
   const contextField = input.context !== undefined ? { context: input.context } : {};
-  const isCandidate = (candidate: PendingToolCall): boolean => {
+  const isCandidate = (c: PendingToolCall): boolean => {
     if (!input.beforeToolExecute || maxConcurrent <= 1 || env.isSuperseded() || input.steering?.hasPending()) return false;
-    if (!Object.hasOwn(executableTools, candidate.toolName) || candidate.invalid) return false;
-    const meta = tools.metadata(candidate.toolName);
+    if (!Object.hasOwn(executableTools, c.toolName) || c.invalid) return false;
+    const meta = tools.metadata(c.toolName);
     return meta?.risk === "read" && meta.idempotent === true && meta.serial !== true;
   };
   if (startIndex + 1 >= orderedCalls.length || !isCandidate(orderedCalls[startIndex]!) || !isCandidate(orderedCalls[startIndex + 1]!)) {
@@ -62,10 +57,13 @@ export async function tryExecuteReadBatch<TContext>(
     const steerSignal = input.steering?.signal;
     let decision: unknown;
     try {
-      decision = await awaitWithSignal(() => input.beforeToolExecute!({
-        toolName: candidate.toolName, toolCallId: candidate.toolCallId, input: structuredClone(candidate.input),
-        definition, ...contextField, signal, ...(steerSignal ? { steerSignal } : {}), onlyAutoApprove: true,
-      }), steerSignal ? AbortSignal.any([signal, steerSignal]) : signal);
+      decision = await awaitWithSignal(
+        () => input.beforeToolExecute!({
+          toolName: candidate.toolName, toolCallId: candidate.toolCallId, input: structuredClone(candidate.input),
+          definition, ...contextField, signal, ...(steerSignal ? { steerSignal } : {}), onlyAutoApprove: true,
+        }),
+        steerSignal ? AbortSignal.any([signal, steerSignal]) : signal,
+      );
     } catch (error) {
       if (signal.aborted) throw abortReason(signal);
       if (env.isSuperseded() || input.steering?.hasPending()) break;
@@ -111,26 +109,22 @@ export async function tryExecuteReadBatch<TContext>(
         return;
       }
       const registered = executableTools[call.toolName]!;
-      const metadata = tools.metadata(call.toolName)!;
-      const timeoutMs = metadata.timeoutMs ?? definition.limits.stepTimeoutMs;
+      const timeoutMs = tools.metadata(call.toolName)!.timeoutMs ?? definition.limits.stepTimeoutMs;
       const deadline = invocationDeadline(timeoutMs);
       const toolSignal = AbortSignal.any([signal, deadline.signal]);
       try {
         if (!registered.execute) throw new Error("Registered tool has no execute function");
-        const output = await awaitWithSignal(() => registered.execute!(call.input, {
-          toolCallId: call.toolCallId, messages: modelMessages, abortSignal: toolSignal, context: input.context ?? {},
-        }), toolSignal);
+        const output = await awaitWithSignal(
+          () => registered.execute!(call.input, { toolCallId: call.toolCallId, messages: modelMessages, abortSignal: toolSignal, context: input.context ?? {} }),
+          toolSignal,
+        );
         if (isAsyncIterable(output)) throw new Error("Streaming tool output is not supported");
         outcomes[slot] = { kind: "completed", call, output };
       } catch (error) {
         if (signal.aborted) return;
         if (error instanceof AgentError && error.data.code === "CONTEXT_PREPARE_FAILED") { fatalError ??= error; return; }
-        outcomes[slot] = {
-          kind: "failed",
-          call,
-          error: toolError("TOOL_EXECUTION_FAILED", call.toolName,
-            deadline.signal.aborted ? `Tool execution timed out after ${timeoutMs}ms: ${call.toolName}` : `Tool execution failed: ${call.toolName}`, error),
-        };
+        const msg = deadline.signal.aborted ? `Tool execution timed out after ${timeoutMs}ms: ${call.toolName}` : `Tool execution failed: ${call.toolName}`;
+        outcomes[slot] = { kind: "failed", call, error: toolError("TOOL_EXECUTION_FAILED", call.toolName, msg, error) };
       } finally {
         deadline.dispose();
       }
@@ -140,12 +134,11 @@ export async function tryExecuteReadBatch<TContext>(
     for (const outcome of outcomes) {
       if (!outcome) continue;
       toolFeedback = undefined;
+      const meta = outcome.call.providerMetadata ? { callProviderMetadata: outcome.call.providerMetadata } : {};
       if (outcome.kind === "superseded") {
         assistantParts.push({
           type: "dynamic-tool", toolName: outcome.call.toolName, toolCallId: outcome.call.toolCallId,
-          state: "output-error", input: outcome.call.input,
-          ...(outcome.call.providerMetadata ? { callProviderMetadata: outcome.call.providerMetadata } : {}),
-          errorText: STEER_SUPERSEDED_TEXT,
+          state: "output-error", input: outcome.call.input, ...meta, errorText: STEER_SUPERSEDED_TEXT,
         });
         await input.emit("tool.call.superseded", { toolCallId: outcome.call.toolCallId, toolName: outcome.call.toolName, reason: "steer" });
       } else if (outcome.kind === "failed") {
@@ -153,8 +146,7 @@ export async function tryExecuteReadBatch<TContext>(
       } else {
         assistantParts.push({
           type: "dynamic-tool", toolName: outcome.call.toolName, toolCallId: outcome.call.toolCallId,
-          state: "output-available", input: outcome.call.input, output: outcome.output,
-          ...(outcome.call.providerMetadata ? { callProviderMetadata: outcome.call.providerMetadata } : {}),
+          state: "output-available", input: outcome.call.input, output: outcome.output, ...meta,
         });
         await input.emit("tool.call.completed", { toolCallId: outcome.call.toolCallId, toolName: outcome.call.toolName, output: outcome.output });
         completedSlots.push({ call: outcome.call, output: outcome.output, partCount: assistantParts.length });
@@ -164,7 +156,7 @@ export async function tryExecuteReadBatch<TContext>(
     if (fatalError !== undefined) throw fatalError;
 
     if (input.afterToolCall) {
-      let latestFeedbackSlot = -1;
+      let latestSlot = -1;
       let latestFeedback: string | undefined;
       for (const item of completedSlots) {
         const pending: UIMessage = { id: "pending-assistant", role: "assistant", parts: assistantParts.slice(0, item.partCount) };
@@ -174,9 +166,9 @@ export async function tryExecuteReadBatch<TContext>(
           definition, ...contextField, signal,
         }));
         if (decision?.kind === "stop") throw new AgentError({ code: "RUN_LIMIT_EXCEEDED", message: decision.message, retryable: false, phase: "runtime" });
-        if (decision?.kind === "feedback") { latestFeedbackSlot = item.partCount; latestFeedback = decision.text; }
+        if (decision?.kind === "feedback") { latestSlot = item.partCount; latestFeedback = decision.text; }
       }
-      if (latestFeedbackSlot === assistantParts.length) toolFeedback = latestFeedback;
+      if (latestSlot === assistantParts.length) toolFeedback = latestFeedback;
     }
   }
 

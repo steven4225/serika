@@ -1,30 +1,31 @@
 import { randomUUID } from "node:crypto";
 import { AsyncChannel } from "./async-channel.js";
-import { SteeringMailbox } from "./steering.js";
 import type { AgentCatalog } from "./catalog.js";
-import { AgentError, toAgentError } from "./errors.js";
-import type {
-  AgentEvent,
-  AgentEventDataMap,
-  AgentEventType,
-} from "./events.js";
+import { AgentError, toAgentError, type AgentErrorData } from "./errors.js";
+import { terminalStatuses, type AgentEvent, type AgentEventDataMap, type AgentEventType } from "./events.js";
+import { SteeringMailbox } from "./steering.js";
 import type { AgentStore, RunRecord } from "./store.js";
 import type {
   AgentLoop,
+  AfterToolCall,
+  BeforeRunFinish,
+  BeforeToolExecute,
+  PrepareModelContext,
   RunHandle,
   RunRequest,
   RunResult,
-  PrepareModelContext,
-  BeforeToolExecute,
-  AfterToolCall,
-  BeforeRunFinish,
 } from "./types.js";
 
 function abortReason(signal: AbortSignal): unknown {
-  return signal.reason instanceof Error
-    ? signal.reason
-    : new DOMException("Agent operation aborted", "AbortError");
+  return signal.reason instanceof Error ? signal.reason : new DOMException("Agent operation aborted", "AbortError");
 }
+
+const CANCELLED_ERROR: AgentErrorData = {
+  code: "RUN_CANCELLED",
+  message: "Agent run was cancelled",
+  retryable: false,
+  phase: "runtime",
+};
 
 export interface AgentRuntimeOptions {
   catalog: AgentCatalog;
@@ -63,17 +64,8 @@ export class DefaultAgentRuntime {
 
   async run<TContext>(request: RunRequest<TContext>): Promise<RunHandle> {
     if (request.signal?.aborted) {
-      throw new AgentError(
-        {
-          code: "RUN_CANCELLED",
-          message: "Agent run was cancelled",
-          retryable: false,
-          phase: "runtime",
-        },
-        { cause: request.signal.reason },
-      );
+      throw new AgentError(CANCELLED_ERROR, { cause: request.signal.reason });
     }
-
     if (request.messages.length !== 1 || request.messages[0]?.role !== "user") {
       throw new AgentError({
         code: "INVALID_REQUEST",
@@ -82,7 +74,6 @@ export class DefaultAgentRuntime {
         phase: "runtime",
       });
     }
-
     const definition = this.#catalog.get(request.agentId);
     if (!definition) {
       throw new AgentError({
@@ -93,9 +84,7 @@ export class DefaultAgentRuntime {
       });
     }
 
-    const parsedContext = definition.contextSchema
-      ? definition.contextSchema.parse(request.context)
-      : request.context;
+    const parsedContext = definition.contextSchema ? definition.contextSchema.parse(request.context) : request.context;
     const runId = this.#idGenerator();
     const now = this.#now().toISOString();
     const record: RunRecord = {
@@ -113,20 +102,14 @@ export class DefaultAgentRuntime {
     let stopCause: "cancelled" | "timed_out" | undefined;
     let cancelReason: string | undefined;
     let acceptingStop = true;
-    const acceptStop = (
-      cause: "cancelled" | "timed_out",
-      reason?: unknown,
-    ): boolean => {
+    const acceptStop = (cause: "cancelled" | "timed_out", reason?: unknown): boolean => {
       if (!acceptingStop || stopCause !== undefined) return false;
       stopCause = cause;
       if (cause === "cancelled") cancelReason = "external_abort";
       controller.abort(reason);
       return true;
     };
-    const onExternalAbort = () => {
-      acceptStop("cancelled", request.signal?.reason);
-    };
-
+    const onExternalAbort = () => acceptStop("cancelled", request.signal?.reason);
     request.signal?.addEventListener("abort", onExternalAbort, { once: true });
     if (request.signal?.aborted) onExternalAbort();
 
@@ -138,13 +121,9 @@ export class DefaultAgentRuntime {
     }
 
     const channel = new AsyncChannel<AgentEvent>();
-
     let sequence = 0;
     let eventWrites: Promise<void> = Promise.resolve();
-    const emit = <TType extends AgentEventType>(
-      type: TType,
-      data: AgentEventDataMap[TType],
-    ): Promise<void> => {
+    const emit = <TType extends AgentEventType>(type: TType, data: AgentEventDataMap[TType]): Promise<void> => {
       const write = eventWrites.then(async () => {
         const event = {
           id: this.#idGenerator(),
@@ -162,9 +141,7 @@ export class DefaultAgentRuntime {
       return write;
     };
 
-    const steering = request.enableSteering
-      ? new SteeringMailbox(emit, (error) => controller.abort(error)) : undefined;
-
+    const steering = request.enableSteering ? new SteeringMailbox(emit, (error) => controller.abort(error)) : undefined;
     const result = this.#execute({
       definition,
       request,
@@ -189,9 +166,7 @@ export class DefaultAgentRuntime {
       events: channel,
       result,
       cancel: async (reason?: string) => {
-        if (acceptStop("cancelled", reason)) {
-          cancelReason = reason ?? "user_requested";
-        }
+        if (acceptStop("cancelled", reason)) cancelReason = reason ?? "user_requested";
       },
       ...(steering ? { steer: (value) => steering.submit(value) } : {}),
     };
@@ -203,149 +178,93 @@ export class DefaultAgentRuntime {
     parsedContext: unknown;
     runId: string;
     controller: AbortController;
-    requestStop: (
-      cause: "cancelled" | "timed_out",
-      reason?: unknown,
-    ) => boolean;
+    requestStop: (cause: "cancelled" | "timed_out", reason?: unknown) => boolean;
     getStopCause: () => "cancelled" | "timed_out" | undefined;
     getCancelReason: () => string | undefined;
     stop: () => void;
-    emit: <TType extends AgentEventType>(
-      type: TType,
-      data: AgentEventDataMap[TType],
-    ) => Promise<void>;
+    emit: <TType extends AgentEventType>(type: TType, data: AgentEventDataMap[TType]) => Promise<void>;
     steering?: SteeringMailbox;
   }): Promise<RunResult> {
-    const {
-      definition,
-      request,
-      runId,
-      controller,
-      requestStop,
-      getStopCause,
-      getCancelReason,
-      stop,
-      emit,
-    } = options;
+    const { definition, request, runId, controller, requestStop, getStopCause, getCancelReason, stop, emit } = options;
     let version = 0;
     let remainingMs = definition.limits.totalTimeoutMs;
     let activeSince = Date.now();
     let paused = false;
-    const timeoutReason = () =>
-      new DOMException("Run timed out", "TimeoutError");
-    const budgetLeft = () =>
-      remainingMs - (paused ? 0 : Date.now() - activeSince);
-    const acceptTimeoutIfDue = () => {
-      if (getStopCause() === undefined && budgetLeft() <= 0) {
-        requestStop("timed_out", timeoutReason());
-      }
-    };
     let timeout: ReturnType<typeof setTimeout> | undefined;
+
+    const timeoutReason = () => new DOMException("Run timed out", "TimeoutError");
+    const budgetLeft = () => remainingMs - (paused ? 0 : Date.now() - activeSince);
+    const acceptTimeoutIfDue = () => {
+      if (getStopCause() === undefined && budgetLeft() <= 0) requestStop("timed_out", timeoutReason());
+    };
     const armTimeout = () => {
       if (controller.signal.aborted) return;
       activeSince = Date.now();
-      timeout = setTimeout(() => {
-        requestStop("timed_out", timeoutReason());
-      }, Math.max(0, remainingMs));
+      timeout = setTimeout(() => requestStop("timed_out", timeoutReason()), Math.max(0, remainingMs));
     };
-    const pauseTimeout = () => {
+    const withPausedTimeout = <TArg, TRes>(hook: (input: TArg) => TRes | Promise<TRes>) => async (input: TArg): Promise<TRes> => {
       acceptTimeoutIfDue();
-      if (controller.signal.aborted) return false;
+      if (controller.signal.aborted) throw abortReason(controller.signal);
       remainingMs = budgetLeft();
       paused = true;
       clearTimeout(timeout);
-      return true;
+      try {
+        return await hook(input);
+      } finally {
+        paused = false;
+        armTimeout();
+      }
     };
-    const resumeTimeout = () => {
-      paused = false;
-      armTimeout();
-    };
+
     armTimeout();
     let transcriptCommitted = false;
     let saveStarted = false;
 
-    const notify = async <TType extends AgentEventType>(
-      type: TType,
-      data: AgentEventDataMap[TType],
-    ): Promise<void> => {
+    const notify = async <TType extends AgentEventType>(type: TType, data: AgentEventDataMap[TType]): Promise<void> => {
       try {
         await emit(type, data);
       } catch {
-        // Terminal notifications are best effort. The Run result and Store
-        // state are already authoritative once their commit has succeeded.
+        // Terminal notifications are best-effort once Run and Store state have committed.
       }
+    };
+
+    const finishAbrupt = async <TType extends "run.failed" | "run.cancelled" | "run.timed_out">(
+      status: "failed" | "cancelled" | "timed_out",
+      error: AgentErrorData,
+      eventType: TType,
+      eventData: AgentEventDataMap[TType],
+    ): Promise<RunResult> => {
+      const terminal: RunResult = { runId, threadId: request.threadId, status, text: "", steps: 0, usage: {}, error };
+      await this.#transitionIfActive(runId, status, terminal);
+      await notify(eventType, eventData);
+      return terminal;
     };
 
     try {
       if (controller.signal.aborted) {
-        const cancelled: RunResult = {
-          runId,
-          threadId: request.threadId,
-          status: "cancelled",
-          text: "",
-          steps: 0,
-          usage: {},
-          error: {
-            code: "RUN_CANCELLED",
-            message: "Agent run was cancelled",
-            retryable: false,
-            phase: "runtime",
-          },
-        };
-        await this.#transitionIfActive(runId, "cancelled", cancelled);
         const reason = getCancelReason();
-        await notify("run.cancelled", reason ? { reason } : {});
-        return cancelled;
+        return await finishAbrupt("cancelled", CANCELLED_ERROR, "run.cancelled", reason ? { reason } : {});
       }
 
-      const running = await this.#store.transition(runId, version, "running");
-      version = running.version;
+      version = (await this.#store.transition(runId, version, "running")).version;
       if (controller.signal.aborted) throw abortReason(controller.signal);
-      await emit("run.started", {
-        agentId: definition.id,
-        agentVersion: definition.version,
-      });
+      await emit("run.started", { agentId: definition.id, agentVersion: definition.version });
 
       const previousMessages = await this.#store.getMessages(request.threadId);
       if (controller.signal.aborted) throw abortReason(controller.signal);
       const outcome = await this.#loop.execute({
         definition,
         messages: [...previousMessages, ...request.messages],
-        ...(options.parsedContext !== undefined
-          ? { context: options.parsedContext }
-          : {}),
+        ...(options.parsedContext !== undefined ? { context: options.parsedContext } : {}),
         signal: controller.signal,
         ...(options.steering ? { steering: options.steering } : {}),
-        ...(this.#prepareModelContext
-          ? { prepareModelContext: this.#prepareModelContext }
-          : {}),
-        ...(this.#beforeToolExecute
-          ? {
-              beforeToolExecute: async (input) => {
-                if (!pauseTimeout()) throw abortReason(controller.signal);
-                try {
-                  return await this.#beforeToolExecute!(input);
-                } finally {
-                  resumeTimeout();
-                }
-              },
-            } satisfies Pick<Parameters<AgentLoop["execute"]>[0], "beforeToolExecute">
-          : {}),
-        ...(this.#afterToolCall
-          ? {
-              afterToolCall: async (input) => {
-                // Pi target selection waits here. Pause the Run budget the same way a tool approval does.
-                if (!pauseTimeout()) throw abortReason(controller.signal);
-                try {
-                  return await this.#afterToolCall!(input);
-                } finally {
-                  resumeTimeout();
-                }
-              },
-            }
+        ...(this.#prepareModelContext ? { prepareModelContext: this.#prepareModelContext } : {}),
+        ...(this.#beforeToolExecute ? { beforeToolExecute: withPausedTimeout(this.#beforeToolExecute) } : {}),
+        ...(this.#afterToolCall ? { afterToolCall: withPausedTimeout(this.#afterToolCall) } : {}),
+        ...(this.#beforeRunFinish
+          ? { beforeRunFinish: (input) => this.#beforeRunFinish!({ ...input, runId, threadId: request.threadId }) }
           : {}),
         generateId: this.#idGenerator,
-        ...(this.#beforeRunFinish ? { beforeRunFinish: (input) => this.#beforeRunFinish!({ ...input, runId, threadId: request.threadId }) } : {}),
         emit,
       });
 
@@ -360,11 +279,7 @@ export class DefaultAgentRuntime {
           phase: "approval",
         });
       }
-
-      if (
-        outcome.stopReason !== "failed" &&
-        (controller.signal.aborted || budgetLeft() <= 0)
-      ) {
+      if (outcome.stopReason !== "failed" && (controller.signal.aborted || budgetLeft() <= 0)) {
         acceptTimeoutIfDue();
         throw abortReason(controller.signal);
       }
@@ -374,6 +289,7 @@ export class DefaultAgentRuntime {
       saveStarted = true;
       await this.#store.save(request.threadId, outcome.messages);
       transcriptCommitted = true;
+
       const committed: RunResult = {
         runId,
         threadId: request.threadId,
@@ -382,114 +298,49 @@ export class DefaultAgentRuntime {
         text: outcome.text,
         steps: outcome.steps,
         usage: outcome.usage,
-        ...(outcome.stopReason === "failed" || outcome.completion === undefined ? {} : { completion: outcome.completion }),
+        ...(outcome.stopReason !== "failed" && outcome.completion !== undefined ? { completion: outcome.completion } : {}),
       };
 
       try {
         await this.#store.transition(runId, version, committed.status, committed);
       } catch (error) {
         throw new AgentError(
-          {
-            code: "INTERNAL",
-            message: "Failed to finalize the committed run",
-            retryable: false,
-            phase: "storage",
-          },
+          { code: "INTERNAL", message: "Failed to finalize the committed run", retryable: false, phase: "storage" },
           { cause: error },
         );
       }
 
       if (outcome.stopReason === "failed") await notify("run.failed", { error: outcome.error });
-      else await notify("run.completed", {
-        text: outcome.text,
-        steps: outcome.steps,
-        usage: outcome.usage,
-      });
+      else await notify("run.completed", { text: outcome.text, steps: outcome.steps, usage: outcome.usage });
       return committed;
     } catch (error) {
       await options.steering?.close(getStopCause() ?? "run_failed");
-      if (transcriptCommitted) {
-        // The transcript is a committed fact. A failed terminal transition
-        // must not be rewritten as an ordinary Run failure.
-        throw error;
-      }
-
+      if (transcriptCommitted) throw error;
       if (!saveStarted && !controller.signal.aborted) acceptTimeoutIfDue();
 
       if (saveStarted) {
-        // Once saving starts, a late cancellation or timeout cannot change a
-        // storage failure into a cancellation result.
         const agentError = toAgentError(error);
-        const failed: RunResult = {
-          runId,
-          threadId: request.threadId,
-          status: "failed",
-          text: "",
-          steps: 0,
-          usage: {},
-          error: agentError.data,
-        };
-        await this.#transitionIfActive(runId, "failed", failed);
-        await notify("run.failed", { error: agentError.data });
-        return failed;
+        return finishAbrupt("failed", agentError.data, "run.failed", { error: agentError.data });
       }
-
       if (getStopCause() === "timed_out") {
-        const timedOutResult: RunResult = {
-          runId,
-          threadId: request.threadId,
-          status: "timed_out",
-          text: "",
-          steps: 0,
-          usage: {},
-          error: {
+        return finishAbrupt(
+          "timed_out",
+          {
             code: "RUN_TIMEOUT",
             message: `Run exceeded ${definition.limits.totalTimeoutMs}ms`,
             retryable: true,
             phase: "runtime",
           },
-        };
-        await this.#transitionIfActive(runId, "timed_out", timedOutResult);
-        await notify("run.timed_out", {
-          timeoutMs: definition.limits.totalTimeoutMs,
-        });
-        return timedOutResult;
+          "run.timed_out",
+          { timeoutMs: definition.limits.totalTimeoutMs },
+        );
       }
-
       if (getStopCause() === "cancelled") {
-        const cancelled: RunResult = {
-          runId,
-          threadId: request.threadId,
-          status: "cancelled",
-          text: "",
-          steps: 0,
-          usage: {},
-          error: {
-            code: "RUN_CANCELLED",
-            message: "Agent run was cancelled",
-            retryable: false,
-            phase: "runtime",
-          },
-        };
         const reason = getCancelReason();
-        await this.#transitionIfActive(runId, "cancelled", cancelled);
-        await notify("run.cancelled", reason ? { reason } : {});
-        return cancelled;
+        return finishAbrupt("cancelled", CANCELLED_ERROR, "run.cancelled", reason ? { reason } : {});
       }
-
       const agentError = toAgentError(error);
-      const failed: RunResult = {
-        runId,
-        threadId: request.threadId,
-        status: "failed",
-        text: "",
-        steps: 0,
-        usage: {},
-        error: agentError.data,
-      };
-      await this.#transitionIfActive(runId, "failed", failed);
-      await notify("run.failed", { error: agentError.data });
-      return failed;
+      return finishAbrupt("failed", agentError.data, "run.failed", { error: agentError.data });
     } finally {
       await options.steering?.close("run_ended");
       clearTimeout(timeout);
@@ -502,10 +353,7 @@ export class DefaultAgentRuntime {
     result: RunResult,
   ): Promise<void> {
     const current = await this.#store.getRun(runId);
-    if (!current) return;
-    if (["completed", "failed", "cancelled", "timed_out"].includes(current.status)) {
-      return;
-    }
+    if (!current || terminalStatuses.has(current.status)) return;
     await this.#store.transition(runId, current.version, status, result);
   }
 }

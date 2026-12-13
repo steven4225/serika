@@ -18,12 +18,7 @@ export interface RunRecord {
 export interface RunStore {
   create(record: RunRecord): Promise<void>;
   getRun(runId: string): Promise<RunRecord | undefined>;
-  transition(
-    runId: string,
-    expectedVersion: number,
-    status: RunStatus,
-    result?: RunResult,
-  ): Promise<RunRecord>;
+  transition(runId: string, expectedVersion: number, status: RunStatus, result?: RunResult): Promise<RunRecord>;
 }
 
 export interface MessageStore {
@@ -31,13 +26,7 @@ export interface MessageStore {
   getMessages(threadId: string): Promise<UIMessage[]>;
 }
 
-/**
- * JSON values that may be carried by an opaque thread record.
- *
- * The core store deliberately does not know the schema of a context
- * compaction summary.  Consumers own the payload and may evolve it without
- * coupling the runtime store to a CLI-specific type.
- */
+/** Opaque JSON values carried by consumer-owned thread records. */
 export type ThreadRecordJsonValue =
   | string
   | number
@@ -47,21 +36,15 @@ export type ThreadRecordJsonValue =
   | { readonly [key: string]: ThreadRecordJsonValue };
 
 export interface ThreadContextCompactionRecord {
-  /** Envelope version; the core store does not interpret the payload. */
   readonly v: number;
   readonly type: "thread.context.compacted";
   readonly threadId: string;
   readonly [key: string]: ThreadRecordJsonValue;
 }
 
-/** Persistence for opaque context-compaction records. */
 export interface ContextCompactionStore {
-  appendContextCompaction(
-    record: ThreadContextCompactionRecord,
-  ): Promise<void>;
-  getContextCompactions(
-    threadId: string,
-  ): Promise<ThreadContextCompactionRecord[]>;
+  appendContextCompaction(record: ThreadContextCompactionRecord): Promise<void>;
+  getContextCompactions(threadId: string): Promise<ThreadContextCompactionRecord[]>;
 }
 
 export interface EventStore {
@@ -97,20 +80,13 @@ export class InMemoryAgentStore implements AgentStore {
     return record ? structuredClone(record) : undefined;
   }
 
-  async transition(
-    runId: string,
-    expectedVersion: number,
-    status: RunStatus,
-    result?: RunResult,
-  ): Promise<RunRecord> {
+  async transition(runId: string, expectedVersion: number, status: RunStatus, result?: RunResult): Promise<RunRecord> {
     const current = this.#runs.get(runId);
     if (!current) throw new Error(`Run not found: ${runId}`);
     if (current.version !== expectedVersion) {
       throw new Error(`Run version conflict: expected ${expectedVersion}, got ${current.version}`);
     }
-    if (terminalStatuses.has(current.status)) {
-      throw new Error(`Terminal run cannot transition: ${runId}`);
-    }
+    if (terminalStatuses.has(current.status)) throw new Error(`Terminal run cannot transition: ${runId}`);
 
     const updated: RunRecord = {
       ...current,
@@ -146,10 +122,6 @@ export class InMemoryAgentStore implements AgentStore {
   }
 
   async list(runId: string, afterSequence = 0): Promise<AgentEvent[]> {
-    return structuredClone(
-      (this.#events.get(runId) ?? []).filter(
-        (event) => event.sequence > afterSequence,
-      ),
-    );
+    return structuredClone((this.#events.get(runId) ?? []).filter((event) => event.sequence > afterSequence));
   }
 }

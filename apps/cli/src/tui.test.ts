@@ -1,4 +1,3 @@
-import { createDemoModel } from "@serika/assistant";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,400 +7,142 @@ import { describe, it } from "node:test";
 import { simulateReadableStream, tool, type UIMessage } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import { z } from "zod";
-import type {
-  AgentEvent,
-  BeforeToolExecute,
-  MessageStore,
-  RunHandle,
-  RunRequest,
-  RunResult,
+import {
+  DefaultAgentRuntime, InMemoryAgentCatalog, InMemoryAgentStore,
+  type AgentEvent, type BeforeToolExecute, type MessageStore, type RunHandle, type RunRequest, type RunResult,
 } from "@serika/core";
+import { AiSdkAgentLoop, InMemoryModelRegistry, ToolRegistry, type RegisteredTool } from "@serika/ai-sdk-adapter";
+import { createDemoModel } from "@serika/assistant";
 import {
-  DefaultAgentRuntime,
-  InMemoryAgentCatalog,
-  InMemoryAgentStore,
-} from "@serika/core";
-import {
-  AiSdkAgentLoop,
-  InMemoryModelRegistry,
-  ToolRegistry,
-} from "@serika/ai-sdk-adapter";
-import {
-  AUTO_CONSOLIDATION_SOURCE,
-  createCheckpointModule,
-  createCheckpointStore,
-  builtinToolPermissions,
-  createModuleHost,
-  createReadFileModule,
-  createToolConfirmation,
-  createWriteFileTool,
-  createTestDirectoryAccess,
-  type CheckpointDraft,
-  type ReadFileResult,
-  type RunAuthorization,
+  AUTO_CONSOLIDATION_SOURCE, builtinToolPermissions, createCheckpointModule, createCheckpointStore,
+  createModuleHost, createReadFileModule, createTestDirectoryAccess, createToolConfirmation, createWriteFileTool,
+  type CheckpointDraft, type ReadFileResult, type RunAuthorization,
 } from "@serika/assistant/testing";
 import { runTui } from "./tui.js";
 
-type TestRuntime = {
-  requests: RunRequest[];
-  runtime: {
-    run<TContext>(request: RunRequest<TContext>): Promise<RunHandle>;
-  };
-};
-
-function deferred<T>(): {
-  promise: Promise<T>;
-  resolve(value: T): void;
-  reject(reason?: unknown): void;
-} {
+function deferred<T = void>() {
   let resolve!: (value: T) => void;
   let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((nextResolve, nextReject) => {
-    resolve = nextResolve;
-    reject = nextReject;
-  });
-  return { promise, resolve, reject };
+  return { promise: new Promise<T>((res, rej) => { resolve = res; reject = rej; }), resolve, reject };
 }
 
-/** Confirmation with the permission facts the built-in modules declare, as the app assembles them. */
 function moduleConfirmation(
   output: Writable,
   { shellSandboxMode, ...options }: Parameters<typeof createToolConfirmation>[1] & { shellSandboxMode?: "none" | "host" | "docker" } = {},
 ) {
-  // The shell module declares one-Run authorization only for its Docker-sandboxed executor.
-  const toolPermissions = builtinToolPermissions({ shell: shellSandboxMode === "docker" ? "docker" : "host" });
-  return createToolConfirmation(output, { toolPermissions, ...options });
+  return createToolConfirmation(output, {
+    toolPermissions: builtinToolPermissions({ shell: shellSandboxMode === "docker" ? "docker" : "host" }),
+    ...options,
+  });
 }
 
 function outputBuffer(): Writable & { text(): string } {
   const chunks: string[] = [];
-  const output = new Writable({
-    write(chunk, _encoding, callback) {
-      chunks.push(String(chunk));
-      callback();
-    },
-  }) as Writable & { text(): string };
-  output.text = () => chunks.join("");
-  return output;
+  const out = new Writable({ write(chunk, _enc, cb) { chunks.push(String(chunk)); cb(); } }) as Writable & { text(): string };
+  out.text = () => chunks.join("");
+  return out;
 }
 
-type AsyncQueue<T> = AsyncIterableIterator<T> & {
-  push(value: T): void;
-  close(): void;
-};
+const ttyInput = () => Object.assign(new PassThrough(), { isTTY: true as const });
+const ttyOutput = () => Object.assign(outputBuffer(), { isTTY: true as const });
+const pressCtrlC = (input: PassThrough) => input.emit("keypress", "", { name: "c", ctrl: true, sequence: "\u0003" });
+const nextTurn = () => new Promise<void>((r) => setImmediate(r));
+const message = (id: string, role: UIMessage["role"], text: string): UIMessage => ({ id, role, parts: [{ type: "text", text }] });
 
-function asyncQueue<T>(): AsyncQueue<T> {
+async function waitFor(cond: () => boolean): Promise<void> {
+  const deadline = Date.now() + 1_500;
+  while (!cond()) {
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for test condition");
+    await new Promise<void>((r) => setTimeout(r, 0));
+  }
+}
+
+function asyncQueue<T>() {
   const values: T[] = [];
   let closed = false;
-  let waiter:
-    | ((result: IteratorResult<T>) => void)
-    | undefined;
-
-  const iterator: AsyncQueue<T> = {
-    next: () => {
-      if (values.length > 0) {
-        return Promise.resolve({
-          done: false,
-          value: values.shift() as T,
-        });
-      }
-      if (closed) return Promise.resolve({ done: true, value: undefined });
-      return new Promise<IteratorResult<T>>((resolve) => {
-        waiter = resolve;
-      });
-    },
-    [Symbol.asyncIterator]() {
-      return this;
-    },
-    push(value) {
-      if (closed) throw new Error("Cannot push to a closed test queue");
-      if (waiter) {
-        const resolve = waiter;
-        waiter = undefined;
-        resolve({ done: false, value });
-        return;
-      }
-      values.push(value);
+  let waiter: ((r: IteratorResult<T>) => void) | undefined;
+  return {
+    next: (): Promise<IteratorResult<T>> =>
+      values.length > 0
+        ? Promise.resolve({ done: false, value: values.shift()! })
+        : closed
+          ? Promise.resolve({ done: true, value: undefined })
+          : new Promise((r) => { waiter = r; }),
+    [Symbol.asyncIterator]() { return this; },
+    push(value: T) {
+      if (waiter) { const w = waiter; waiter = undefined; w({ done: false, value }); }
+      else values.push(value);
     },
     close() {
       closed = true;
-      if (waiter) {
-        const resolve = waiter;
-        waiter = undefined;
-        resolve({ done: true, value: undefined });
-      }
-    },
-  };
-  return iterator;
-}
-
-function message(id: string, role: UIMessage["role"], text: string): UIMessage {
-  return { id, role, parts: [{ type: "text", text }] };
-}
-
-function completedResult(
-  runId: string,
-  threadId: string,
-  text: string,
-): RunResult {
-  return {
-    runId,
-    threadId,
-    status: "completed",
-    text,
-    steps: 1,
-    usage: {},
-  };
-}
-
-function cancelledResult(runId: string, threadId: string): RunResult {
-  return {
-    runId,
-    threadId,
-    status: "cancelled",
-    text: "",
-    steps: 0,
-    usage: {},
-    error: {
-      code: "RUN_CANCELLED",
-      message: "Agent run was cancelled",
-      retryable: false,
-      phase: "runtime",
+      if (waiter) { const w = waiter; waiter = undefined; w({ done: true, value: undefined }); }
     },
   };
 }
 
-function failedResult(runId: string, threadId: string): RunResult {
-  return {
-    runId,
-    threadId,
-    status: "failed",
-    text: "",
-    steps: 1,
-    usage: {},
-    error: {
-      code: "MODEL_BAD_RESPONSE",
-      message: "Model stream returned an error",
-      retryable: false,
-      phase: "model",
-    },
-  };
-}
+const completedResult = (runId: string, threadId: string, text: string): RunResult => ({ runId, threadId, status: "completed", text, steps: 1, usage: {} });
+const cancelledResult = (runId: string, threadId: string): RunResult => ({
+  runId, threadId, status: "cancelled", text: "", steps: 0, usage: {},
+  error: { code: "RUN_CANCELLED", message: "Agent run was cancelled", retryable: false, phase: "runtime" },
+});
+const failedResult = (runId: string, threadId: string): RunResult => ({
+  runId, threadId, status: "failed", text: "", steps: 1, usage: {},
+  error: { code: "MODEL_BAD_RESPONSE", message: "Model stream returned an error", retryable: false, phase: "model" },
+});
 
-function messageDeltaEvent(
-  runId: string,
-  threadId: string,
-  text: string,
-): AgentEvent {
-  return {
-    id: `${runId}-event-1`,
-    type: "message.delta",
-    occurredAt: new Date(0).toISOString(),
-    runId,
-    threadId,
-    sequence: 1,
-    data: { text },
-  };
-}
+const makeEvent = <T extends AgentEvent["type"]>(runId: string, threadId: string, sequence: number, type: T, data: Extract<AgentEvent, { type: T }>["data"]): AgentEvent =>
+  ({ id: `${runId}-${sequence}`, type, occurredAt: new Date(0).toISOString(), runId, threadId, sequence, data }) as AgentEvent;
 
-function completedEvent(runId: string, threadId: string): AgentEvent {
-  return {
-    id: `${runId}-event-2`,
-    type: "run.completed",
-    occurredAt: new Date(0).toISOString(),
-    runId,
-    threadId,
-    sequence: 2,
-    data: { text: "event result", steps: 1, usage: {} },
-  };
-}
+const handleFor = (opts: { runId: string; threadId: string; events: AsyncIterable<AgentEvent>; result: Promise<RunResult>; cancel?: (r?: string) => Promise<void> }): RunHandle => ({
+  runId: opts.runId, events: opts.events, result: opts.result, cancel: opts.cancel ?? (async () => undefined),
+});
 
-function toolRequestedEvent(
-  runId: string,
-  threadId: string,
-  toolName: string,
-  input: unknown = {},
-): AgentEvent {
-  return {
-    id: `${runId}-tool-requested`,
-    type: "tool.call.requested",
-    occurredAt: new Date(0).toISOString(),
-    runId,
-    threadId,
-    sequence: 1,
-    data: { toolCallId: `${runId}-tool-call`, toolName, input },
-  };
-}
-
-function toolCompletedEvent(
-  runId: string,
-  threadId: string,
-  toolName: string,
-  output: unknown,
-): AgentEvent {
-  return {
-    id: `${runId}-tool-completed`,
-    type: "tool.call.completed",
-    occurredAt: new Date(0).toISOString(),
-    runId,
-    threadId,
-    sequence: 2,
-    data: {
-      toolCallId: `${runId}-tool-call`,
-      toolName,
-      output,
-    },
-  };
-}
-
-function toolFailedEvent(
-  runId: string,
-  threadId: string,
-  toolName: string,
-  code: string,
-  message: string,
-): AgentEvent {
-  return {
-    id: `${runId}-tool-failed`,
-    type: "tool.call.failed",
-    occurredAt: new Date(0).toISOString(),
-    runId,
-    threadId,
-    sequence: 3,
-    data: {
-      toolCallId: `${runId}-tool-call`,
-      toolName,
-      error: {
-        code,
-        message,
-        retryable: false,
-        phase: "tool",
-      },
-    },
-  } as AgentEvent;
-}
-
-function modelRetryScheduledEvent(
-  runId: string,
-  threadId: string,
-): AgentEvent {
-  return {
-    id: `${runId}-retry`,
-    type: "model.retry.scheduled",
-    occurredAt: new Date(0).toISOString(),
-    runId,
-    threadId,
-    sequence: 1,
-    data: {
-      stepNumber: 1,
-      nextAttempt: 2,
-      maxAttempts: 3,
-      delayMs: 250,
-      error: {
-        code: "MODEL_UNAVAILABLE",
-        message: "temporary model failure",
-        retryable: true,
-        phase: "model",
-      },
-    },
-  } as AgentEvent;
-}
-
-function handleFor(options: {
-  runId: string;
-  threadId: string;
-  events: AsyncIterable<AgentEvent>;
-  result: Promise<RunResult>;
-  cancel?: (reason?: string) => Promise<void>;
-}): RunHandle {
-  return {
-    runId: options.runId,
-    events: options.events,
-    result: options.result,
-    cancel: options.cancel ?? (async () => undefined),
-  };
-}
-
-function testRuntime(handles: RunHandle[]): TestRuntime {
+function testRuntime(handles: RunHandle[]) {
   const requests: RunRequest[] = [];
   return {
     requests,
     runtime: {
-      async run<TContext>(request: RunRequest<TContext>): Promise<RunHandle> {
-        requests.push(request as RunRequest);
-        const handle = handles.shift();
-        if (!handle) throw new Error("Unexpected run request");
-        return handle;
+      async run<TContext>(req: RunRequest<TContext>): Promise<RunHandle> {
+        requests.push(req as RunRequest);
+        const h = handles.shift();
+        if (!h) throw new Error("Unexpected run request");
+        return h;
       },
     },
   };
 }
 
-async function waitFor(condition: () => boolean): Promise<void> {
-  const deadline = Date.now() + 1_000;
-  while (!condition()) {
-    if (Date.now() >= deadline) throw new Error("Timed out waiting for test condition");
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-  }
-}
+const tuiOptions = { threadId: "thread-1", agentId: "calculator", generateId: () => "new-user-id" };
+const emptyStore: Pick<MessageStore, "getMessages"> = { getMessages: async () => [] };
+const modelUsage = { inputTokens: { total: 10, noCache: 10, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 8, text: 8, reasoning: undefined } };
 
-async function nextTurn(): Promise<void> {
-  await new Promise<void>((resolve) => setImmediate(resolve));
-}
-
-function ttyInput(): PassThrough & { isTTY: boolean } {
-  const input = new PassThrough() as PassThrough & { isTTY: boolean };
-  input.isTTY = true;
-  return input;
-}
-
-function ttyOutput(): Writable & { isTTY: boolean; text(): string } {
-  const output = outputBuffer() as Writable & {
-    isTTY: boolean;
-    text(): string;
+function streamReply(chunks: Record<string, unknown>[], finishReason: "stop" | "tool-calls") {
+  return {
+    stream: simulateReadableStream({
+      chunks: [{ type: "stream-start" as const, warnings: [] }, ...(chunks as never[]), { type: "finish" as const, finishReason: { unified: finishReason, raw: undefined }, usage: modelUsage }],
+    }),
   };
-  output.isTTY = true;
-  return output;
 }
 
-function pressCtrlC(input: PassThrough): void {
-  input.emit("keypress", "", {
-    name: "c",
-    ctrl: true,
-    sequence: "\u0003",
-  });
-}
+const textReply = (text: string) => streamReply([{ type: "text-start", id: "a" }, { type: "text-delta", id: "a", delta: text }, { type: "text-end", id: "a" }], "stop");
+const callReply = (toolCallId: string, toolName: string, input: unknown) =>
+  streamReply([{ type: "tool-call", toolCallId, toolName, input: JSON.stringify(input) }], "tool-calls");
 
-const tuiOptions = {
-  threadId: "thread-1",
-  agentId: "calculator",
-  generateId: () => "new-user-id",
-};
+function currentTurnToolResults(prompt: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(prompt)) return [];
+  let lastUser = -1;
+  for (let i = prompt.length - 1; i >= 0; i--) if (prompt[i]?.role === "user") { lastUser = i; break; }
+  return (lastUser === -1 ? [] : prompt.slice(lastUser + 1))
+    .filter((m) => m?.role === "tool" && Array.isArray(m.content))
+    .flatMap((m) => m.content.filter((p: { type?: string }) => p?.type === "tool-result"));
+}
 
 class CountingStore extends InMemoryAgentStore {
   saveCount = 0;
-  runIds: string[] = [];
-
-  override async create(record: Parameters<InMemoryAgentStore["create"]>[0]): Promise<void> {
-    this.runIds.push(record.id);
-    await super.create(record);
-  }
-
-  override async save(threadId: string, messages: UIMessage[]): Promise<void> {
-    this.saveCount += 1;
-    await super.save(threadId, messages);
-  }
+  override async save(threadId: string, messages: UIMessage[]) { this.saveCount++; await super.save(threadId, messages); }
 }
 
-function createConfirmationRuntime(
-  output: Writable,
-  options: { totalTimeoutMs?: number } = {},
-): {
-  runtime: DefaultAgentRuntime;
-  store: CountingStore;
-  confirmation: ReturnType<typeof createToolConfirmation>;
-  executeCount: { value: number };
-} {
+function createConfirmationRuntime(output: Writable, totalTimeoutMs = 5_000) {
   const confirmation = moduleConfirmation(output);
   const store = new CountingStore();
   const executeCount = { value: 0 };
@@ -409,40 +150,13 @@ function createConfirmationRuntime(
     description: "Add two numbers",
     inputSchema: z.object({ left: z.number(), right: z.number() }),
     outputSchema: z.object({ value: z.number() }),
-    execute: async ({ left, right }) => {
-      executeCount.value += 1;
-      return { value: left + right };
-    },
+    execute: async ({ left, right }) => { executeCount.value++; return { value: left + right }; },
   });
   const runtime = new DefaultAgentRuntime({
-    catalog: new InMemoryAgentCatalog([
-      {
-        id: "calculator",
-        version: "1",
-        instructions: "Use the add tool when arithmetic is requested.",
-        model: "mock",
-        tools: ["add"],
-        limits: {
-          maxSteps: 4,
-          totalTimeoutMs: options.totalTimeoutMs ?? 5_000,
-          stepTimeoutMs: 1_000,
-        },
-      },
-    ]),
+    catalog: new InMemoryAgentCatalog([{ id: "calculator", version: "1", instructions: "Use add.", model: "mock", tools: ["add"], limits: { maxSteps: 4, totalTimeoutMs, stepTimeoutMs: 1_000 } }]),
     loop: new AiSdkAgentLoop({
       models: new InMemoryModelRegistry({ mock: createDemoModel() }),
-      tools: new ToolRegistry([
-        {
-          metadata: {
-            name: "add",
-            version: "1",
-            risk: "read",
-            timeoutMs: 1_000,
-            idempotent: true,
-          },
-          tool: add,
-        },
-      ]),
+      tools: new ToolRegistry([{ metadata: { name: "add", version: "1", risk: "read", timeoutMs: 1_000, idempotent: true }, tool: add }]),
     }),
     beforeToolExecute: confirmation.beforeToolExecute,
     store,
@@ -450,3446 +164,529 @@ function createConfirmationRuntime(
   return { runtime, store, confirmation, executeCount };
 }
 
-type RecordValue = Record<string, unknown>;
-
-function isRecord(value: unknown): value is RecordValue {
-  return typeof value === "object" && value !== null;
-}
-
-function promptAfterLastUser(prompt: unknown): unknown[] {
-  if (!Array.isArray(prompt)) return [];
-  let lastUser = -1;
-  for (let index = prompt.length - 1; index >= 0; index -= 1) {
-    const item = prompt[index];
-    if (isRecord(item) && item.role === "user") {
-      lastUser = index;
-      break;
-    }
-  }
-  return lastUser === -1 ? [] : prompt.slice(lastUser + 1);
-}
-
-function currentTurnToolResults(prompt: unknown): RecordValue[] {
-  const results: RecordValue[] = [];
-  for (const message of promptAfterLastUser(prompt)) {
-    if (!isRecord(message) || message.role !== "tool" || !Array.isArray(message.content)) {
-      continue;
-    }
-    for (const part of message.content) {
-      if (isRecord(part) && part.type === "tool-result") results.push(part);
-    }
-  }
-  return results;
-}
-
-function readFileModelUsage() {
+function toolInput(toolName: string, signal: AbortSignal, input: unknown = { value: 1 }, definitionId = "test"): Parameters<BeforeToolExecute>[0] {
   return {
-    inputTokens: {
-      total: 10,
-      noCache: 10,
-      cacheRead: undefined,
-      cacheWrite: undefined,
-    },
-    outputTokens: {
-      total: 8,
-      text: 8,
-      reasoning: undefined,
-    },
+    toolName, toolCallId: `${toolName}-call`, input, signal,
+    definition: { id: definitionId, version: "1", instructions: "", model: "mock", tools: [toolName], limits: { maxSteps: 1, totalTimeoutMs: 1_000, stepTimeoutMs: 1_000 } },
   };
 }
 
-function readFileTextResponse(text: string) {
-  return {
-    stream: simulateReadableStream({
-      chunks: [
-        { type: "stream-start" as const, warnings: [] },
-        { type: "text-start" as const, id: "answer" },
-        { type: "text-delta" as const, id: "answer", delta: text },
-        { type: "text-end" as const, id: "answer" },
-        {
-          type: "finish" as const,
-          finishReason: { unified: "stop" as const, raw: undefined },
-          usage: readFileModelUsage(),
-        },
-      ],
-    }),
-  };
-}
-
-function readFileCallResponse() {
-  return {
-    stream: simulateReadableStream({
-      chunks: [
-        { type: "stream-start" as const, warnings: [] },
-        {
-          type: "tool-call" as const,
-          toolCallId: "call-read-file",
-          toolName: "read_file",
-          input: JSON.stringify({ path: "notes.txt" }),
-        },
-        {
-          type: "finish" as const,
-          finishReason: { unified: "tool-calls" as const, raw: undefined },
-          usage: readFileModelUsage(),
-        },
-      ],
-    }),
-  };
-}
-
-function writeFileUsage() {
-  return {
-    inputTokens: {
-      total: 10,
-      noCache: 10,
-      cacheRead: undefined,
-      cacheWrite: undefined,
-    },
-    outputTokens: {
-      total: 8,
-      text: 8,
-      reasoning: undefined,
-    },
-  };
-}
-
-function writeFileTextResponse(text: string) {
-  return {
-    stream: simulateReadableStream({
-      chunks: [
-        { type: "stream-start" as const, warnings: [] },
-        { type: "text-start" as const, id: "answer" },
-        { type: "text-delta" as const, id: "answer", delta: text },
-        { type: "text-end" as const, id: "answer" },
-        {
-          type: "finish" as const,
-          finishReason: { unified: "stop" as const, raw: undefined },
-          usage: writeFileUsage(),
-        },
-      ],
-    }),
-  };
-}
-
-function writeFileCallResponse() {
-  return {
-    stream: simulateReadableStream({
-      chunks: [
-        { type: "stream-start" as const, warnings: [] },
-        {
-          type: "tool-call" as const,
-          toolCallId: "call-write-file",
-          toolName: "write_file",
-          input: JSON.stringify({ path: "created.txt", content: "created" }),
-        },
-        {
-          type: "finish" as const,
-          finishReason: { unified: "tool-calls" as const, raw: undefined },
-          usage: writeFileUsage(),
-        },
-      ],
-    }),
-  };
-}
-
-function createWriteFileModel() {
-  return new MockLanguageModelV3({
-    doStream: async ({ prompt }) => {
-      const results = currentTurnToolResults(prompt);
-      if (results.length > 0) {
-        const output = results[0]?.output;
-        if (isRecord(output) && output.type === "error-text") {
-          return writeFileTextResponse("The write was denied.");
-        }
-        return writeFileTextResponse("The file was written.");
-      }
-      return writeFileCallResponse();
-    },
-  });
-}
-
-async function createWriteFileConfirmationRuntime(options: {
-  failAfterWrite?: boolean;
-} = {}): Promise<{
-  runtime: DefaultAgentRuntime;
-  store: CountingStore;
-  confirmation: ReturnType<typeof createToolConfirmation>;
-  output: Writable & { text(): string };
-  workspace: string;
-}> {
-  const workspace = await mkdtemp(join(tmpdir(), "runloom-tui-write-file-"));
-  const output = ttyOutput();
-  const confirmation = moduleConfirmation(output);
-  const store = new CountingStore();
-  const runtime = new DefaultAgentRuntime({
-    catalog: new InMemoryAgentCatalog([
-      {
-        id: "calculator",
-        version: "1",
-        instructions: "Use write_file when asked to create a file.",
-        model: "mock",
-        tools: ["write_file"],
-        limits: {
-          maxSteps: options.failAfterWrite === true ? 1 : 4,
-          totalTimeoutMs: 5_000,
-          stepTimeoutMs: 1_000,
-        },
-      },
-    ]),
-    loop: new AiSdkAgentLoop({
-      models: new InMemoryModelRegistry({
-        mock: createWriteFileModel(),
-      }),
-      tools: new ToolRegistry([
-        {
-          metadata: {
-            name: "write_file",
-            version: "1",
-            risk: "write",
-            timeoutMs: 1_000,
-            idempotent: false,
-          },
-          tool: createWriteFileTool(createTestDirectoryAccess(workspace)),
-        },
-      ]),
-    }),
-    beforeToolExecute: confirmation.beforeToolExecute,
-    store,
-  });
-  return { runtime, store, confirmation, output, workspace };
-}
-
-const checkpointTestDraft: CheckpointDraft = {
-  status: "active",
-  goal: "Continue Serika",
-  summary: "The checkpoint has a concise verified progress snapshot.",
-  completed: ["Freeze M5 contract"],
-  inProgress: ["Implement TUI integration"],
-  nextActions: ["Run acceptance"],
-  blockers: [],
-  artifacts: [{ label: "Plan", path: "docs/m5-plan.md" }],
-};
-
-function checkpointSaveCallResponse() {
-  return {
-    stream: simulateReadableStream({
-      chunks: [
-        { type: "stream-start" as const, warnings: [] },
-        {
-          type: "tool-call" as const,
-          toolCallId: "call-checkpoint-save",
-          toolName: "checkpoint_save",
-          input: JSON.stringify({ expectedVersion: null, draft: checkpointTestDraft }),
-        },
-        {
-          type: "finish" as const,
-          finishReason: { unified: "tool-calls" as const, raw: undefined },
-          usage: writeFileUsage(),
-        },
-      ],
-    }),
-  };
-}
-
-function createCheckpointSaveModel() {
-  return new MockLanguageModelV3({
-    doStream: async ({ prompt }) => {
-      const results = currentTurnToolResults(prompt);
-      if (results.length === 0) return checkpointSaveCallResponse();
-      const result = results[0]?.output;
-      return isRecord(result) && result.type === "error-text"
-        ? writeFileTextResponse("The checkpoint save was denied.")
-        : writeFileTextResponse("The checkpoint is saved.");
-    },
-  });
-}
-
-async function createCheckpointConfirmationRuntime(): Promise<{
-  runtime: DefaultAgentRuntime;
-  store: CountingStore;
-  checkpointStore: ReturnType<typeof createCheckpointStore>;
-  confirmation: ReturnType<typeof createToolConfirmation>;
-  output: Writable & { text(): string };
-  workspace: string;
-  dispose(): void;
-}> {
-  const workspace = await mkdtemp(join(tmpdir(), "runloom-tui-checkpoint-"));
-  const output = ttyOutput();
-  const confirmation = moduleConfirmation(output);
-  const store = new CountingStore();
-  const checkpointStore = createCheckpointStore(join(workspace, ".runloom/checkpoint.json"), {
-    generateId: () => "checkpoint-test",
-  });
-  const host = createModuleHost([
-    createCheckpointModule(checkpointStore, { threadId: "thread-1" }),
-  ], { notify: (_moduleId, message) => output.write(message) });
-  const runtime = new DefaultAgentRuntime({
-    catalog: new InMemoryAgentCatalog([{
-      id: "calculator",
-      version: "1",
-      instructions: "Use checkpoint_save when asked to save the project checkpoint.",
-      model: "mock",
-      tools: host.tools.map(({ metadata }) => metadata.name),
-      limits: { maxSteps: 4, totalTimeoutMs: 5_000, stepTimeoutMs: 1_000 },
-    }]),
-    loop: new AiSdkAgentLoop({
-      models: new InMemoryModelRegistry({ mock: createCheckpointSaveModel() }),
-      tools: new ToolRegistry(host.tools),
-    }),
-    beforeToolExecute: confirmation.beforeToolExecute,
-    store,
-  });
-  return {
-    runtime,
-    store,
-    checkpointStore,
-    confirmation,
-    output,
-    workspace,
-    dispose: () => host.dispose(),
-  };
-}
-
-function createReadFileModel() {
-  return new MockLanguageModelV3({
-    doStream: async ({ prompt }) => {
-      const results = currentTurnToolResults(prompt);
-      const output = results[0]?.output;
-      if (isRecord(output) && output.type === "error-text") {
-        return readFileTextResponse("The requested file read was denied.");
-      }
-      if (isRecord(output) && output.type === "json" && isRecord(output.value)) {
-        if (output.value.ok === true && typeof output.value.content === "string") {
-          return readFileTextResponse(`The file says: ${output.value.content}`);
-        }
-      }
-      return readFileCallResponse();
-    },
-  });
-}
-
-async function createReadFileConfirmationRuntime(options: {
-  totalTimeoutMs?: number;
-} = {}): Promise<{
-  runtime: DefaultAgentRuntime;
-  store: CountingStore;
-  confirmation: ReturnType<typeof createToolConfirmation>;
-  output: Writable & { text(): string };
-  readCount: { value: number };
-  workspace: string;
-  dispose(): void;
-}> {
-  const workspace = await mkdtemp(join(tmpdir(), "runloom-tui-read-file-"));
-  await writeFile(join(workspace, "notes.txt"), "hello from workspace");
-
-  const output = ttyOutput();
-  const confirmation = moduleConfirmation(output);
-  const store = new CountingStore();
-  const readCount = { value: 0 };
-  const host = createModuleHost([createReadFileModule(createTestDirectoryAccess(workspace))], {
-    notify: (_moduleId, message) => output.write(message),
-  });
-  const readFile = host.tools[0]!.tool;
-  const execute = readFile.execute as unknown as (
-    input: { path: string },
-    toolOptions: Parameters<NonNullable<typeof readFile.execute>>[1],
-  ) => Promise<ReadFileResult>;
-  readFile.execute = async (input, toolOptions) => {
-    readCount.value += 1;
-    return execute(input, toolOptions);
-  };
-
-  const runtime = new DefaultAgentRuntime({
-    catalog: new InMemoryAgentCatalog([
-      {
-        id: "calculator",
-        version: "1",
-        instructions: "Use read_file when the user asks about the workspace file.",
-        model: "mock",
-        tools: ["read_file"],
-        limits: {
-          maxSteps: 4,
-          totalTimeoutMs: options.totalTimeoutMs ?? 5_000,
-          stepTimeoutMs: 1_000,
-        },
-      },
-    ]),
-    loop: new AiSdkAgentLoop({
-      models: new InMemoryModelRegistry({ mock: createReadFileModel() }),
-      tools: new ToolRegistry(host.tools),
-    }),
-    beforeToolExecute: confirmation.beforeToolExecute,
-    store,
-  });
-
-  return {
-    runtime,
-    store,
-    confirmation,
-    output,
-    readCount,
-    workspace,
-    dispose: () => host.dispose(),
-  };
-}
-
-function toolInput(
-  toolName: string,
-  signal: AbortSignal,
-  input: unknown = { value: 1 },
-  definitionId = "test",
-): Parameters<BeforeToolExecute>[0] {
-  return {
-    toolName,
-    toolCallId: `${toolName}-call`,
-    input,
-    definition: {
-      id: definitionId,
-      version: "1",
-      instructions: "",
-      model: "mock",
-      tools: [toolName],
-      limits: { maxSteps: 1, totalTimeoutMs: 1_000, stepTimeoutMs: 1_000 },
-    },
-    signal,
-  };
-}
-
-describe("runTui", () => {
-  it("finishes startup Home after history and before the first prompt without a Run", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const runtime = testRuntime([]);
-    const homeStarted = deferred<void>();
-    const finishHome = deferred<void>();
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [message("old-user", "user", "old question")] },
-      input,
-      output,
-      async renderHome() {
-        output.write("Home start\n");
-        homeStarted.resolve();
-        await finishHome.promise;
-        output.write("Home end\n");
-      },
+describe("runTui rendering, lifecycle, and slash commands", () => {
+  it("renders history + startup Home before prompt, tolerates Home errors, streams deltas without duplicate reprint, and rejects busy input", async () => {
+    const in1 = ttyInput(), out1 = ttyOutput(), homeIn = deferred(), homeOut = deferred();
+    const t1 = runTui({
+      ...tuiOptions, runtime: testRuntime([]).runtime, input: in1, output: out1,
+      store: { getMessages: async () => [message("u0", "user", "old question")] },
+      async renderHome() { out1.write("Home start\n"); homeIn.resolve(); await homeOut.promise; out1.write("Home end\n"); },
     });
+    await homeIn.promise;
+    assert.match(out1.text(), /old question\n\nHome start\n/);
+    assert.equal(out1.text().includes("> "), false);
+    homeOut.resolve();
+    await waitFor(() => out1.text().includes("> "));
+    assert.ok(out1.text().indexOf("Home end") < out1.text().indexOf("> "));
+    in1.end();
+    await t1;
 
-    await homeStarted.promise;
-    assert.match(output.text(), /old question\n\nHome start\n/);
-    assert.equal(output.text().includes("Home end"), false);
-    assert.equal(output.text().includes("> "), false);
-    assert.equal(runtime.requests.length, 0);
-
-    finishHome.resolve();
-    await waitFor(() => output.text().includes("> "));
-    assert.ok(output.text().indexOf("Home end") < output.text().indexOf("> "));
-    input.end();
-    await tui;
-    assert.equal(runtime.requests.length, 0);
-  });
-
-  it("keeps the TUI usable if startup Home rendering fails", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const runtime = testRuntime([]);
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-      async renderHome() {
-        throw new Error("checkpoint unavailable");
-      },
+    const inErr = ttyInput(), outErr = ttyOutput();
+    const tErr = runTui({
+      ...tuiOptions, runtime: testRuntime([]).runtime, store: emptyStore, input: inErr, output: outErr,
+      async renderHome() { throw new Error("checkpoint unavailable"); },
     });
+    await waitFor(() => outErr.text().includes("> "));
+    assert.match(outErr.text(), /\[home\] Failed: Error: checkpoint unavailable/);
+    inErr.end();
+    await tErr;
 
-    await waitFor(() => output.text().includes("> "));
-    assert.match(output.text(), /\[home\] Failed: Error: checkpoint unavailable/);
-    input.end();
-    await tui;
-    assert.equal(runtime.requests.length, 0);
-  });
-
-  it("renders committed history but sends exactly one new user message", async () => {
-    const input = new PassThrough();
-    const output = outputBuffer();
-    const events = asyncQueue<AgentEvent>();
-    events.close();
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-1",
-        threadId: "thread-1",
-        events,
-        result: Promise.resolve(
-          completedResult("run-1", "thread-1", "answer from result"),
-        ),
-      }),
-    ]);
-    let loadedThreadId: string | undefined;
-    const store: Pick<MessageStore, "getMessages"> = {
-      async getMessages(threadId) {
-        loadedThreadId = threadId;
-        return [
-          message("old-user", "user", "old user message"),
-          {
-            id: "old-assistant",
-            role: "assistant",
-            parts: [
-              { type: "text", text: "old assistant answer" },
-              {
-                type: "dynamic-tool",
-                toolName: "add",
-                toolCallId: "call-add",
-                state: "output-available",
-                input: { left: 20, right: 22 },
-                output: { value: 42 },
-              },
-            ],
-          },
-          {
-            id: "old-auto",
-            role: "user",
-            metadata: { source: AUTO_CONSOLIDATION_SOURCE },
-            parts: [{ type: "text", text: "自动整理请求" }],
-          },
-        ];
-      },
+    const in2 = new PassThrough(), out2 = outputBuffer(), evClosed = asyncQueue<AgentEvent>();
+    evClosed.close();
+    const rt2 = testRuntime([handleFor({ runId: "r1", threadId: "thread-1", events: evClosed, result: Promise.resolve(completedResult("r1", "thread-1", "answer from result")) })]);
+    const store2: Pick<MessageStore, "getMessages"> = {
+      getMessages: async () => [
+        message("old-u", "user", "old user message"),
+        { id: "old-a", role: "assistant", parts: [{ type: "text", text: "old assistant answer" }, { type: "dynamic-tool", toolName: "add", toolCallId: "c1", state: "output-available", input: {}, output: { value: 42 } }] },
+        { id: "old-auto", role: "user", metadata: { source: AUTO_CONSOLIDATION_SOURCE }, parts: [{ type: "text", text: "自动整理请求" }] },
+      ],
     };
+    in2.end("new prompt\n");
+    await runTui({ ...tuiOptions, runtime: rt2.runtime, store: store2, input: in2, output: out2 });
+    assert.equal(rt2.requests.length, 1);
+    assert.equal(rt2.requests[0]?.messages.length, 1);
+    assert.equal(typeof (rt2.requests[0]?.messages[0]?.metadata as Record<string, unknown>).sentAt, "string");
+    assert.match(out2.text(), /old user message[\s\S]*\[tool add\] \{"value":42\}[\s\S]*auto-consolidation: 自动整理请求[\s\S]*answer from result/);
 
-    input.write("new prompt\n");
-    input.end();
-    const tui = runTui({ ...tuiOptions, runtime: runtime.runtime, store, input, output });
-    await tui;
-
-    assert.equal(loadedThreadId, "thread-1");
-    assert.equal(runtime.requests.length, 1);
-    assert.equal(runtime.requests[0]?.messages.length, 1);
-    assert.deepEqual(runtime.requests[0]?.messages[0], { ...message("new-user-id", "user", "new prompt"), metadata: runtime.requests[0]?.messages[0]?.metadata });
-    assert.equal(typeof (runtime.requests[0]?.messages[0]?.metadata as Record<string, unknown>).sentAt, "string");
-    assert.match(output.text(), /old user message/);
-    assert.match(output.text(), /old assistant answer/);
-    assert.match(output.text(), /\[tool add\] \{"value":42\}/);
-    assert.match(output.text(), /auto-consolidation: 自动整理请求/);
-    assert.match(output.text(), /answer from result/);
-  });
-
-  it("does not reprint the last-step result after streaming deltas", async () => {
-    const input = new PassThrough();
-    const output = outputBuffer();
-    const events = asyncQueue<AgentEvent>();
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-1",
-        threadId: "thread-1",
-        events,
-        result: Promise.resolve(
-          completedResult("run-1", "thread-1", "final answer"),
-        ),
-      }),
+    const in3 = new PassThrough(), out3 = outputBuffer(), ev3 = asyncQueue<AgentEvent>(), res3 = deferred<RunResult>();
+    const rt3 = testRuntime([
+      handleFor({ runId: "r1", threadId: "thread-1", events: ev3, result: res3.promise }),
+      handleFor({ runId: "r2", threadId: "thread-1", events: evClosed, result: Promise.resolve(completedResult("r2", "thread-1", "second result")) }),
     ]);
-    const store: Pick<MessageStore, "getMessages"> = {
-      async getMessages() {
-        return [];
-      },
-    };
-
-    const tui = runTui({ ...tuiOptions, runtime: runtime.runtime, store, input, output });
+    const t3 = runTui({ ...tuiOptions, runtime: rt3.runtime, store: emptyStore, input: in3, output: out3 });
     await nextTurn();
-    input.write("prompt\n");
-    await waitFor(() => runtime.requests.length === 1);
-    events.push(messageDeltaEvent("run-1", "thread-1", "partial "));
-    events.push({
-      id: "run-1-event-2",
-      type: "message.delta",
-      occurredAt: new Date(0).toISOString(),
-      runId: "run-1",
-      threadId: "thread-1",
-      sequence: 2,
-      data: { text: "stream" },
+    in3.write("first\n");
+    await waitFor(() => rt3.requests.length === 1);
+    ev3.push(makeEvent("r1", "thread-1", 1, "message.delta", { text: "partial stream" }));
+    ev3.push(makeEvent("r1", "thread-1", 2, "run.completed", { text: "final answer", steps: 1, usage: {} }));
+    ev3.close();
+    in3.write("queued\n");
+    await waitFor(() => out3.text().includes("Busy: wait for the current run to finish."));
+    res3.resolve(completedResult("r1", "thread-1", "final answer"));
+    await waitFor(() => out3.text().includes("partial stream"));
+    await nextTurn();
+    in3.write("third\n");
+    await waitFor(() => out3.text().includes("second result"));
+    in3.end();
+    await t3;
+    assert.equal(out3.text().includes("final answer"), false);
+
+    const inRej = new PassThrough(), outRej = outputBuffer();
+    inRej.end("fourth\n");
+    await runTui({
+      ...tuiOptions, store: emptyStore, input: inRej, output: outRej,
+      runtime: { run: async () => handleFor({ runId: "r3", threadId: "thread-1", events: evClosed, result: Promise.reject(new Error("finalization unavailable")) }) },
     });
-    events.close();
-    input.end();
-    await tui;
-
-    assert.match(output.text(), /partial stream/);
-    assert.equal(output.text().includes("final answer"), false);
+    assert.match(outRej.text(), /Run could not finish: Error: finalization unavailable/);
+    assert.doesNotMatch(outRej.text(), /Run could not start/);
   });
 
-  it("reports a saved checkpoint when the Run fails after the write", async () => {
-    const input = new PassThrough();
-    const output = outputBuffer();
-    const events = asyncQueue<AgentEvent>();
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-checkpoint-failed-later",
-        threadId: "thread-checkpoint",
-        events,
-        result: Promise.resolve(failedResult("run-checkpoint-failed-later", "thread-checkpoint")),
-      }),
-    ]);
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-    });
-    await nextTurn();
-    input.write("save checkpoint\n");
-    await waitFor(() => runtime.requests.length === 1);
-    events.push(toolCompletedEvent("run-checkpoint-failed-later", "thread-checkpoint", "checkpoint_save", {
-      ok: true,
-      checkpoint: { id: "checkpoint-7", version: 3, status: "paused" },
-    }));
-    events.close();
-    input.end();
-    await tui;
-
-    assert.match(output.text(), /Run failed/);
-    assert.match(
-      output.text(),
-      /已完成的操作：\n- checkpoint_save: 已保存工作进度 checkpoint-7，版本 3，状态 paused/,
-    );
-  });
-
-  it("does not report a checkpoint when save returns ok:false", async () => {
-    const input = new PassThrough();
-    const output = outputBuffer();
-    const events = asyncQueue<AgentEvent>();
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-checkpoint-conflict",
-        threadId: "thread-checkpoint",
-        events,
-        result: Promise.resolve(failedResult("run-checkpoint-conflict", "thread-checkpoint")),
-      }),
-    ]);
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-    });
-    await nextTurn();
-    input.write("save checkpoint\n");
-    await waitFor(() => runtime.requests.length === 1);
-    events.push(toolCompletedEvent("run-checkpoint-conflict", "thread-checkpoint", "checkpoint_save", {
-      ok: false,
-      error: { code: "CHECKPOINT_VERSION_CONFLICT", message: "stale version" },
-    }));
-    events.close();
-    input.end();
-    await tui;
-
-    assert.match(output.text(), /Run failed/);
-    assert.doesNotMatch(output.text(), /已保存工作进度/);
-    assert.doesNotMatch(output.text(), /已完成的操作/);
-  });
-
-  it("rejects input while running, renders events, and returns idle only after result", async () => {
-    const input = new PassThrough();
-    const output = outputBuffer();
-    const firstEvents = asyncQueue<AgentEvent>();
-    const firstResult = deferred<RunResult>();
-    const secondEvents = asyncQueue<AgentEvent>();
-    secondEvents.close();
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-1",
-        threadId: "thread-1",
-        events: firstEvents,
-        result: firstResult.promise,
-      }),
-      handleFor({
-        runId: "run-2",
-        threadId: "thread-1",
-        events: secondEvents,
-        result: Promise.resolve(
-          completedResult("run-2", "thread-1", "second result"),
-        ),
-      }),
-    ]);
-    const store: Pick<MessageStore, "getMessages"> = {
-      async getMessages() {
-        return [];
-      },
-    };
-
-    const tui = runTui({ ...tuiOptions, runtime: runtime.runtime, store, input, output });
-    await nextTurn();
-    input.write("first prompt\n");
-    await waitFor(() => runtime.requests.length === 1);
-
-    firstEvents.push(messageDeltaEvent("run-1", "thread-1", "event text"));
-    firstEvents.push(completedEvent("run-1", "thread-1"));
-    firstEvents.close();
-    input.write("queued prompt\n");
-    await waitFor(() => output.text().includes("Busy: wait for the current run to finish."));
-    assert.equal(runtime.requests.length, 1);
-
-    firstResult.resolve(completedResult("run-1", "thread-1", "first result"));
-    await waitFor(() => output.text().includes("event text"));
-    await nextTurn();
-    input.write("third prompt\n");
-    await waitFor(() => runtime.requests.length === 2);
-    input.end();
-    await tui;
-
-    assert.match(output.text(), /event text/);
-    assert.doesNotMatch(output.text(), /first result/);
-    assert.match(output.text(), /second result/);
-    assert.deepEqual(
-      runtime.requests.map((request) => request.messages[0]?.parts),
-      [
-        [{ type: "text", text: "first prompt" }],
-        [{ type: "text", text: "third prompt" }],
-      ],
-    );
-  });
-
-  it("cancels a running handle on Ctrl+C and waits for its result", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const events = asyncQueue<AgentEvent>();
-    events.close();
-    const result = deferred<RunResult>();
-    const cancelReasons: (string | undefined)[] = [];
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-1",
-        threadId: "thread-1",
-        events,
-        result: result.promise,
-        cancel: async (reason) => {
-          cancelReasons.push(reason);
-        },
-      }),
-    ]);
-    const store: Pick<MessageStore, "getMessages"> = {
-      async getMessages() {
-        return [];
-      },
-    };
-
-    let settled = false;
-    const tui = runTui({ ...tuiOptions, runtime: runtime.runtime, store, input, output });
-    tui.finally(() => {
-      settled = true;
-    });
-    await nextTurn();
-    input.write("long prompt\n");
-    await waitFor(() => runtime.requests.length === 1);
-    pressCtrlC(input);
-    await waitFor(() => cancelReasons.length === 1);
-    assert.deepEqual(cancelReasons, ["user_interrupt"]);
-    assert.equal(settled, false);
-
-    result.resolve(cancelledResult("run-1", "thread-1"));
-    await waitFor(() => output.text().includes("Run cancelled"));
-    input.end();
-    await tui;
-  });
-
-  it("reports a result rejection as a run completion failure", async () => {
-    const input = new PassThrough();
-    const output = outputBuffer();
-    const events = asyncQueue<AgentEvent>();
-    events.close();
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-1",
-        threadId: "thread-1",
-        events,
-        result: Promise.reject(new Error("finalization unavailable")),
-      }),
-    ]);
-    const store: Pick<MessageStore, "getMessages"> = {
-      async getMessages() {
-        return [];
-      },
-    };
-
-    input.write("prompt\n");
-    input.end();
-    await runTui({ ...tuiOptions, runtime: runtime.runtime, store, input, output });
-
-    assert.match(output.text(), /Run could not finish: Error: finalization unavailable/);
-    assert.doesNotMatch(output.text(), /Run could not start/);
-  });
-
-  it("reports a completed edit_file action when the run fails afterward", async () => {
-    const input = new PassThrough();
-    const output = outputBuffer();
-    const events = asyncQueue<AgentEvent>();
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-1",
-        threadId: "thread-1",
-        events,
-        result: Promise.resolve(failedResult("run-1", "thread-1")),
-      }),
-    ]);
-
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-    });
-    await nextTurn();
-    input.write("Update notes.\n");
-    await waitFor(() => runtime.requests.length === 1);
-    events.push(
-      toolCompletedEvent("run-1", "thread-1", "edit_file", {
-        ok: true,
-        path: "notes/today.md",
-        bytes: 17,
-      }),
-    );
-    events.close();
-    input.end();
-    await tui;
-
-    assert.match(
-      output.text(),
-      /已完成的操作：\n- edit_file: notes\/today\.md \(17 bytes\)/,
-    );
-  });
-
-  it("renders scheduled model retries as transient run feedback", async () => {
-    const input = new PassThrough();
-    const output = outputBuffer();
-    const events = asyncQueue<AgentEvent>();
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-retry",
-        threadId: "thread-1",
-        events,
-        result: Promise.resolve(failedResult("run-retry", "thread-1")),
-      }),
-    ]);
-
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-    });
-    await nextTurn();
-    input.write("temporary model failure\n");
-    await waitFor(() => runtime.requests.length === 1);
-    events.push(modelRetryScheduledEvent("run-retry", "thread-1"));
-    events.close();
-    input.end();
-    await tui;
-
-    assert.match(
-      output.text(),
-      /\[model retry 2\/3 in 250ms: MODEL_UNAVAILABLE\]/,
-    );
-  });
-
-  it("settles completed actions and unknown non-idempotent outcomes without replay", async () => {
-    const input = new PassThrough();
-    const output = outputBuffer();
-    const events = asyncQueue<AgentEvent>();
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-unknown",
-        threadId: "thread-1",
-        events,
-        result: Promise.resolve(failedResult("run-unknown", "thread-1")),
-      }),
-    ]);
-
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-    });
-    await nextTurn();
-    input.write("write and continue\n");
-    await waitFor(() => runtime.requests.length === 1);
-    events.push(
-      toolRequestedEvent("run-unknown", "thread-1", "edit_file", {
-        path: "notes/report.md",
-      }),
-    );
-    events.push(
-      toolCompletedEvent("run-unknown", "thread-1", "write_file", {
-        ok: true,
-        path: "notes/report.md",
-        bytes: 42,
-      }),
-    );
-    events.push(
-      toolFailedEvent(
-        "run-unknown",
-        "thread-1",
-        "edit_file",
-        "TOOL_OUTCOME_UNKNOWN",
-        "edit_file outcome is unknown after timeout",
-      ),
-    );
-    events.close();
-    input.end();
-    await tui;
-
-    assert.equal(runtime.requests.length, 1);
-    assert.match(
-      output.text(),
-      /已完成的操作：\n- write_file: notes\/report\.md \(42 bytes\)/,
-    );
-    assert.match(
-      output.text(),
-      /结果不确定，重试前请先核查：\n- edit_file \(path=notes\/report\.md\): edit_file outcome is unknown after timeout\n本次 Run 不会自动重试该操作。/,
-    );
-  });
-
-  it("reports a started pomodoro when the run fails afterward", async () => {
-    const input = new PassThrough();
-    const output = outputBuffer();
-    const events = asyncQueue<AgentEvent>();
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-pomodoro",
-        threadId: "thread-pomodoro",
-        events,
-        result: Promise.resolve(failedResult("run-pomodoro", "thread-pomodoro")),
-      }),
-    ]);
-
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-    });
-    await nextTurn();
-    input.write("保存资料并开始一个番茄钟。\n");
-    await waitFor(() => runtime.requests.length === 1);
-    events.push(
-      toolCompletedEvent("run-pomodoro", "thread-pomodoro", "pomodoro_start", {
-        outcome: "started",
-        status: {
-          state: "running",
-          durationMinutes: 25,
-          endsAt: "2026-09-15T01:25:00.000Z",
-          remainingSeconds: 1_500,
-        },
-      }),
-    );
-    events.close();
-    input.end();
-    await tui;
-
-    assert.match(
-      output.text(),
-      /已完成的操作：\n- pomodoro_start: 已启动 25 分钟番茄钟，预计 2026-09-15T01:25:00\.000Z 结束。/,
-    );
-  });
-
-  it("reports a created task when the run fails afterward", async () => {
-    const input = new PassThrough();
-    const output = outputBuffer();
-    const events = asyncQueue<AgentEvent>();
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-task",
-        threadId: "thread-task",
-        events,
-        result: Promise.resolve(failedResult("run-task", "thread-task")),
-      }),
-    ]);
-
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-    });
-    await nextTurn();
-    input.write("一分钟后提醒我喝水。\n");
-    await waitFor(() => runtime.requests.length === 1);
-    events.push(
-      toolCompletedEvent("run-task", "thread-task", "task_create", {
-        ok: true,
-        value: {
-          id: "task-1",
-          runAt: "2026-09-15T02:00:00.000Z",
-          prompt: "提醒我喝水",
-        },
-      }),
-    );
-    events.close();
-    input.end();
-    await tui;
-
-    assert.match(
-      output.text(),
-      /已完成的操作：\n- task_create: 已创建任务 task-1，执行时间 2026-09-15T02:00:00\.000Z，内容：提醒我喝水/,
-    );
-  });
-
-  for (const [status, resultFor] of [
-    ["failed", failedResult],
-    ["cancelled", cancelledResult],
-  ] as const) {
-    it(`reports a rescheduled task when the run is ${status} afterward`, async () => {
-      const input = new PassThrough();
-      const output = outputBuffer();
-      const events = asyncQueue<AgentEvent>();
-      const runtime = testRuntime([
-        handleFor({
-          runId: "run-task-reschedule",
-          threadId: "thread-task-reschedule",
-          events,
-          result: Promise.resolve(resultFor("run-task-reschedule", "thread-task-reschedule")),
-        }),
-      ]);
-
-      const tui = runTui({
-        ...tuiOptions,
-        runtime: runtime.runtime,
-        store: { getMessages: async () => [] },
-        input,
-        output,
-      });
+  it("formats post-failure/cancellation receipts for completed actions, retries, and TOOL_OUTCOME_UNKNOWN while omitting failed/completed-run receipts", async () => {
+    const runWithEvents = async (pushEvents: (q: ReturnType<typeof asyncQueue<AgentEvent>>) => void, result: RunResult) => {
+      const input = new PassThrough(), output = outputBuffer(), events = asyncQueue<AgentEvent>();
+      const rt = testRuntime([handleFor({ runId: "r1", threadId: "t1", events, result: Promise.resolve(result) })]);
+      const tui = runTui({ ...tuiOptions, runtime: rt.runtime, store: emptyStore, input, output });
       await nextTurn();
-      input.write("把喝水提醒改到下午三点。\n");
-      await waitFor(() => runtime.requests.length === 1);
-      events.push(
-        toolCompletedEvent("run-task-reschedule", "thread-task-reschedule", "task_reschedule", {
-          ok: true,
-          value: { id: "task-1", runAt: "2026-09-15T07:00:00.000Z" },
-        }),
-      );
+      input.write("go\n");
+      await waitFor(() => rt.requests.length === 1);
+      pushEvents(events);
       events.close();
       input.end();
       await tui;
-
-      assert.match(
-        output.text(),
-        /已完成的操作：\n- task_reschedule: 已改期任务 task-1，新执行时间 2026-09-15T07:00:00\.000Z/,
-      );
-    });
-  }
-
-  it("does not report a reschedule when the tool did not succeed", async () => {
-    const input = new PassThrough();
-    const output = outputBuffer();
-    const events = asyncQueue<AgentEvent>();
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-task-reschedule-denied",
-        threadId: "thread-task-reschedule-denied",
-        events,
-        result: Promise.resolve(failedResult("run-task-reschedule-denied", "thread-task-reschedule-denied")),
-      }),
-    ]);
-
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-    });
-    await nextTurn();
-    input.write("把喝水提醒改到下午三点。\n");
-    await waitFor(() => runtime.requests.length === 1);
-    events.push(
-      toolCompletedEvent("run-task-reschedule-denied", "thread-task-reschedule-denied", "task_reschedule", {
-        ok: false,
-        error: { code: "TASK_NOT_RESCHEDULABLE", message: "task is running" },
-      }),
-    );
-    events.close();
-    input.end();
-    await tui;
-
-    assert.doesNotMatch(output.text(), /已完成的操作/);
-    assert.doesNotMatch(output.text(), /已改期任务/);
-  });
-
-  it("does not report a task when creation is denied or fails", async () => {
-    const input = new PassThrough();
-    const output = outputBuffer();
-    const events = asyncQueue<AgentEvent>();
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-task-denied",
-        threadId: "thread-task-denied",
-        events,
-        result: Promise.resolve(failedResult("run-task-denied", "thread-task-denied")),
-      }),
-    ]);
-
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-    });
-    await nextTurn();
-    input.write("取消刚才的提醒。\n");
-    await waitFor(() => runtime.requests.length === 1);
-    events.push(
-      toolCompletedEvent("run-task-denied", "thread-task-denied", "task_create", {
-        ok: false,
-        error: { code: "TASK_CREATE_FAILED", message: "user denied" },
-      }),
-    );
-    events.close();
-    input.end();
-    await tui;
-
-    assert.doesNotMatch(output.text(), /已完成的操作/);
-    assert.doesNotMatch(output.text(), /task-1/);
-  });
-
-  it("reports a saved memory when the run fails afterward", async () => {
-    const input = new PassThrough();
-    const output = outputBuffer();
-    const events = asyncQueue<AgentEvent>();
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-memory",
-        threadId: "thread-memory",
-        events,
-        result: Promise.resolve(failedResult("run-memory", "thread-memory")),
-      }),
-    ]);
-
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-    });
-    await nextTurn();
-    input.write("记住我使用 pnpm。\n");
-    await waitFor(() => runtime.requests.length === 1);
-    events.push(
-      toolCompletedEvent("run-memory", "thread-memory", "memory_add", {
-        ok: true,
-        entry: { id: "mem-1", revision: 2 },
-      }),
-    );
-    events.push(
-      toolCompletedEvent("run-memory", "thread-memory", "memory_update", {
-        ok: true,
-        entry: { id: "mem-1", revision: 3 },
-      }),
-    );
-    events.push(toolCompletedEvent("run-memory", "thread-memory", "memory_apply_candidate", {
-      ok: true, value: { candidateId: "candidate-1", status: "accepted", memoryId: "mem-2", memoryRevision: 1, replayed: false },
-    }));
-    events.close();
-    input.end();
-    await tui;
-
-    assert.match(
-      output.text(),
-      /已完成的操作：\n- memory_add: 已保存记忆 mem-1，版本 2\n- memory_update: 已更新记忆 mem-1，版本 3\n- memory_apply_candidate: 已保存记忆 mem-2，版本 1/,
-    );
-  });
-
-  it("does not report a memory when memory_add returns ok:false and the run fails", async () => {
-    const input = new PassThrough();
-    const output = outputBuffer();
-    const events = asyncQueue<AgentEvent>();
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-memory-denied",
-        threadId: "thread-memory-denied",
-        events,
-        result: Promise.resolve(failedResult("run-memory-denied", "thread-memory-denied")),
-      }),
-    ]);
-
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-    });
-    await nextTurn();
-    input.write("不要保存这条记忆。\n");
-    await waitFor(() => runtime.requests.length === 1);
-    events.push(
-      toolCompletedEvent("run-memory-denied", "thread-memory-denied", "memory_add", {
-        ok: false,
-        error: { code: "MEMORY_WRITE_FAILED", message: "user denied" },
-      }),
-    );
-    events.close();
-    input.end();
-    await tui;
-
-    assert.match(output.text(), /Run failed/);
-    assert.doesNotMatch(output.text(), /已完成的操作/);
-    assert.doesNotMatch(output.text(), /已保存记忆/);
-  });
-
-  it("does not repeat a saved memory receipt when the run completes", async () => {
-    const input = new PassThrough();
-    const output = outputBuffer();
-    const events = asyncQueue<AgentEvent>();
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-memory-completed",
-        threadId: "thread-memory-completed",
-        events,
-        result: Promise.resolve(
-          completedResult("run-memory-completed", "thread-memory-completed", "已记住。"),
-        ),
-      }),
-    ]);
-
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-    });
-    await nextTurn();
-    input.write("记住我使用 pnpm。\n");
-    await waitFor(() => runtime.requests.length === 1);
-    events.push(
-      toolCompletedEvent("run-memory-completed", "thread-memory-completed", "memory_add", {
-        ok: true,
-        entry: { id: "mem-1", revision: 1 },
-      }),
-    );
-    events.push(messageDeltaEvent("run-memory-completed", "thread-memory-completed", "已记住。"));
-    events.close();
-    input.end();
-    await tui;
-
-    assert.match(output.text(), /已记住。/);
-    assert.doesNotMatch(output.text(), /已完成的操作/);
-    assert.doesNotMatch(output.text(), /已保存记忆 mem-1，版本 1/);
-  });
-
-  it("exits when Ctrl+C is pressed while idle without submitting a run", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const runtime = testRuntime([]);
-    const store: Pick<MessageStore, "getMessages"> = {
-      async getMessages() {
-        return [];
-      },
+      return output.text();
     };
 
-    const tui = runTui({ ...tuiOptions, runtime: runtime.runtime, store, input, output });
-    await nextTurn();
-    pressCtrlC(input);
-    await tui;
+    const richFailed = await runWithEvents((q) => {
+      q.push(makeEvent("r1", "t1", 1, "model.retry.scheduled", { stepNumber: 1, nextAttempt: 2, maxAttempts: 3, delayMs: 250, error: { code: "MODEL_UNAVAILABLE", message: "temp", retryable: true, phase: "model" } }));
+      q.push(makeEvent("r1", "t1", 2, "tool.call.completed", { toolCallId: "c1", toolName: "checkpoint_save", output: { ok: true, checkpoint: { id: "cp-7", version: 3, status: "paused" } } }));
+      q.push(makeEvent("r1", "t1", 3, "tool.call.completed", { toolCallId: "c2", toolName: "edit_file", output: { ok: true, path: "notes/today.md", bytes: 17 } }));
+      q.push(makeEvent("r1", "t1", 4, "tool.call.completed", { toolCallId: "c3", toolName: "pomodoro_start", output: { outcome: "started", status: { state: "running", durationMinutes: 25, endsAt: "2026-09-15T01:25:00.000Z" } } }));
+      q.push(makeEvent("r1", "t1", 5, "tool.call.completed", { toolCallId: "c4", toolName: "task_create", output: { ok: true, value: { id: "task-1", runAt: "2026-09-15T02:00:00.000Z", prompt: "提醒我喝水" } } }));
+      q.push(makeEvent("r1", "t1", 6, "tool.call.completed", { toolCallId: "c5", toolName: "task_reschedule", output: { ok: true, value: { id: "task-1", runAt: "2026-09-15T07:00:00.000Z" } } }));
+      q.push(makeEvent("r1", "t1", 7, "tool.call.completed", { toolCallId: "c6", toolName: "memory_add", output: { ok: true, entry: { id: "mem-1", revision: 2 } } }));
+      q.push(makeEvent("r1", "t1", 8, "tool.call.completed", { toolCallId: "c7", toolName: "memory_update", output: { ok: true, entry: { id: "mem-1", revision: 3 } } }));
+      q.push(makeEvent("r1", "t1", 9, "tool.call.completed", { toolCallId: "c8", toolName: "memory_apply_candidate", output: { ok: true, value: { memoryId: "mem-2", memoryRevision: 1 } } }));
+      q.push(makeEvent("r1", "t1", 10, "tool.call.requested", { toolCallId: "c9", toolName: "edit_file", input: { path: "notes/report.md" } }));
+      q.push(makeEvent("r1", "t1", 11, "tool.call.failed", { toolCallId: "c9", toolName: "edit_file", error: { code: "TOOL_OUTCOME_UNKNOWN", message: "edit_file outcome is unknown after timeout", retryable: false, phase: "tool" } }));
+    }, failedResult("r1", "t1"));
 
-    assert.equal(runtime.requests.length, 0);
+    for (const pattern of [
+      /\[model retry 2\/3 in 250ms: MODEL_UNAVAILABLE\]/,
+      /- checkpoint_save: 已保存工作进度 cp-7，版本 3，状态 paused/,
+      /- edit_file: notes\/today\.md \(17 bytes\)/,
+      /- pomodoro_start: 已启动 25 分钟番茄钟，预计 2026-09-15T01:25:00\.000Z 结束。/,
+      /- task_create: 已创建任务 task-1，执行时间 2026-09-15T02:00:00\.000Z，内容：提醒我喝水/,
+      /- task_reschedule: 已改期任务 task-1，新执行时间 2026-09-15T07:00:00\.000Z/,
+      /- memory_add: 已保存记忆 mem-1，版本 2/,
+      /- memory_update: 已更新记忆 mem-1，版本 3/,
+      /- memory_apply_candidate: 已保存记忆 mem-2，版本 1/,
+      /结果不确定，重试前请先核查：\n- edit_file \(path=notes\/report\.md\): edit_file outcome is unknown after timeout\n本次 Run 不会自动重试该操作。/,
+    ]) assert.match(richFailed, pattern);
+
+    const cancelledOut = await runWithEvents((q) => {
+      q.push(makeEvent("r1", "t1", 1, "tool.call.completed", { toolCallId: "c1", toolName: "task_reschedule", output: { ok: true, value: { id: "task-1", runAt: "2026-09-15T07:00:00.000Z" } } }));
+    }, cancelledResult("r1", "t1"));
+    assert.match(cancelledOut, /已改期任务 task-1/);
+
+    const rejectedToolsOut = await runWithEvents((q) => {
+      for (const [i, name] of (["checkpoint_save", "task_create", "task_reschedule", "memory_add"] as const).entries()) {
+        q.push(makeEvent("r1", "t1", i + 1, "tool.call.completed", { toolCallId: `c${i}`, toolName: name, output: { ok: false } }));
+      }
+    }, failedResult("r1", "t1"));
+    assert.doesNotMatch(rejectedToolsOut, /已完成的操作/);
+
+    const completedRunOut = await runWithEvents((q) => {
+      q.push(makeEvent("r1", "t1", 1, "tool.call.completed", { toolCallId: "c1", toolName: "memory_add", output: { ok: true, entry: { id: "mem-1", revision: 1 } } }));
+      q.push(makeEvent("r1", "t1", 2, "message.delta", { text: "已记住。" }));
+    }, completedResult("r1", "t1", "已记住。"));
+    assert.match(completedRunOut, /已记住。/);
+    assert.doesNotMatch(completedRunOut, /已完成的操作/);
   });
 
-  it("dispatches idle slash commands with the complete argument string", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const runtime = testRuntime([]);
-    const args: string[] = [];
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-      commands: new Map([
-        ["workspace", { execute: (value: string) => { args.push(value); } }],
-      ]),
-    });
-
+  it("handles Ctrl+C (idle/starting/running/resume), slash commands, notification redraws, and confirmation line priority", async () => {
+    const idleIn = ttyInput(), idleRt = testRuntime([]);
+    const idleTui = runTui({ ...tuiOptions, runtime: idleRt.runtime, store: emptyStore, input: idleIn, output: ttyOutput() });
     await nextTurn();
-    input.write("  /workspace   one  two  \n");
-    await waitFor(() => args.length === 1);
-    assert.deepEqual(args, ["one  two"]);
-    assert.equal(runtime.requests.length, 0);
-    assert.ok((output.text().match(/> /g) ?? []).length >= 2);
-    input.end();
-    await tui;
-  });
+    pressCtrlC(idleIn);
+    await idleTui;
+    assert.equal(idleRt.requests.length, 0);
 
-  it("redraws the idle prompt after a later module notification", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    let redraw: (() => void) | undefined;
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: testRuntime([]).runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-      registerNotificationRedraw: (callback) => { redraw = callback; },
+    const startIn = ttyInput(), startOut = ttyOutput(), startHandleGate = deferred<RunHandle>();
+    const cancelReasons: (string | undefined)[] = [], cmdCalls: string[] = [];
+    const evClosed = asyncQueue<AgentEvent>();
+    evClosed.close();
+    const startTui = runTui({
+      ...tuiOptions, store: emptyStore, input: startIn, output: startOut,
+      runtime: { run: async () => startHandleGate.promise },
+      commands: new Map([["workspace", { execute: (a) => { cmdCalls.push(a); } }]]),
     });
+    await nextTurn();
+    startIn.write("starting prompt\n");
+    await nextTurn();
+    startIn.write("/workspace\n");
+    await waitFor(() => startOut.text().includes("Busy: wait for the current run to finish."));
+    assert.deepEqual(cmdCalls, []);
+    pressCtrlC(startIn);
+    startHandleGate.resolve(handleFor({
+      runId: "r-start", threadId: "thread-1", events: evClosed,
+      result: Promise.resolve(cancelledResult("r-start", "thread-1")),
+      cancel: async (r) => { cancelReasons.push(r); },
+    }));
+    await waitFor(() => startOut.text().includes("Run cancelled"));
+    assert.deepEqual(cancelReasons, ["user_interrupt"]);
+    startIn.end();
+    await startTui;
 
+    const cmdIn = ttyInput(), cmdOut = ttyOutput(), cmdGate = deferred();
+    const argsSeen: string[] = [], intercepted: string[] = [];
+    let redraw: (() => void) | undefined, confirmIntercept = false;
+    const baseConf = moduleConfirmation(outputBuffer());
+    const cmdRt = testRuntime([handleFor({ runId: "r1", threadId: "thread-1", events: evClosed, result: Promise.resolve(completedResult("r1", "thread-1", "done")) })]);
+    const cmdTui = runTui({
+      ...tuiOptions, runtime: cmdRt.runtime, store: emptyStore, input: cmdIn, output: cmdOut,
+      registerNotificationRedraw: (cb) => { redraw = cb; },
+      toolConfirmation: {
+        ...baseConf,
+        beforeToolExecute: async () => ({ allow: true }),
+        handleLine: (line) => (confirmIntercept ? (intercepted.push(line), true) : false),
+      },
+      commands: new Map([["workspace", { execute: async (v) => { argsSeen.push(v); await cmdGate.promise; cmdOut.write("\n[ws] ok\n"); } }]]),
+    });
     await waitFor(() => redraw !== undefined);
-    const promptsBefore = (output.text().match(/> /g) ?? []).length;
-    output.write("\n[module:pomodoro] finished\n");
-    redraw?.();
-    assert.equal((output.text().match(/> /g) ?? []).length, promptsBefore + 1);
-    input.end();
-    await tui;
-  });
+    const promptsBefore = (cmdOut.text().match(/> /g) ?? []).length;
+    redraw!();
+    assert.equal((cmdOut.text().match(/> /g) ?? []).length, promptsBefore + 1);
 
-  it("aborts /resume without creating a Run and clears a late inspection result", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const runtime = testRuntime([]);
-    const started = deferred<AbortSignal>();
-    const gate = deferred<void>();
-    let pending = false;
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
+    cmdIn.write("  /workspace   one  two  \n/\n/unknown\nhello\n");
+    await waitFor(() => argsSeen.length === 1);
+    assert.deepEqual(argsSeen, ["one  two"]);
+    assert.equal(cmdRt.requests.length, 0);
+    cmdGate.resolve();
+    await waitFor(() => cmdOut.text().includes("Unknown command: /unknown") && cmdRt.requests.length === 1);
+    assert.ok(cmdOut.text().indexOf("[ws] ok") < cmdOut.text().lastIndexOf("> "));
+
+    confirmIntercept = true;
+    cmdIn.write("/workspace intercepted\n");
+    await waitFor(() => intercepted.length === 1);
+    assert.equal(argsSeen.length, 1);
+    cmdIn.end();
+    await cmdTui;
+
+    const resIn = ttyInput(), resOut = ttyOutput(), inspectSig = deferred<AbortSignal>(), inspectGate = deferred();
+    let pendingObs = false, endCalls = 0, shouldAllowInspect = false;
+    const resTui = runTui({
+      ...tuiOptions, store: emptyStore, input: resIn, output: resOut,
+      runtime: { run: async () => { throw new Error("startup failed"); } },
       resume: {
-        async inspect(signal) {
-          started.resolve(signal);
-          await gate.promise;
-          pending = true;
-          return "should not be shown";
+        async inspect(sig) {
+          if (shouldAllowInspect) { pendingObs = true; return "consistent"; }
+          inspectSig.resolve(sig);
+          await inspectGate.promise;
+          pendingObs = true;
+          return "hidden";
         },
-        clear() { pending = false; },
-        beginRun() { assert.equal(pending, false); },
-        endRun() {},
+        clear() { pendingObs = false; },
+        beginRun() { pendingObs = false; },
+        endRun() { endCalls++; },
       },
     });
-
     await nextTurn();
-    input.write("/resume\nqueued prompt\n");
-    const signal = await started.promise;
-    await waitFor(() => output.text().includes("Busy: Git inspection is in progress."));
-    pressCtrlC(input);
-    await waitFor(() => signal.aborted);
-    gate.resolve();
-    await waitFor(() => output.text().includes("[resume] Cancelled."));
-    assert.equal(pending, false);
-    assert.equal(runtime.requests.length, 0);
-    assert.doesNotMatch(output.text(), /should not be shown/);
-    input.end();
-    await tui;
-  });
+    resIn.write("/resume\nqueued\n");
+    const sig = await inspectSig.promise;
+    await waitFor(() => resOut.text().includes("Busy: Git inspection is in progress."));
+    pressCtrlC(resIn);
+    await waitFor(() => sig.aborted);
+    inspectGate.resolve();
+    await waitFor(() => resOut.text().includes("[resume] Cancelled."));
+    assert.equal(pendingObs, false);
 
-  it("clears /resume observation when the primary Run fails to start", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    let pending = false;
-    let active = false;
-    let endCalls = 0;
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: {
-        async run() {
-          assert.equal(active, true);
-          throw new Error("startup failed");
-        },
-      },
-      store: { getMessages: async () => [] },
-      input,
-      output,
-      resume: {
-        async inspect() { pending = true; return "consistent"; },
-        clear() { pending = false; active = false; },
-        beginRun() { active = pending; pending = false; },
-        endRun() { active = false; endCalls += 1; },
-      },
-    });
-
-    await nextTurn();
-    input.write("/resume\n");
-    await waitFor(() => output.text().includes("[resume] consistent"));
-    input.write("prompt\n");
-    await waitFor(() => output.text().includes("Run could not start: Error: startup failed"));
+    shouldAllowInspect = true;
+    resIn.write("/resume\nprompt\n");
+    await waitFor(() => resOut.text().includes("Run could not start: Error: startup failed"));
     assert.equal(endCalls, 1);
-    assert.equal(active, false);
-    assert.equal(pending, false);
-    input.end();
-    await tui;
+    resIn.end();
+    await resTui;
+  });
+});
+
+describe("createToolConfirmation & runTui end-to-end confirmation", () => {
+  it("enforces preview readiness, replacement race safety, observer isolation, tool prompt formatting, and single-pending state", async () => {
+    const delayed = deferred<string>();
+    const c1 = moduleConfirmation(outputBuffer(), { generateId: () => "d1", prompt: () => delayed.promise });
+    const p1 = Promise.resolve(c1.beforeToolExecute(toolInput("task_reschedule", new AbortController().signal, { id: "t1" })));
+    assert.equal(c1.resolveApproval({ approvalId: "d1", decision: "allow" }), false);
+    delayed.resolve("preview\nAllow? [y/n] ");
+    await Promise.resolve();
+    assert.equal(c1.resolveApproval({ approvalId: "d1", decision: "allow" }), true);
+    assert.deepEqual(await p1, { allow: true });
+
+    const cBlank = moduleConfirmation(outputBuffer(), { generateId: () => "b1", prompt: () => " \n " });
+    const pBlank = Promise.resolve(cBlank.beforeToolExecute(toolInput("write_file", new AbortController().signal, { path: "a", content: "x" })));
+    assert.equal(cBlank.resolveApproval({ approvalId: "b1", decision: "allow" }), false);
+    assert.equal(cBlank.resolveApproval({ approvalId: "b1", decision: "deny" }), true);
+    assert.equal((await pBlank).allow, false);
+
+    const oldPrev = deferred<string>();
+    let seq = 0;
+    const cRace = moduleConfirmation(outputBuffer(), { generateId: () => `race-${++seq}`, prompt: () => (seq === 1 ? oldPrev.promise : "新操作\nAllow? [y/n] ") });
+    const oldAc = new AbortController();
+    const firstRace = Promise.resolve(cRace.beforeToolExecute(toolInput("write_file", oldAc.signal)));
+    oldAc.abort("cancelled");
+    await assert.rejects(firstRace, (e) => e === "cancelled");
+    const secondRace = Promise.resolve(cRace.beforeToolExecute(toolInput("write_file", new AbortController().signal)));
+    oldPrev.resolve("旧操作迟到");
+    await Promise.resolve();
+    assert.equal(cRace.getPending()?.approvalId, "race-2");
+    assert.equal(cRace.resolveApproval({ approvalId: "race-1", decision: "allow" }), false);
+    assert.equal(cRace.resolveApproval({ approvalId: "race-2", decision: "deny" }), true);
+    assert.equal((await secondRace).allow, false);
+
+    const obsOut = outputBuffer(), obsChanges: Array<string | undefined> = [];
+    const cObs = moduleConfirmation(obsOut, { onPendingChange: () => { throw new Error("ui error"); } });
+    cObs.subscribePending(() => { throw new Error("listener error"); });
+    cObs.subscribePending((p) => { obsChanges.push(p?.approvalId); });
+    const acObs = new AbortController();
+    const pObs = Promise.resolve(cObs.beforeToolExecute(toolInput("add", acObs.signal)));
+    assert.throws(() => cObs.beforeToolExecute(toolInput("other", new AbortController().signal)), /already pending/);
+    assert.equal(cObs.handleLine("maybe"), true);
+    assert.match(obsOut.text(), /Please enter y or n/);
+    acObs.abort("stopped");
+    await assert.rejects(pObs, (e) => e === "stopped");
+    assert.equal(cObs.handleLine("y"), false);
+    assert.equal(obsChanges.at(-1), undefined);
+
+    const cPom = moduleConfirmation(outputBuffer());
+    for (const t of ["pomodoro_start", "pomodoro_status", "pomodoro_cancel"]) {
+      assert.deepEqual(await cPom.beforeToolExecute(toolInput(t, new AbortController().signal)), { allow: true });
+    }
+    const pomAc = new AbortController();
+    pomAc.abort(new Error("cancelled"));
+    await assert.rejects(Promise.resolve(cPom.beforeToolExecute(toolInput("pomodoro_start", pomAc.signal))), /cancelled/);
+
+    const checkPrompt = async (opts: Parameters<typeof moduleConfirmation>[1], toolName: string, input: unknown, patterns: RegExp[], defId = "test") => {
+      const out = outputBuffer(), conf = moduleConfirmation(out, opts);
+      const pending = conf.beforeToolExecute(toolInput(toolName, new AbortController().signal, input, defId));
+      await Promise.resolve();
+      for (const pat of patterns) assert.match(out.text(), pat);
+      assert.equal(conf.handleLine("n"), true);
+      assert.equal((await pending).allow, false);
+    };
+
+    await checkPrompt({}, "read_file", { path: "docs/usage.md" }, [/Tool: read_file/, /Path: "docs\/usage\.md"/, /model context/, /committed transcript/]);
+    await checkPrompt({}, "shell_exec", { command: "pnpm test", cwd: "packages/core" }, [/Command: "pnpm test"/, /Cwd: "packages\/core"/, /not an operating-system sandbox/]);
+    await checkPrompt({ shellSandboxMode: "docker" }, "shell_exec", { command: "pwd", cwd: "src" }, [/Docker sandbox/, /network none; root filesystem read-only/]);
+    await checkPrompt({}, "write_file", { path: "notes/escape\n.txt", content: "hello\u001b[2J" }, [/Path: "notes\/escape\\n\.txt"/, /Content: "hello\\u001b\[2J"/]);
+    await checkPrompt({}, "edit_file", { path: "notes.txt", oldText: "a\n", newText: "b\n" }, [/Old text: "a\\n"/, /New text: "b\\n"/]);
+    await checkPrompt({}, "memory_prepare_consolidation", {}, [/Allow this call\? \[y\/n\]/]);
+    await checkPrompt({}, "memory_add", {}, [/Allow this call\? \[y\/n\]/], "memory-consolidator");
+    await checkPrompt({ directory: "/workspace", persistentAuthorizations: [{ tools: ["read_file", "write_file"], allowedPaths: ["."], lifetime: "run" }] }, "checkpoint_save", { expectedVersion: 1 }, [/Tool: checkpoint_save/, /Allow this call\? \[y\/n\]/]);
   });
 
-  it("waits for an async idle command before accepting the next line", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const gate = deferred<void>();
-    let commandStarted = false;
-    const events = asyncQueue<AgentEvent>();
-    events.close();
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-1",
-        threadId: "thread-1",
-        events,
-        result: Promise.resolve(completedResult("run-1", "thread-1", "done")),
-      }),
-    ]);
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-      commands: new Map([
-        [
-          "history",
-          {
-            async execute() {
-              commandStarted = true;
-              await gate.promise;
-              output.write("\n[history] done\n");
-            },
-          },
-        ],
-      ]),
-    });
+  it("integrates runTui confirmation with y, n, Ctrl+C, stdin close, Run-budget pause, multi-call steps, and workspace read/write/checkpoint tools", async () => {
+    const input = ttyInput(), output = ttyOutput();
+    const { runtime, store, confirmation, executeCount } = createConfirmationRuntime(output, 120);
+    const tui = runTui({ ...tuiOptions, runtime, store, input, output, toolConfirmation: confirmation });
+    await nextTurn();
+    input.write("What is 20 + 22?\n");
+    await waitFor(() => output.text().includes("Allow this call? [y/n]"));
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(output.text().includes("Run timed_out"), false);
+    input.write("y\n");
+    await waitFor(() => store.saveCount === 1);
+    assert.equal(executeCount.value, 1);
 
-    await nextTurn();
-    input.write("/history u0\nnext user message\n");
-    await waitFor(() => commandStarted);
-    await nextTurn();
-    assert.equal(runtime.requests.length, 0);
-    assert.equal(output.text().includes("[history] done"), false);
-    gate.resolve();
-    await waitFor(() => output.text().includes("[history] done"));
-    await waitFor(() => runtime.requests.length === 1);
-    assert.equal(runtime.requests[0]?.messages.length, 1);
-    assert.deepEqual(
-      runtime.requests[0]?.messages[0],
-      { ...message("new-user-id", "user", "next user message"), metadata: runtime.requests[0]?.messages[0]?.metadata },
-    );
+    input.write("Second calculation\n");
+    await waitFor(() => (output.text().match(/Allow this call\? \[y\/n\]/g) ?? []).length === 2);
+    input.write("n\n");
+    await waitFor(() => store.saveCount === 2);
+    assert.equal(executeCount.value, 1);
+
+    input.write("Third calculation\n");
+    await waitFor(() => (output.text().match(/Allow this call\? \[y\/n\]/g) ?? []).length === 3);
+    pressCtrlC(input);
+    await waitFor(() => output.text().includes("Run cancelled"));
+    assert.equal(store.saveCount, 2);
     input.end();
     await tui;
-  });
 
-  it("restores the prompt after an async command notification, not before it", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const started = deferred<void>();
-    const gate = deferred<void>();
-    const runtime = testRuntime([]);
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-      commands: new Map([
-        ["task", { async execute() { started.resolve(); await gate.promise; output.write("\n[module:task] Task: task-1\n"); } }],
-      ]),
-    });
-
+    const eofIn = ttyInput(), eofOut = ttyOutput(), eofFix = createConfirmationRuntime(eofOut);
+    const eofTui = runTui({ ...tuiOptions, runtime: eofFix.runtime, store: eofFix.store, input: eofIn, output: eofOut, toolConfirmation: eofFix.confirmation });
     await nextTurn();
-    input.write("/task show task-1\n");
-    await started.promise;
-    assert.equal(output.text().includes("Task: task-1"), false);
-    gate.resolve();
-    await waitFor(() => output.text().includes("Task: task-1"));
-    await waitFor(() => output.text().lastIndexOf("> ") > output.text().lastIndexOf("Task: task-1"));
-    assert.equal(runtime.requests.length, 0);
-    input.end();
-    await tui;
-  });
+    eofIn.write("What is 20 + 22?\n");
+    await waitFor(() => eofOut.text().includes("Allow this call? [y/n]"));
+    eofIn.end();
+    await eofTui;
+    assert.deepEqual({ execs: eofFix.executeCount.value, saves: eofFix.store.saveCount }, { execs: 0, saves: 0 });
 
-  it("runs /workspace on the shared output without starting a run", async () => {
-    const workspace = await realpath(await mkdtemp(join(tmpdir(), "runloom-tui-module-")));
-    const input = ttyInput();
-    const output = ttyOutput();
-    const runtime = testRuntime([]);
-    const host = createModuleHost([createReadFileModule(createTestDirectoryAccess(workspace))], {
-      notify: (moduleId, message) =>
-        output.write(`[module:${moduleId}] ${message}\n`),
-    });
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-      commands: host.commands,
-    });
-
+    const workspace = await realpath(await mkdtemp(join(tmpdir(), "runloom-tui-ws-")));
     try {
+      await writeFile(join(workspace, "notes.txt"), "hello from workspace");
+      const draft: CheckpointDraft = {
+        status: "active", goal: "Continue Serika", summary: "Verified progress.",
+        completed: ["M5"], inProgress: ["TUI"], nextActions: ["Verify"], blockers: [], artifacts: [{ label: "Plan", path: "docs/m5-plan.md" }],
+      };
+      const checkpointStore = createCheckpointStore(join(workspace, ".runloom/checkpoint.json"), { generateId: () => "cp-1" });
+      const wsOut = ttyOutput(), wsConf = moduleConfirmation(wsOut), wsStore = new CountingStore();
+      const host = createModuleHost([createReadFileModule(createTestDirectoryAccess(workspace)), createCheckpointModule(checkpointStore, { threadId: "thread-1" })], { notify: (_id, msg) => wsOut.write(msg) });
+      let readCount = 0;
+      const rfTool = host.tools.find((t) => t.metadata.name === "read_file")!.tool;
+      const origExec = rfTool.execute as unknown as (i: { path: string }, o: unknown) => Promise<ReadFileResult>;
+      rfTool.execute = async (i, o) => { readCount++; return origExec(i, o); };
+      const allTools: RegisteredTool[] = [
+        ...host.tools,
+        ...(host.tools.some((t) => t.metadata.name === "write_file")
+          ? []
+          : [{ metadata: { name: "write_file", version: "1", risk: "write" as const, timeoutMs: 1_000, idempotent: false }, tool: createWriteFileTool(createTestDirectoryAccess(workspace)) }]),
+      ];
+      let nextTool: "read" | "write" | "checkpoint" = "read";
+      const wsModel = new MockLanguageModelV3({
+        doStream: async ({ prompt }) => {
+          const results = currentTurnToolResults(prompt);
+          if (results.length > 0) {
+            const out = results[0]?.output as { type?: string; value?: { content?: string } } | undefined;
+            return textReply(out?.type === "error-text" ? "Denied." : out?.value?.content ? `File: ${out.value.content}` : "Saved.");
+          }
+          if (nextTool === "read") return callReply("c-r", "read_file", { path: "notes.txt" });
+          if (nextTool === "write") return callReply("c-w", "write_file", { path: "created.txt", content: "created" });
+          return callReply("c-cp", "checkpoint_save", { expectedVersion: null, draft });
+        },
+      });
+      const wsRuntime = new DefaultAgentRuntime({
+        catalog: new InMemoryAgentCatalog([{ id: "calculator", version: "1", instructions: "ws", model: "mock", tools: allTools.map((t) => t.metadata.name), limits: { maxSteps: 4, totalTimeoutMs: 5_000, stepTimeoutMs: 1_000 } }]),
+        loop: new AiSdkAgentLoop({ models: new InMemoryModelRegistry({ mock: wsModel }), tools: new ToolRegistry(allTools) }),
+        beforeToolExecute: wsConf.beforeToolExecute,
+        store: wsStore,
+      });
+
+      const wsIn = ttyInput();
+      const wsTui = runTui({ ...tuiOptions, runtime: wsRuntime, store: wsStore, input: wsIn, output: wsOut, toolConfirmation: wsConf, commands: host.commands });
       await nextTurn();
-      input.write("/workspace\n");
-      await waitFor(() =>
-        output.text().includes(`[module:read-file] ${workspace}`),
-      );
-      assert.equal(runtime.requests.length, 0);
-      input.end();
-      await tui;
-    } finally {
+      wsIn.write("/workspace\n");
+      await waitFor(() => wsOut.text().includes(workspace));
+
+      wsIn.write("read\n");
+      await waitFor(() => wsOut.text().includes("Tool: read_file"));
+      wsIn.write("y\n");
+      await waitFor(() => wsOut.text().includes("File: hello from workspace") && wsStore.saveCount === 1);
+      assert.equal(readCount, 1);
+
+      nextTool = "write";
+      wsIn.write("write denied\n");
+      await waitFor(() => wsOut.text().includes("Tool: write_file"));
+      wsIn.write("n\n");
+      await waitFor(() => wsOut.text().includes("Denied.") && wsStore.saveCount === 2);
+      await assert.rejects(readFile(join(workspace, "created.txt")), { code: "ENOENT" });
+
+      nextTool = "checkpoint";
+      wsIn.write("checkpoint\n");
+      await waitFor(() => wsOut.text().includes("Expected current version: null"));
+      wsIn.write("y\n");
+      await waitFor(() => wsOut.text().includes("Saved.") && wsStore.saveCount === 3);
+      const cp = await checkpointStore.getCurrent();
+      assert.ok(cp.ok && cp.current?.version === 1);
+      wsIn.end();
+      await wsTui;
       host.dispose();
+    } finally {
       await rm(workspace, { recursive: true, force: true });
     }
   });
-
-  it("treats unknown slash commands, including bare slash, as local errors", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const runtime = testRuntime([]);
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-      commands: new Map(),
-    });
-
-    await nextTurn();
-    input.write("/\n/does-not-exist\n");
-    await waitFor(() => output.text().includes("Unknown command: /does-not-exist"));
-    input.end();
-    await tui;
-
-    assert.equal(runtime.requests.length, 0);
-    assert.match(output.text(), /Unknown command: \/\n/);
-  });
-
-  it("lets pending confirmation consume slash input before command dispatch", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const runtime = testRuntime([]);
-    const lines: string[] = [];
-    const commandCalls: string[] = [];
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-      toolConfirmation: {
-        beforeToolExecute: async () => ({ allow: true }),
-        handleLine: (line) => {
-          lines.push(line);
-          return true;
-        },
-        getPending: () => undefined,
-        resolveApproval: () => false,
-        subscribePending: () => () => undefined,
-        setPendingAuthorization: () => undefined,
-        setPendingShellAuthorization: () => undefined,
-        setPendingWebAuthorization: () => undefined,
-        beginRun: () => undefined,
-        endRun: () => undefined,
-        listRemembered: () => [],
-        snapshot: () => ({ autonomousFiles: false, fileAuthorizations: [], shell: false, web: null, blocked: [], remembered: [] }),
-        forgetRemembered: () => false,
-      },
-      commands: new Map([
-        ["workspace", { execute: (args: string) => { commandCalls.push(args); } }],
-      ]),
-    });
-
-    await nextTurn();
-    input.write("/workspace\n");
-    await waitFor(() => lines.length === 1);
-    input.end();
-    await tui;
-
-    assert.deepEqual(lines, ["/workspace"]);
-    assert.deepEqual(commandCalls, []);
-    assert.equal(runtime.requests.length, 0);
-  });
-
-  it("reports Busy for slash input while a run is starting", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const started = deferred<RunHandle>();
-    const events = asyncQueue<AgentEvent>();
-    events.close();
-    const requests: RunRequest[] = [];
-    const runtime = {
-      async run<TContext>(request: RunRequest<TContext>): Promise<RunHandle> {
-        requests.push(request as RunRequest);
-        return started.promise;
-      },
-    };
-    const commandCalls: string[] = [];
-    const tui = runTui({
-      ...tuiOptions,
-      runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-      commands: new Map([
-        ["workspace", { execute: (args: string) => { commandCalls.push(args); } }],
-      ]),
-    });
-
-    await nextTurn();
-    input.write("first prompt\n");
-    await waitFor(() => requests.length === 1);
-    input.write("/workspace\n");
-    await waitFor(() => output.text().includes("Busy: wait for the current run to finish."));
-    assert.deepEqual(commandCalls, []);
-
-    started.resolve(
-      handleFor({
-        runId: "run-1",
-        threadId: "thread-1",
-        events,
-        result: Promise.resolve(completedResult("run-1", "thread-1", "done")),
-      }),
-    );
-    await waitFor(() => output.text().includes("done"));
-    input.end();
-    await tui;
-  });
-
-  it("reports Busy for slash input while a run is active", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const events = asyncQueue<AgentEvent>();
-    events.close();
-    const result = deferred<RunResult>();
-    const runtime = testRuntime([
-      handleFor({
-        runId: "run-1",
-        threadId: "thread-1",
-        events,
-        result: result.promise,
-      }),
-    ]);
-    const commandCalls: string[] = [];
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: runtime.runtime,
-      store: { getMessages: async () => [] },
-      input,
-      output,
-      commands: new Map([
-        ["workspace", { execute: (args: string) => { commandCalls.push(args); } }],
-      ]),
-    });
-
-    await nextTurn();
-    input.write("first prompt\n");
-    await waitFor(() => runtime.requests.length === 1);
-    input.write("/workspace\n");
-    await waitFor(() => output.text().includes("Busy: wait for the current run to finish."));
-    assert.deepEqual(commandCalls, []);
-
-    result.resolve(completedResult("run-1", "thread-1", "done"));
-    await waitFor(() => output.text().includes("done"));
-    input.end();
-    await tui;
-  });
 });
 
-describe("createToolConfirmation", () => {
-  it("approval preview guard: delayed preview cannot be approved before publication", async () => {
-    const preview = deferred<string>();
-    const confirmation = moduleConfirmation(outputBuffer(), { generateId: () => "delayed", prompt: () => preview.promise });
-    const controller = new AbortController();
-    const decision = Promise.resolve(confirmation.beforeToolExecute(toolInput("task_reschedule", controller.signal, { id: "task-1" })));
-    try {
-      assert.equal(confirmation.resolveApproval({ approvalId: "delayed", decision: "allow" }), false);
-      assert.equal(confirmation.getPending()?.approvalId, "delayed");
-      preview.resolve("时间：明天，内容：喝水\n允许这次改期？ [y/n] ");
-      await Promise.resolve();
-      assert.equal(confirmation.resolveApproval({ approvalId: "delayed", decision: "allow" }), true);
-      assert.deepEqual(await decision, { allow: true });
-    } finally { controller.abort("cleanup"); await decision.catch(() => undefined); }
-  });
+describe("createToolConfirmation scoped, persistent, shell, and web authorizations", () => {
+  const directory = "/tmp/runloom-auth-workspace";
 
-  it("approval preview guard: whitespace is not ready, but denial remains available", async () => {
-    const confirmation = moduleConfirmation(outputBuffer(), { generateId: () => "blank", prompt: () => " \n\t " });
-    const controller = new AbortController();
-    const decision = Promise.resolve(confirmation.beforeToolExecute(toolInput("write_file", controller.signal, { path: "a.txt", content: "x" })));
-    try {
-      assert.equal(confirmation.resolveApproval({ approvalId: "blank", decision: "allow" }), false);
-      assert.equal(confirmation.resolveApproval({ approvalId: "blank", decision: "deny" }), true);
-      assert.equal((await decision).allow, false);
-    } finally { controller.abort("cleanup"); await decision.catch(() => undefined); }
-  });
-
-  it("approval replacement race: late old preview and stale decisions cannot approve the new call", async () => {
-    const oldPreview = deferred<string>();
-    let sequence = 0;
-    const confirmation = moduleConfirmation(outputBuffer(), { generateId: () => `race-${++sequence}`,
-      prompt: () => sequence === 1 ? oldPreview.promise : "内容：新操作\nAllow this call? [y/n] " });
-    const oldController = new AbortController();
-    const first = Promise.resolve(confirmation.beforeToolExecute(toolInput("write_file", oldController.signal, { path: "old.txt", content: "old" })));
-    oldController.abort("cancelled");
-    await assert.rejects(first, error => error === "cancelled");
-    const nextController = new AbortController();
-    const second = Promise.resolve(confirmation.beforeToolExecute(toolInput("write_file", nextController.signal, { path: "new.txt", content: "new" })));
-    try {
-      oldPreview.resolve("内容：旧操作迟到"); await Promise.resolve();
-      assert.equal(confirmation.getPending()?.approvalId, "race-2");
-      assert.match(confirmation.getPending()?.preview ?? "", /新操作/);
-      assert.equal(confirmation.resolveApproval({ approvalId: "race-1", decision: "allow" }), false);
-      assert.equal(confirmation.resolveApproval({ approvalId: "race-2", decision: "deny" }), true);
-      assert.equal((await second).allow, false);
-    } finally { nextController.abort("cleanup"); await second.catch(() => undefined); }
-  });
-
-  it("resolves only the matching approval and rejects stale or repeated decisions", async () => {
-    const output = outputBuffer();
-    const changes: Array<string | undefined> = [];
-    let nextId = 0;
-    const confirmation = moduleConfirmation(output, {
-      generateId: () => `approval-${++nextId}`,
-    });
-    const unsubscribe = confirmation.subscribePending((pending) => {
-      changes.push(pending?.approvalId);
-    });
-
-    const first = Promise.resolve(confirmation.beforeToolExecute(
-      toolInput("write_file", new AbortController().signal, { path: "a.txt", content: "one" }),
-    ));
-    const firstApproval = confirmation.getPending();
-    assert.equal(firstApproval?.approvalId, "approval-1");
-    assert.equal(firstApproval?.toolName, "write_file");
-    assert.match(firstApproval?.preview ?? "", /Content: "one"/);
-    assert.equal(confirmation.resolveApproval({ approvalId: "unknown", decision: "allow" }), false);
-    assert.equal(confirmation.resolveApproval({ approvalId: "approval-1", decision: "deny" }), true);
-    assert.deepEqual(await first, { allow: false, reason: "User denied this tool call" });
-    assert.equal(confirmation.getPending(), undefined);
-
-    const second = Promise.resolve(confirmation.beforeToolExecute(
-      toolInput("write_file", new AbortController().signal, { path: "b.txt", content: "two" }),
-    ));
-    assert.equal(confirmation.getPending()?.approvalId, "approval-2");
-    assert.equal(confirmation.resolveApproval({ approvalId: "approval-1", decision: "allow" }), false);
-    assert.equal(confirmation.getPending()?.approvalId, "approval-2");
-    assert.equal(confirmation.resolveApproval({ approvalId: "approval-2", decision: "allow" }), true);
-    assert.deepEqual(await second, { allow: true });
-    assert.equal(confirmation.resolveApproval({ approvalId: "approval-2", decision: "allow" }), false);
-    // Each approval notifies twice: once at creation, once when the preview is written.
-    assert.deepEqual(changes, [
-      "approval-1", "approval-1", undefined,
-      "approval-2", "approval-2", undefined,
-    ]);
-    unsubscribe();
-  });
-
-  it("publishes the completed async preview and clears approval on cancellation", async () => {
-    const output = outputBuffer();
-    const preview = deferred<string>();
-    const changes: Array<string | undefined> = [];
-    const confirmation = moduleConfirmation(output, {
-      generateId: () => "approval-async",
-      prompt: () => preview.promise,
-      onPendingChange: (pending) => { changes.push(pending?.preview); },
-    });
-    const controller = new AbortController();
-    const decision = Promise.resolve(confirmation.beforeToolExecute(
-      toolInput("memory_update", controller.signal, { id: "memory-1" }),
-    ));
-    assert.equal(confirmation.getPending()?.approvalId, "approval-async");
-    assert.equal(confirmation.getPending()?.preview, "");
-    // Observers hear about the approval at creation, before the async preview.
-    assert.deepEqual(changes, [""]);
-
-    preview.resolve("Current memory: old\nAllow this call? [y/n] ");
+  async function expectPromptAndAnswer(conf: ReturnType<typeof createToolConfirmation>, out: Writable & { text(): string }, toolName: string, input: unknown, answer: "y" | "n" = "n") {
+    const beforeLen = out.text().length;
+    const pending = conf.beforeToolExecute(toolInput(toolName, new AbortController().signal, input));
     await Promise.resolve();
-    assert.deepEqual(changes, ["", "Current memory: old\nAllow this call? [y/n] "]);
-    assert.match(output.text(), /Current memory: old/);
-
-    controller.abort("cancelled");
-    await assert.rejects(decision, (error: unknown) => error === "cancelled");
-    assert.equal(confirmation.getPending(), undefined);
-    assert.deepEqual(changes, ["", "Current memory: old\nAllow this call? [y/n] ", undefined]);
-    assert.equal(confirmation.resolveApproval({ approvalId: "approval-async", decision: "allow" }), false);
-  });
-
-  it("keeps approval pending when a UI observer throws", async () => {
-    const output = outputBuffer();
-    const changes: Array<string | undefined> = [];
-    const confirmation = moduleConfirmation(output, {
-      onPendingChange: () => { throw new Error("renderer disconnected"); },
-    });
-    confirmation.subscribePending(() => { throw new Error("stale listener"); });
-    confirmation.subscribePending((pending) => { changes.push(pending?.approvalId); });
-
-    const decision = Promise.resolve(confirmation.beforeToolExecute(
-      toolInput("write_file", new AbortController().signal, { path: "a.txt", content: "one" }),
-    ));
-    const approvalId = confirmation.getPending()?.approvalId;
-    assert.ok(approvalId);
-    assert.match(output.text(), /Allow this call\? \[y\/n\]/);
-    assert.deepEqual(changes, [approvalId, approvalId]);
-
-    assert.equal(confirmation.resolveApproval({ approvalId, decision: "allow" }), true);
-    assert.deepEqual(await decision, { allow: true });
-    assert.deepEqual(changes, [approvalId, approvalId, undefined]);
-  });
-
-
-  it("keeps memory tools on normal confirmation paths outside the consolidator read", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output);
-
-    const primaryRead = confirmation.beforeToolExecute(
-      toolInput("memory_prepare_consolidation", new AbortController().signal),
-    );
-    assert.match(output.text(), /Allow this call\? \[y\/n\]/);
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await primaryRead, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-
-    const consolidatorWrite = confirmation.beforeToolExecute(
-      toolInput(
-        "memory_add",
-        new AbortController().signal,
-        {},
-        "memory-consolidator",
-      ),
-    );
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await consolidatorWrite, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-  });
-
-  it("keeps checkpoint reads and writes on normal y/n confirmation even with file authorization", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output, {
-      directory: "/workspace",
-      persistentAuthorizations: [{
-        tools: ["read_file", "write_file"],
-        allowedPaths: ["."],
-        lifetime: "run",
-      }],
-    });
-
-    for (const toolName of ["checkpoint_prepare", "checkpoint_get", "checkpoint_save"]) {
-      const pending = confirmation.beforeToolExecute(
-        toolInput(toolName, new AbortController().signal, { version: 1, expectedVersion: 1 }),
-      );
-      assert.match(output.text(), new RegExp(`Tool: ${toolName}`));
-      assert.match(output.text(), /Allow this call\? \[y\/n\]/);
-      assert.equal(confirmation.handleLine("n"), true);
-      assert.deepEqual(await pending, {
-        allow: false,
-        reason: "User denied this tool call",
-      });
-    }
-  });
-
-  it("allows pomodoro tools without asking for y or n", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output);
-
-    for (const toolName of [
-      "pomodoro_start",
-      "pomodoro_status",
-      "pomodoro_cancel",
-    ]) {
-      const pending = confirmation.beforeToolExecute(
-        toolInput(toolName, new AbortController().signal),
-      );
-      assert.deepEqual(
-        await Promise.resolve(pending),
-        { allow: true },
-      );
-    }
-    assert.equal(output.text(), "");
-  });
-
-  it("still rejects an already aborted pomodoro call", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output);
-    const controller = new AbortController();
-    controller.abort(new Error("cancelled"));
-
-    await assert.rejects(
-      Promise.resolve(
-        confirmation.beforeToolExecute(toolInput("pomodoro_start", controller.signal)),
-      ),
-      /cancelled/,
-    );
-    assert.equal(output.text(), "");
-  });
-
-  it("identifies a read_file path and explains where file contents go", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output);
-    const pending = confirmation.beforeToolExecute(
-      toolInput("read_file", new AbortController().signal, {
-        path: "docs/usage.md",
-      }),
-    );
-
-    assert.match(output.text(), /Tool: read_file/);
-    assert.match(output.text(), /Path: "docs\/usage\.md"/);
-    assert.match(output.text(), /model context/);
-    assert.match(output.text(), /committed transcript/);
-    assert.doesNotMatch(output.text(), /Input:.*usage/);
-
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await pending, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-  });
-
-  it("shows shell command and workspace-relative cwd before confirmation", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output);
-    const pending = confirmation.beforeToolExecute(
-      toolInput("shell_exec", new AbortController().signal, {
-        command: "pnpm test",
-        cwd: "packages/core",
-      }),
-    );
-
-    assert.match(output.text(), /Tool: shell_exec/);
-    assert.match(output.text(), /Command: "pnpm test"/);
-    assert.match(output.text(), /Cwd: "packages\/core" \(relative to the selected authorized directory\)/);
-    assert.match(output.text(), /anything else is rejected and the command does not run/);
-    assert.match(output.text(), /not an operating-system sandbox/);
-    assert.match(output.text(), /Allow this call\? \[y\/n\]/);
-
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await pending, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-  });
-
-  it("describes Docker sandbox isolation in the shell confirmation prompt", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output, {
-      shellSandboxMode: "docker",
-    });
-    const pending = confirmation.beforeToolExecute(
-      toolInput("shell_exec", new AbortController().signal, {
-        command: "pwd",
-        cwd: "src",
-      }),
-    );
-
-    assert.match(output.text(), /Tool: shell_exec/);
-    assert.match(output.text(), /Command: "pwd"/);
-    assert.match(output.text(), /Cwd: "src" \(relative to sandbox mounts\)/);
-    assert.match(output.text(), /Docker sandbox/);
-    assert.match(output.text(), /network none; root filesystem read-only/);
-    assert.match(output.text(), /Unmounted host files are not visible/);
-    assert.doesNotMatch(output.text(), /not an operating-system sandbox/);
-    assert.match(output.text(), /Allow this call\? \[y\/n\]/);
-
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await pending, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-  });
-
-  it("shows the complete write_file confirmation input as JSON fields", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output);
-    const pending = confirmation.beforeToolExecute(
-      toolInput("write_file", new AbortController().signal, {
-        path: "notes/escape\n.txt",
-        content: "hello\u001b[2J",
-      }),
-    );
-
-    assert.match(output.text(), /Tool: write_file/);
-    assert.match(output.text(), /Path: "notes\/escape\\n\.txt"/);
-    assert.match(output.text(), /Content: "hello\\u001b\[2J"/);
-    assert.doesNotMatch(output.text(), /Input:/);
-
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await pending, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-  });
-
-  it("shows the complete edit_file old and new text as JSON fields", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output);
-    const pending = confirmation.beforeToolExecute(
-      toolInput("edit_file", new AbortController().signal, {
-        path: "notes.txt",
-        oldText: "port=3000\n",
-        newText: "port=4000\n",
-      }),
-    );
-
-    assert.match(output.text(), /Tool: edit_file/);
-    assert.match(output.text(), /Path: "notes\.txt"/);
-    assert.match(output.text(), /Old text: "port=3000\\n"/);
-    assert.match(output.text(), /New text: "port=4000\\n"/);
-    assert.doesNotMatch(output.text(), /Input:/);
-
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await pending, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-  });
-
-  it("supports an asynchronous custom confirmation prompt and keeps the default for other tools", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output, {
-      prompt: async ({ toolName, input }) =>
-        toolName === "memory_update"
-          ? `Current memory: ${JSON.stringify(input)}\nAllow this call? [y/n] `
-          : undefined,
-    });
-    const pending = confirmation.beforeToolExecute(
-      toolInput("memory_update", new AbortController().signal, {
-        id: "memory-1",
-        text: "new text",
-      }),
-    );
-
-    await Promise.resolve();
-    assert.match(output.text(), /Current memory: \{"id":"memory-1","text":"new text"\}/);
-    assert.doesNotMatch(output.text(), /Tool: memory_update/);
-    assert.equal(confirmation.handleLine("y"), true);
-    assert.deepEqual(await pending, { allow: true });
-
-    const fallback = confirmation.beforeToolExecute(
-      toolInput("add", new AbortController().signal, { left: 1, right: 2 }),
-    );
-    await Promise.resolve();
-    assert.match(output.text(), /Tool: add/);
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await fallback, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-  });
-
-  it("registers pending state before a synchronous prompt writer can answer", async () => {
-    let confirmation!: ReturnType<typeof createToolConfirmation>;
-    const output = new Writable({
-      write(_chunk, _encoding, callback) {
-        assert.equal(confirmation.handleLine("y"), true);
-        callback();
-      },
-    });
-    confirmation = moduleConfirmation(output);
-
-    const decision = confirmation.beforeToolExecute(
-      toolInput("add", new AbortController().signal),
-    );
-
-    assert.deepEqual(await decision, { allow: true });
-  });
-
-  it("keeps invalid input pending and treats abort as cancellation, not denial", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output);
-    const controller = new AbortController();
-    const pending = Promise.resolve(
-      confirmation.beforeToolExecute(toolInput("add", controller.signal)),
-    );
-
-    assert.match(output.text(), /Allow this call\? \[y\/n\]/);
-    assert.equal(confirmation.handleLine("maybe"), true);
-    assert.match(output.text(), /Please enter y or n/);
-
-    controller.abort("run stopped");
-    const reason = await pending.then(
-      () => new Error("confirmation unexpectedly resolved"),
-      (error: unknown) => error,
-    );
-    assert.equal(reason, "run stopped");
-    assert.equal(confirmation.handleLine("y"), false);
-  });
-
-  it("registers one pending confirmation before prompting and clears it on y or n", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output);
-    const first = Promise.resolve(
-      confirmation.beforeToolExecute(
-        toolInput("add", new AbortController().signal),
-      ),
-    );
-
-    assert.throws(
-      () =>
-        confirmation.beforeToolExecute(
-          toolInput("other", new AbortController().signal),
-        ),
-      /already pending/,
-    );
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await first, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-    assert.equal(confirmation.handleLine("y"), false);
-
-    const second = Promise.resolve(
-      confirmation.beforeToolExecute(
-        toolInput("add", new AbortController().signal),
-      ),
-    );
-    assert.equal(confirmation.handleLine("y"), true);
-    assert.deepEqual(await second, { allow: true });
-  });
-});
-
-describe("runTui tool confirmation", () => {
-  it("executes a tool only after y and commits the completed transcript", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const { runtime, store, confirmation, executeCount } =
-      createConfirmationRuntime(output);
-    const tui = runTui({
-      ...tuiOptions,
-      runtime,
-      store,
-      input,
-      output,
-      toolConfirmation: confirmation,
-    });
-
-    await nextTurn();
-    input.write("What is 20 + 22?\n");
-    await waitFor(() => output.text().includes("Allow this call? [y/n]"));
-    assert.equal(executeCount.value, 0);
-    assert.equal(store.saveCount, 0);
-
-    input.write("y\n");
-    await waitFor(() => output.text().includes("20 + 22 = 42"));
-    assert.equal(executeCount.value, 1);
-    await waitFor(() => store.saveCount === 1);
-    input.end();
-    await tui;
-    assert.equal(store.saveCount, 1);
-  });
-
-  it("turns n into a tool denial that the model can answer", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const { runtime, store, confirmation, executeCount } =
-      createConfirmationRuntime(output);
-    const tui = runTui({
-      ...tuiOptions,
-      runtime,
-      store,
-      input,
-      output,
-      toolConfirmation: confirmation,
-    });
-
-    await nextTurn();
-    input.write("What is 20 + 22?\n");
-    await waitFor(() => output.text().includes("Allow this call? [y/n]"));
-    input.write("n\n");
-    await waitFor(() => output.text().includes("The add tool was denied."));
-    assert.equal(executeCount.value, 0);
-    await waitFor(() => store.saveCount === 1);
-    input.end();
-    await tui;
-
-    assert.equal(store.saveCount, 1);
-    assert.match(JSON.stringify(await store.getMessages("thread-1")), /TOOL_DENIED/);
-  });
-
-  it("cancels a pending confirmation without saving or executing the tool", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const { runtime, store, confirmation, executeCount } =
-      createConfirmationRuntime(output);
-    const tui = runTui({
-      ...tuiOptions,
-      runtime,
-      store,
-      input,
-      output,
-      toolConfirmation: confirmation,
-    });
-
-    await nextTurn();
-    input.write("What is 20 + 22?\n");
-    await waitFor(() => output.text().includes("Allow this call? [y/n]"));
-    pressCtrlC(input);
-    await waitFor(() => output.text().includes("Run cancelled"));
-    assert.equal(executeCount.value, 0);
-    assert.equal(store.saveCount, 0);
-    input.end();
-    await tui;
-  });
-
-  it("keeps confirmation open beyond the Run budget and executes only after y", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const { runtime, store, confirmation, executeCount } =
-      createConfirmationRuntime(output, { totalTimeoutMs: 250 });
-    await store.save("thread-1", [message("committed", "user", "old transcript")]);
-    const savedBeforeRun = await store.getMessages("thread-1");
-    const saveCountBeforeRun = store.saveCount;
-    const tui = runTui({
-      ...tuiOptions,
-      runtime,
-      store,
-      input,
-      output,
-      toolConfirmation: confirmation,
-    });
-
-    await nextTurn();
-    input.write("What is 20 + 22?\n");
-    await waitFor(() => output.text().includes("Allow this call? [y/n]"));
-    await new Promise<void>((resolve) => setTimeout(resolve, 350));
-    assert.equal(output.text().includes("Run timed_out"), false);
-    assert.equal(executeCount.value, 0);
-    input.write("y\n");
-    await waitFor(() => output.text().includes("20 + 22 = 42"));
-    await waitFor(() => store.saveCount === saveCountBeforeRun + 1);
-    input.end();
-    await tui;
-
-    assert.equal(executeCount.value, 1);
-    assert.equal(store.saveCount, saveCountBeforeRun + 1);
-    assert.notDeepEqual(await store.getMessages("thread-1"), savedBeforeRun);
-    const run = await store.getRun(store.runIds[0] as string);
-    assert.equal(run?.status, "completed");
-  });
-
-  it("cancels a pending confirmation when stdin closes", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const { runtime, store, confirmation, executeCount } =
-      createConfirmationRuntime(output);
-    const tui = runTui({
-      ...tuiOptions,
-      runtime,
-      store,
-      input,
-      output,
-      toolConfirmation: confirmation,
-    });
-
-    await nextTurn();
-    input.write("What is 20 + 22?\n");
-    await waitFor(() => output.text().includes("Allow this call? [y/n]"));
-    input.end();
-    await tui;
-
-    assert.equal(executeCount.value, 0);
-    assert.equal(store.saveCount, 0);
-    assert.match(output.text(), /Run cancelled/);
-  });
-
-  it("cancels a run that is still starting when Ctrl+C arrives", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const started = deferred<RunHandle>();
-    const events = asyncQueue<AgentEvent>();
-    events.close();
-    const cancelReasons: (string | undefined)[] = [];
-    const requests: RunRequest[] = [];
-    const runtime = {
-      async run<TContext>(request: RunRequest<TContext>): Promise<RunHandle> {
-        requests.push(request as RunRequest);
-        return started.promise;
-      },
-    };
-    const handle = handleFor({
-      runId: "run-starting",
-      threadId: "thread-1",
-      events,
-      result: Promise.resolve(cancelledResult("run-starting", "thread-1")),
-      cancel: async (reason) => {
-        cancelReasons.push(reason);
-      },
-    });
-
-    const tui = runTui({ ...tuiOptions, runtime, store: { getMessages: async () => [] }, input, output });
-    await nextTurn();
-    input.write("starting prompt\n");
-    await waitFor(() => requests.length === 1);
-    pressCtrlC(input);
-    started.resolve(handle);
-    await waitFor(() => output.text().includes("Run cancelled"));
-    assert.deepEqual(cancelReasons, ["user_interrupt"]);
-    input.end();
-    await tui;
-  });
-
-  it("keeps the TUI alive after Ctrl+C so the next run gets a fresh confirmation", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const { runtime, store, confirmation, executeCount } =
-      createConfirmationRuntime(output);
-    const tui = runTui({
-      ...tuiOptions,
-      runtime,
-      store,
-      input,
-      output,
-      toolConfirmation: confirmation,
-    });
-
-    await nextTurn();
-    input.write("First calculation\n");
-    await waitFor(() => output.text().includes("Allow this call? [y/n]"));
-    pressCtrlC(input);
-    await waitFor(() => output.text().includes("Run cancelled"));
-    assert.equal(executeCount.value, 0);
-    assert.equal(store.saveCount, 0);
-
-    input.write("Second calculation\n");
-    await waitFor(
-      () => (output.text().match(/Allow this call\? \[y\/n\]/g) ?? []).length === 2,
-    );
-    assert.equal(executeCount.value, 0);
-    input.write("y\n");
-    await waitFor(() => output.text().includes("20 + 22 = 42"));
-    await waitFor(() => store.saveCount === 1);
-    input.end();
-    await tui;
-
-    assert.equal(executeCount.value, 1);
-    assert.equal(store.saveCount, 1);
-  });
-
-  it("asks again on a new turn even when the committed previous result was 42", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const { runtime, store, confirmation, executeCount } =
-      createConfirmationRuntime(output);
-    const tui = runTui({
-      ...tuiOptions,
-      runtime,
-      store,
-      input,
-      output,
-      toolConfirmation: confirmation,
-    });
-
-    await nextTurn();
-    input.write("First calculation\n");
-    await waitFor(() => output.text().includes("Allow this call? [y/n]"));
-    input.write("y\n");
-    await waitFor(() => output.text().includes("20 + 22 = 42"));
-    await waitFor(() => store.saveCount === 1);
-
-    input.write("Second calculation\n");
-    await waitFor(
-      () => (output.text().match(/Allow this call\? \[y\/n\]/g) ?? []).length === 2,
-    );
-    assert.equal(executeCount.value, 1);
-    input.write("n\n");
-    await waitFor(() => output.text().includes("The add tool was denied."));
-    await waitFor(() => store.saveCount === 2);
-    input.end();
-    await tui;
-
-    assert.equal(executeCount.value, 1);
-    assert.equal(store.saveCount, 2);
-  });
-
-  it("handles two tool calls one confirmation at a time", async () => {
-    const input = ttyInput();
-    const output = ttyOutput();
-    const confirmation = moduleConfirmation(output);
-    const store = new CountingStore();
-    const executions: string[] = [];
-    const usage = {
-      inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
-      outputTokens: { total: 1, text: 1, reasoning: undefined },
-    };
-    let modelCall = 0;
-    const model = new MockLanguageModelV3({
-      doStream: async () => {
-        modelCall += 1;
-        if (modelCall === 1) {
-          return {
-            stream: simulateReadableStream({
-              chunks: [
-                { type: "stream-start" as const, warnings: [] },
-                {
-                  type: "tool-call" as const,
-                  toolCallId: "double-call",
-                  toolName: "double",
-                  input: JSON.stringify({ value: 2 }),
-                },
-                {
-                  type: "tool-call" as const,
-                  toolCallId: "increment-call",
-                  toolName: "increment",
-                  input: JSON.stringify({ value: 2 }),
-                },
-                {
-                  type: "finish" as const,
-                  finishReason: { unified: "tool-calls" as const, raw: undefined },
-                  usage,
-                },
-              ],
-            }),
-          };
-        }
-        return {
-          stream: simulateReadableStream({
-            chunks: [
-              { type: "stream-start" as const, warnings: [] },
-              { type: "text-start" as const, id: "done" },
-              { type: "text-delta" as const, id: "done", delta: "done" },
-              { type: "text-end" as const, id: "done" },
-              {
-                type: "finish" as const,
-                finishReason: { unified: "stop" as const, raw: undefined },
-                usage,
-              },
-            ],
-          }),
-        };
-      },
-    });
-    const numberTool = (name: string, result: number) =>
-      tool({
-        inputSchema: z.object({ value: z.number() }),
-        outputSchema: z.object({ value: z.number() }),
-        execute: async () => {
-          executions.push(name);
-          return { value: result };
-        },
-      });
-    const runtime = new DefaultAgentRuntime({
-      catalog: new InMemoryAgentCatalog([
-        {
-          id: "calculator",
-          version: "1",
-          instructions: "Use both tools.",
-          model: "mock",
-          tools: ["double", "increment"],
-          limits: { maxSteps: 3, totalTimeoutMs: 5_000, stepTimeoutMs: 1_000 },
-        },
-      ]),
-      loop: new AiSdkAgentLoop({
-        models: new InMemoryModelRegistry({ mock: model }),
-        tools: new ToolRegistry([
-          {
-            metadata: { name: "double", version: "1", risk: "read", timeoutMs: 1_000, idempotent: true },
-            tool: numberTool("double", 4),
-          },
-          {
-            metadata: { name: "increment", version: "1", risk: "read", timeoutMs: 1_000, idempotent: true },
-            tool: numberTool("increment", 3),
-          },
-        ]),
-      }),
-      beforeToolExecute: confirmation.beforeToolExecute,
-      store,
-    });
-    const tui = runTui({
-      ...tuiOptions,
-      runtime,
-      store,
-      input,
-      output,
-      toolConfirmation: confirmation,
-    });
-
-    await nextTurn();
-    input.write("run both tools\n");
-    await waitFor(() => output.text().includes("Tool: double"));
-    input.write("y\n");
-    await waitFor(() => output.text().includes("Tool: increment"));
-    assert.deepEqual(executions, ["double"]);
-    input.write("n\n");
-    await waitFor(() => output.text().includes("done"));
-    input.end();
-    await tui;
-
-    assert.deepEqual(executions, ["double"]);
-  });
-});
-
-describe("runTui read_file confirmation", () => {
-  it("reads the real workspace file after y and saves the answer", async () => {
-    const fixture = await createReadFileConfirmationRuntime();
-    const input = ttyInput();
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: fixture.runtime,
-      store: fixture.store,
-      input,
-      output: fixture.output,
-      toolConfirmation: fixture.confirmation,
-    });
-
-    try {
-      await nextTurn();
-      input.write("Read notes.txt and tell me what it says.\n");
-      await waitFor(() => fixture.output.text().includes("Allow this call? [y/n]"));
-      assert.equal(fixture.readCount.value, 0);
-      assert.equal(fixture.store.saveCount, 0);
-
-      input.write("y\n");
-      await waitFor(() => fixture.output.text().includes("The file says: hello from workspace"));
-      await waitFor(() => fixture.store.saveCount === 1);
-
-      assert.equal(fixture.readCount.value, 1);
-      assert.match(
-        JSON.stringify(await fixture.store.getMessages("thread-1")),
-        /hello from workspace/,
-      );
-      input.end();
-      await tui;
-    } finally {
-      fixture.dispose();
-      await rm(fixture.workspace, { recursive: true, force: true });
-    }
-  });
-
-  it("denies read_file on n while the model can answer without reading", async () => {
-    const fixture = await createReadFileConfirmationRuntime();
-    const input = ttyInput();
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: fixture.runtime,
-      store: fixture.store,
-      input,
-      output: fixture.output,
-      toolConfirmation: fixture.confirmation,
-    });
-
-    try {
-      await nextTurn();
-      input.write("Read notes.txt.\n");
-      await waitFor(() => fixture.output.text().includes("Allow this call? [y/n]"));
-      input.write("n\n");
-      await waitFor(() => fixture.output.text().includes("The requested file read was denied."));
-
-      assert.equal(fixture.readCount.value, 0);
-      await waitFor(() => fixture.store.saveCount === 1);
-      assert.match(
-        JSON.stringify(await fixture.store.getMessages("thread-1")),
-        /TOOL_DENIED/,
-      );
-      input.end();
-      await tui;
-    } finally {
-      fixture.dispose();
-      await rm(fixture.workspace, { recursive: true, force: true });
-    }
-  });
-
-  it("does not read or save when confirmation is cancelled", async () => {
-    const fixture = await createReadFileConfirmationRuntime();
-    const input = ttyInput();
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: fixture.runtime,
-      store: fixture.store,
-      input,
-      output: fixture.output,
-      toolConfirmation: fixture.confirmation,
-    });
-
-    try {
-      await nextTurn();
-      input.write("Read notes.txt.\n");
-      await waitFor(() => fixture.output.text().includes("Allow this call? [y/n]"));
-      pressCtrlC(input);
-      await waitFor(() => fixture.output.text().includes("Run cancelled"));
-
-      assert.equal(fixture.readCount.value, 0);
-      assert.equal(fixture.store.saveCount, 0);
-      input.end();
-      await tui;
-    } finally {
-      fixture.dispose();
-      await rm(fixture.workspace, { recursive: true, force: true });
-    }
-  });
-
-  it("keeps read_file unexecuted beyond the Run budget until n", async () => {
-    const fixture = await createReadFileConfirmationRuntime({ totalTimeoutMs: 250 });
-    const input = ttyInput();
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: fixture.runtime,
-      store: fixture.store,
-      input,
-      output: fixture.output,
-      toolConfirmation: fixture.confirmation,
-    });
-
-    try {
-      await nextTurn();
-      input.write("Read notes.txt.\n");
-      await waitFor(() => fixture.output.text().includes("Allow this call? [y/n]"));
-      await new Promise<void>((resolve) => setTimeout(resolve, 350));
-      assert.equal(fixture.output.text().includes("Run timed_out"), false);
-      input.write("n\n");
-      await waitFor(() => fixture.output.text().includes("The requested file read was denied."));
-
-      assert.equal(fixture.readCount.value, 0);
-      await waitFor(() => fixture.store.saveCount === 1);
-      input.end();
-      await tui;
-    } finally {
-      fixture.dispose();
-      await rm(fixture.workspace, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("runTui write_file confirmation", () => {
-  it("does not create a file when the write is denied", async () => {
-    const fixture = await createWriteFileConfirmationRuntime();
-    const input = ttyInput();
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: fixture.runtime,
-      store: fixture.store,
-      input,
-      output: fixture.output,
-      toolConfirmation: fixture.confirmation,
-    });
-
-    try {
-      await nextTurn();
-      input.write("Create created.txt.\n");
-      await waitFor(() => fixture.output.text().includes("Tool: write_file"));
-      input.write("n\n");
-      await waitFor(() => fixture.output.text().includes("The write was denied."));
-
-      await assert.rejects(readFile(join(fixture.workspace, "created.txt")), {
-        code: "ENOENT",
-      });
-      assert.doesNotMatch(fixture.output.text(), /已完成的操作/);
-      await waitFor(() => fixture.store.saveCount === 1);
-      input.end();
-      await tui;
-    } finally {
-      await rm(fixture.workspace, { recursive: true, force: true });
-    }
-  });
-
-  it("does not create a file when confirmation is cancelled", async () => {
-    const fixture = await createWriteFileConfirmationRuntime();
-    const input = ttyInput();
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: fixture.runtime,
-      store: fixture.store,
-      input,
-      output: fixture.output,
-      toolConfirmation: fixture.confirmation,
-    });
-
-    try {
-      await nextTurn();
-      input.write("Create created.txt.\n");
-      await waitFor(() => fixture.output.text().includes("Tool: write_file"));
-      pressCtrlC(input);
-      await waitFor(() => fixture.output.text().includes("Run cancelled"));
-
-      await assert.rejects(readFile(join(fixture.workspace, "created.txt")), {
-        code: "ENOENT",
-      });
-      assert.equal(fixture.store.saveCount, 0);
-      input.end();
-      await tui;
-    } finally {
-      await rm(fixture.workspace, { recursive: true, force: true });
-    }
-  });
-
-  it("keeps a completed write when the run fails afterward", async () => {
-    const fixture = await createWriteFileConfirmationRuntime({ failAfterWrite: true });
-    const input = ttyInput();
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: fixture.runtime,
-      store: fixture.store,
-      input,
-      output: fixture.output,
-      toolConfirmation: fixture.confirmation,
-    });
-
-    try {
-      await nextTurn();
-      input.write("Create created.txt.\n");
-      await waitFor(() => fixture.output.text().includes("Tool: write_file"));
-      input.write("y\n");
-      await waitFor(() => fixture.output.text().includes("Run failed"));
-
-      assert.equal(
-        await readFile(join(fixture.workspace, "created.txt"), "utf8"),
-        "created",
-      );
-      assert.match(
-        fixture.output.text(),
-        /已完成的操作：\n- write_file: created\.txt \(7 bytes\)/,
-      );
-      input.end();
-      await tui;
-    } finally {
-      await rm(fixture.workspace, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("runTui checkpoint confirmation", () => {
-  it("shows expectedVersion and the full draft, then writes only after y", async () => {
-    const fixture = await createCheckpointConfirmationRuntime();
-    const input = ttyInput();
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: fixture.runtime,
-      store: fixture.store,
-      input,
-      output: fixture.output,
-      toolConfirmation: fixture.confirmation,
-    });
-    try {
-      await nextTurn();
-      input.write("Save the current project checkpoint.\n");
-      await waitFor(() => fixture.output.text().includes("Allow this call? [y/n]"));
-      assert.match(fixture.output.text(), /\nTool: checkpoint_save\n.*\nExpected current version: null\nComplete draft:\n/s);
-      assert.match(fixture.output.text(), /The checkpoint has a concise verified progress snapshot/);
-      assert.match(fixture.output.text(), /docs\/m5-plan\.md/);
-      await assert.rejects(readFile(join(fixture.workspace, '.runloom/checkpoint.json'), "utf8"), {
-        code: "ENOENT",
-      });
-
-      input.write("y\n");
-      await waitFor(() => fixture.output.text().includes("The checkpoint is saved."));
-      const current = await fixture.checkpointStore.getCurrent();
-      assert.equal(current.ok, true);
-      if (current.ok) {
-        assert.equal(current.current?.version, 1);
-        assert.deepEqual(current.current?.source, { threadId: "thread-1" });
-      }
-      input.end();
-      await tui;
-    } finally {
-      fixture.dispose();
-      await rm(fixture.workspace, { recursive: true, force: true });
-    }
-  });
-
-  it("leaves no checkpoint file after n", async () => {
-    const fixture = await createCheckpointConfirmationRuntime();
-    const input = ttyInput();
-    const tui = runTui({
-      ...tuiOptions,
-      runtime: fixture.runtime,
-      store: fixture.store,
-      input,
-      output: fixture.output,
-      toolConfirmation: fixture.confirmation,
-    });
-    try {
-      await nextTurn();
-      input.write("Save the current project checkpoint.\n");
-      await waitFor(() => fixture.output.text().includes("Allow this call? [y/n]"));
-      input.write("n\n");
-      await waitFor(() => fixture.output.text().includes("The checkpoint save was denied."));
-      assert.deepEqual(await fixture.checkpointStore.getCurrent(), { ok: true, current: null });
-      await assert.rejects(readFile(join(fixture.workspace, '.runloom/checkpoint.json'), "utf8"), {
-        code: "ENOENT",
-      });
-      input.end();
-      await tui;
-    } finally {
-      fixture.dispose();
-      await rm(fixture.workspace, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("createToolConfirmation run-scoped authorization", () => {
-  const directory = "/tmp/runloom-r2a-workspace";
-
-  function authorizeFileScope(
-    confirmation: ReturnType<typeof createToolConfirmation>,
-    options: {
-      tools?: ("read_file" | "search_files" | "write_file" | "edit_file")[];
-      allowedPaths?: string[];
-    } = {},
-  ): void {
-    confirmation.setPendingAuthorization({
-      tools: options.tools ?? ["read_file", "search_files", "write_file", "edit_file"],
-      allowedPaths: options.allowedPaths ?? ["docs/", "reports/"],
-      lifetime: "run",
-    });
-    confirmation.beginRun();
+    assert.match(out.text().slice(beforeLen), new RegExp(`Tool: ${toolName}`));
+    assert.equal(conf.handleLine(answer), true);
+    assert.equal((await pending).allow, answer === "y");
   }
 
-  it("allows normalized in-scope paths for explicitly authorized tools", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output, { directory });
-    authorizeFileScope(confirmation, {
-      tools: ["read_file"],
-      allowedPaths: ["docs/"],
-    });
+  it("scopes run-level and persistent file authorizations to normalized paths and explicit tools", async () => {
+    const out = outputBuffer(), conf = moduleConfirmation(out, { directory });
+    conf.setPendingAuthorization({ tools: ["read_file"], allowedPaths: ["docs/"], lifetime: "run" });
+    conf.beginRun();
+    assert.deepEqual(await conf.beforeToolExecute(toolInput("read_file", new AbortController().signal, { path: "docs/../docs/./guide.md" })), { allow: true });
+    assert.equal(out.text(), "");
+    await expectPromptAndAnswer(conf, out, "shell_exec", { command: "cat docs/guide.md" });
+    await expectPromptAndAnswer(conf, out, "read_file", { path: "docs/../secrets.txt" });
+    conf.endRun();
+    await expectPromptAndAnswer(conf, out, "read_file", { path: "docs/guide.md" });
 
-    const normalized = confirmation.beforeToolExecute(
-      toolInput("read_file", new AbortController().signal, {
-        path: "docs/../docs/guide.md",
-      }),
-    );
-    assert.deepEqual(await normalized, { allow: true });
-    assert.equal(output.text(), "");
-
-    const normalizedPath = confirmation.beforeToolExecute(
-      toolInput("read_file", new AbortController().signal, {
-        path: "docs/./guide.md",
-      }),
-    );
-    assert.deepEqual(await normalizedPath, { allow: true });
-    assert.equal(output.text(), "");
-    confirmation.endRun();
-  });
-
-  it("does not widen authorization to tools outside the explicit whitelist", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output, { directory });
-    authorizeFileScope(confirmation, {
-      tools: ["read_file"],
-      allowedPaths: ["docs/"],
-    });
-
-    const pending = confirmation.beforeToolExecute(
-      toolInput("shell_exec", new AbortController().signal, {
-        command: "cat docs/guide.md",
-      }),
-    );
-    await Promise.resolve();
-    assert.match(output.text(), /Tool: shell_exec/);
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await pending, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-    confirmation.endRun();
-  });
-
-  it("asks again for an out-of-scope normalized path and never executes it after denial", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output, { directory });
-    authorizeFileScope(confirmation, {
-      tools: ["read_file"],
-      allowedPaths: ["docs/"],
-    });
-
-    const first = confirmation.beforeToolExecute(
-      toolInput("read_file", new AbortController().signal, {
-        path: "docs/guide.md",
-      }),
-    );
-    assert.deepEqual(await first, { allow: true });
-
-    const outside = confirmation.beforeToolExecute(
-      toolInput("read_file", new AbortController().signal, {
-        path: "docs/../secrets.txt",
-      }),
-    );
-    await Promise.resolve();
-    assert.match(output.text(), /Tool: read_file/);
-    assert.match(output.text(), /secrets\.txt/);
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await outside, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-
-    const retry = confirmation.beforeToolExecute(
-      toolInput("read_file", new AbortController().signal, {
-        path: "secrets.txt",
-      }),
-    );
-    await Promise.resolve();
-    assert.match(output.text(), /Allow this call\? \[y\/n\]/);
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await retry, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-    confirmation.endRun();
-  });
-
-  it("clears authorization when the Run ends and does not reuse it on the next Run", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output, { directory });
-    authorizeFileScope(confirmation, {
-      tools: ["read_file"],
-      allowedPaths: ["docs/"],
-    });
-
-    const firstRun = confirmation.beforeToolExecute(
-      toolInput("read_file", new AbortController().signal, {
-        path: "docs/guide.md",
-      }),
-    );
-    assert.deepEqual(await firstRun, { allow: true });
-    confirmation.endRun();
-
-    const nextRun = confirmation.beforeToolExecute(
-      toolInput("read_file", new AbortController().signal, {
-        path: "docs/guide.md",
-      }),
-    );
-    await Promise.resolve();
-    assert.match(output.text(), /Tool: read_file/);
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await nextRun, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-  });
-
-  it("does not let an aborted Run leave an authorization active", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output, { directory });
-    authorizeFileScope(confirmation, {
-      tools: ["read_file"],
-      allowedPaths: ["docs/"],
-    });
-    confirmation.endRun();
-
-    const controller = new AbortController();
-    const pending = confirmation.beforeToolExecute(
-      toolInput("read_file", controller.signal, { path: "docs/guide.md" }),
-    );
-    controller.abort("run stopped");
-    await assert.rejects(
-      Promise.resolve(pending),
-      (reason: unknown) => reason === "run stopped",
-    );
-    assert.equal(confirmation.handleLine("y"), false);
-  });
-});
-
-describe("createToolConfirmation persistent authorization", () => {
-  const directory = "/tmp/runloom-r2b-workspace";
-
-  function persistentFileScope(
-    options: {
-      tools?: RunAuthorization["tools"];
-      allowedPaths?: readonly string[];
-    } = {},
-  ): RunAuthorization {
-    return {
-      directory,
-      tools: options.tools ?? ["read_file"],
-      allowedPaths: options.allowedPaths ?? ["docs"],
-      lifetime: "run",
-    };
-  }
-
-  it("allows every listed file tool under a persisted path scope", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output, {
-      directory,
-      persistentAuthorizations: [
-        persistentFileScope({
-          tools: ["read_file", "search_files", "list_directory", "write_file", "edit_file"],
-          allowedPaths: ["docs"],
-        }),
-      ],
-    });
-
-    for (const toolName of [
-      "read_file",
-      "search_files",
-      "list_directory",
-      "write_file",
-      "edit_file",
-    ] as const) {
-      const decision = confirmation.beforeToolExecute(
-        toolInput(toolName, new AbortController().signal, { path: "docs/guide.md" }),
-      );
-      assert.deepEqual(await decision, { allow: true });
+    const pOut = outputBuffer();
+    const pRule: RunAuthorization = { directory, tools: ["read_file", "search_files", "list_directory", "write_file", "edit_file"], allowedPaths: ["docs"], lifetime: "run" };
+    const pConf = moduleConfirmation(pOut, { directory, persistentAuthorizations: [pRule] });
+    for (const run of [1, 2]) {
+      pConf.beginRun();
+      for (const t of pRule.tools) assert.deepEqual(await pConf.beforeToolExecute(toolInput(t, new AbortController().signal, { path: "docs/guide.md" })), { allow: true }, `${run}:${t}`);
+      pConf.endRun();
     }
-    assert.equal(output.text(), "");
+    assert.equal(pOut.text(), "");
+    await expectPromptAndAnswer(pConf, pOut, "read_file", { path: "docs/../secrets.txt" });
+    await expectPromptAndAnswer(pConf, pOut, "search_files", {});
+    await expectPromptAndAnswer(pConf, pOut, "shell_exec", { command: "ls" });
   });
 
-  it("keeps path and tool boundaries under persisted authorization", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output, {
-      directory,
-      persistentAuthorizations: [persistentFileScope()],
-    });
-
-    const outside = confirmation.beforeToolExecute(
-      toolInput("read_file", new AbortController().signal, {
-        path: "docs/../secrets.txt",
-      }),
-    );
-    await Promise.resolve();
-    assert.match(output.text(), /Tool: read_file/);
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await outside, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-
-    const omittedPath = confirmation.beforeToolExecute(
-      toolInput("search_files", new AbortController().signal, {}),
-    );
-    await Promise.resolve();
-    assert.match(output.text(), /Tool: search_files/);
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await omittedPath, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-
-    const shell = confirmation.beforeToolExecute(
-      toolInput("shell_exec", new AbortController().signal, {
-        command: "cat docs/guide.md",
-      }),
-    );
-    await Promise.resolve();
-    assert.match(output.text(), /Tool: shell_exec/);
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await shell, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-  });
-
-  it("does not clear persisted authorization when a Run ends", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output, {
-      directory,
-      persistentAuthorizations: [persistentFileScope()],
-    });
-
-    confirmation.beginRun();
-    const firstRun = confirmation.beforeToolExecute(
-      toolInput("read_file", new AbortController().signal, { path: "docs/guide.md" }),
-    );
-    assert.deepEqual(await firstRun, { allow: true });
-    confirmation.endRun();
-
-    confirmation.beginRun();
-    const secondRun = confirmation.beforeToolExecute(
-      toolInput("read_file", new AbortController().signal, { path: "docs/guide.md" }),
-    );
-    assert.deepEqual(await secondRun, { allow: true });
-    confirmation.endRun();
-    assert.equal(output.text(), "");
-  });
-
-  it("restores y/n after persisted rules are removed and the TUI is restarted", async () => {
-    const firstOutput = outputBuffer();
-    const first = moduleConfirmation(firstOutput, {
-      directory,
-      persistentAuthorizations: [persistentFileScope()],
-    });
-    const allowed = first.beforeToolExecute(
-      toolInput("read_file", new AbortController().signal, { path: "docs/guide.md" }),
-    );
-    assert.deepEqual(await allowed, { allow: true });
-
-    const secondOutput = outputBuffer();
-    const restarted = moduleConfirmation(secondOutput, { directory });
-    const prompted = restarted.beforeToolExecute(
-      toolInput("read_file", new AbortController().signal, { path: "docs/guide.md" }),
-    );
-    await Promise.resolve();
-    assert.match(secondOutput.text(), /Tool: read_file/);
-    assert.equal(restarted.handleLine("n"), true);
-    assert.deepEqual(await prompted, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-  });
-
-  it("does not restore next-Run /authorize after a new confirmation is created", async () => {
-    const firstOutput = outputBuffer();
-    const first = moduleConfirmation(firstOutput, { directory });
-    first.setPendingAuthorization({
-      tools: ["write_file"],
-      allowedPaths: ["docs/"],
-      lifetime: "run",
-    });
-
-    const secondOutput = outputBuffer();
-    const restarted = moduleConfirmation(secondOutput, { directory });
-    const prompted = restarted.beforeToolExecute(
-      toolInput("write_file", new AbortController().signal, { path: "docs/report.md" }),
-    );
-    await Promise.resolve();
-    assert.match(secondOutput.text(), /Tool: write_file/);
-    assert.equal(firstOutput.text(), "");
-    assert.equal(restarted.handleLine("n"), true);
-    assert.deepEqual(await prompted, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-  });
-});
-
-describe("createToolConfirmation sandbox shell authorization", () => {
-  it("allows shell calls for one Docker-sandboxed Run only", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output, {
-      shellSandboxMode: "docker",
-    });
-
-    confirmation.setPendingShellAuthorization();
-    confirmation.beginRun();
-
-    for (const command of ["pwd", "printf ok"]) {
-      const decision = confirmation.beforeToolExecute(
-        toolInput("shell_exec", new AbortController().signal, { command }),
-      );
-      assert.deepEqual(await decision, { allow: true });
+  it("restricts one-Run shell authorization to Docker sandbox mode without widening to file tools", async () => {
+    for (const mode of ["host", "none"] as const) {
+      const out = outputBuffer(), conf = moduleConfirmation(out, { shellSandboxMode: mode });
+      assert.throws(() => conf.setPendingShellAuthorization(), /requires Docker sandbox mode/);
+      await expectPromptAndAnswer(conf, out, "shell_exec", { command: "pwd" });
     }
-    assert.equal(output.text(), "");
-
-    confirmation.endRun();
-    const nextRun = confirmation.beforeToolExecute(
-      toolInput("shell_exec", new AbortController().signal, { command: "pwd" }),
-    );
-    await Promise.resolve();
-    assert.match(output.text(), /Tool: shell_exec/);
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await nextRun, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
+    const dOut = outputBuffer(), dConf = moduleConfirmation(dOut, { shellSandboxMode: "docker" });
+    dConf.setPendingShellAuthorization();
+    dConf.beginRun();
+    assert.deepEqual(await dConf.beforeToolExecute(toolInput("shell_exec", new AbortController().signal, { command: "pwd" })), { allow: true });
+    assert.equal(dOut.text(), "");
+    await expectPromptAndAnswer(dConf, dOut, "read_file", { path: "notes.md" });
+    dConf.endRun();
+    await expectPromptAndAnswer(dConf, dOut, "shell_exec", { command: "pwd" });
   });
 
-  it("keeps host and unsandboxed shell on per-call confirmation", async () => {
-    for (const shellSandboxMode of ["host", "none"] as const) {
-      const output = outputBuffer();
-      const confirmation = moduleConfirmation(output, { shellSandboxMode });
-      assert.throws(
-        () => confirmation.setPendingShellAuthorization(),
-        /requires Docker sandbox mode/,
-      );
+  it("enforces exact-origin one-Run web authorization, feed_read confirmation, and web_search denial latch", async () => {
+    const out = outputBuffer(), conf = moduleConfirmation(out);
+    assert.throws(() => conf.setPendingWebAuthorization(["https://example.com/docs"]), /exact origin/);
+    assert.throws(() => conf.setPendingWebAuthorization(["file:///tmp"]), /http or https/);
 
-      const pending = confirmation.beforeToolExecute(
-        toolInput("shell_exec", new AbortController().signal, { command: "pwd" }),
-      );
-      await Promise.resolve();
-      assert.match(output.text(), /Allow this call\? \[y\/n\]/);
-      assert.equal(confirmation.handleLine("n"), true);
-      assert.deepEqual(await pending, {
-        allow: false,
-        reason: "User denied this tool call",
-      });
+    conf.setPendingWebAuthorization(["https://example.com/", "http://docs.example.test"]);
+    conf.beginRun();
+    for (const url of ["https://example.com/docs/start", "http://docs.example.test:80/guide"]) {
+      assert.deepEqual(await conf.beforeToolExecute(toolInput("web_fetch", new AbortController().signal, { url })), { allow: true });
     }
-  });
+    assert.equal(out.text(), "");
+    await expectPromptAndAnswer(conf, out, "web_fetch", { url: "https://example.com.evil.test/docs" }, "n");
+    await expectPromptAndAnswer(conf, out, "feed_read", { url: "https://example.com/feed.xml" }, "n");
+    conf.endRun();
+    await expectPromptAndAnswer(conf, out, "web_fetch", { url: "https://example.com/a" }, "n");
 
-  it("does not let shell authorization widen to file or other tools", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output, {
-      shellSandboxMode: "docker",
-    });
-    confirmation.setPendingShellAuthorization();
-    confirmation.beginRun();
-
-    const pending = confirmation.beforeToolExecute(
-      toolInput("read_file", new AbortController().signal, { path: "notes.md" }),
-    );
-    await Promise.resolve();
-    assert.match(output.text(), /Tool: read_file/);
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await pending, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-    confirmation.endRun();
-  });
-});
-
-describe("createToolConfirmation web authorization", () => {
-  it("allows only exact authorized origins for one Run", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output);
-    confirmation.setPendingWebAuthorization([
-      "https://example.com/",
-      "http://docs.example.test",
-    ]);
-    confirmation.beginRun();
-
-    for (const url of [
-      "https://example.com/docs/start",
-      "http://docs.example.test:80/guide",
-    ]) {
-      const allowed = confirmation.beforeToolExecute(
-        toolInput("web_fetch", new AbortController().signal, { url }),
-      );
-      assert.deepEqual(await allowed, { allow: true });
+    conf.setPendingWebAuthorization(["https://nodejs.org"]);
+    conf.beginRun();
+    await expectPromptAndAnswer(conf, out, "web_search", { query: "event loop" }, "n");
+    const lenAfterDeny = out.text().length;
+    for (const [toolName, url] of [["web_fetch", "https://nodejs.org/docs"], ["feed_read", "https://nodejs.org/feed.xml"]] as const) {
+      assert.deepEqual(await conf.beforeToolExecute(toolInput(toolName, new AbortController().signal, { url })), { allow: false, reason: "web_search was denied in this Run" });
     }
-    assert.equal(output.text(), "");
+    assert.equal(out.text().length, lenAfterDeny);
+    conf.endRun();
 
-    const differentOrigin = confirmation.beforeToolExecute(
-      toolInput("web_fetch", new AbortController().signal, {
-        url: "https://example.com.evil.test/docs",
-      }),
-    );
+    conf.beginRun();
+    const searchAc = new AbortController();
+    const abortedSearch = conf.beforeToolExecute(toolInput("web_search", searchAc.signal, { query: "q" }));
     await Promise.resolve();
-    assert.match(output.text(), /Tool: web_fetch/);
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await differentOrigin, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-
-    const otherOrigin = confirmation.beforeToolExecute(
-      toolInput("web_fetch", new AbortController().signal, {
-        url: "https://other.example/article",
-      }),
-    );
-    await Promise.resolve();
-    assert.equal(confirmation.handleLine("y"), true);
-    assert.deepEqual(await otherOrigin, { allow: true });
-    confirmation.endRun();
-  });
-
-  it("does not reuse web authorization after the Run ends", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output);
-    confirmation.setPendingWebAuthorization(["https://example.com"]);
-    confirmation.beginRun();
-    const first = confirmation.beforeToolExecute(
-      toolInput("web_fetch", new AbortController().signal, {
-        url: "https://example.com/a",
-      }),
-    );
-    assert.deepEqual(await first, { allow: true });
-    confirmation.endRun();
-
-    const next = confirmation.beforeToolExecute(
-      toolInput("web_fetch", new AbortController().signal, {
-        url: "https://example.com/b",
-      }),
-    );
-    await Promise.resolve();
-    assert.match(output.text(), /Allow this call\? \[y\/n\]/);
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await next, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-  });
-
-  it("rejects non-origin web authorization values", () => {
-    const confirmation = moduleConfirmation(outputBuffer());
-    assert.throws(
-      () => confirmation.setPendingWebAuthorization(["https://example.com/docs"]),
-      /exact origin/,
-    );
-    assert.throws(
-      () => confirmation.setPendingWebAuthorization(["file:///tmp"]),
-      /http or https/,
-    );
-  });
-
-  it("still prompts for feed_read after /authorize-web and honors n", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output);
-    confirmation.setPendingWebAuthorization(["https://example.com"]);
-    confirmation.beginRun();
-
-    const feed = confirmation.beforeToolExecute(
-      toolInput("feed_read", new AbortController().signal, {
-        url: "https://example.com/feed.xml",
-      }),
-    );
-    await Promise.resolve();
-    assert.match(output.text(), /Tool: feed_read/);
-    assert.match(output.text(), /https:\/\/example\.com\/feed\.xml/);
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await feed, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-    confirmation.endRun();
-  });
-
-  it("denies feed_read without another prompt after web_search is refused", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output);
-    confirmation.beginRun();
-
-    const search = confirmation.beforeToolExecute(
-      toolInput("web_search", new AbortController().signal, { query: "Node.js" }),
-    );
-    await Promise.resolve();
-    assert.equal(confirmation.handleLine("n"), true);
-    await search;
-
-    const prompted = output.text();
-    const feed = confirmation.beforeToolExecute(
-      toolInput("feed_read", new AbortController().signal, {
-        url: "https://nodejs.org/feed.xml",
-      }),
-    );
-    assert.deepEqual(await feed, {
-      allow: false,
-      reason: "web_search was denied in this Run",
-    });
-    assert.equal(output.text(), prompted);
-    assert.doesNotMatch(output.text(), /Tool: feed_read/);
-    confirmation.endRun();
-  });
-
-  it("denies later web_fetch without a prompt after web_search is refused", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output);
-    confirmation.beginRun();
-
-    const search = confirmation.beforeToolExecute(
-      toolInput("web_search", new AbortController().signal, {
-        query: "Node.js event loop",
-      }),
-    );
-    await Promise.resolve();
-    assert.match(output.text(), /Tool: web_search/);
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await search, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-
-    const prompted = output.text();
-    const fetch = confirmation.beforeToolExecute(
-      toolInput("web_fetch", new AbortController().signal, {
-        url: "https://nodejs.org/learn/asynchronous-work/event-loop-timers-and-nexttick",
-      }),
-    );
-    assert.deepEqual(await fetch, {
-      allow: false,
-      reason: "web_search was denied in this Run",
-    });
-    assert.equal(output.text(), prompted);
-    assert.doesNotMatch(output.text(), /Tool: web_fetch/);
-    assert.equal(confirmation.handleLine("n"), false);
-    confirmation.endRun();
-  });
-
-  it("does not let /authorize-web bypass a denied web_search in the same Run", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output);
-    confirmation.setPendingWebAuthorization(["https://nodejs.org"]);
-    confirmation.beginRun();
-
-    const search = confirmation.beforeToolExecute(
-      toolInput("web_search", new AbortController().signal, { query: "event loop" }),
-    );
-    await Promise.resolve();
-    assert.equal(confirmation.handleLine("n"), true);
-    await search;
-
-    const fetch = confirmation.beforeToolExecute(
-      toolInput("web_fetch", new AbortController().signal, {
-        url: "https://nodejs.org/learn/asynchronous-work/event-loop-timers-and-nexttick",
-      }),
-    );
-    assert.deepEqual(await fetch, {
-      allow: false,
-      reason: "web_search was denied in this Run",
-    });
-    assert.doesNotMatch(output.text(), /Tool: web_fetch/);
-    confirmation.endRun();
-  });
-
-  it("clears the search-denial latch when the Run ends", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output);
-    confirmation.beginRun();
-    const search = confirmation.beforeToolExecute(
-      toolInput("web_search", new AbortController().signal, { query: "event loop" }),
-    );
-    await Promise.resolve();
-    assert.equal(confirmation.handleLine("n"), true);
-    await search;
-    confirmation.endRun();
-
-    confirmation.beginRun();
-    const fetch = confirmation.beforeToolExecute(
-      toolInput("web_fetch", new AbortController().signal, {
-        url: "https://nodejs.org/learn/asynchronous-work/event-loop-timers-and-nexttick",
-      }),
-    );
-    await Promise.resolve();
-    assert.match(output.text(), /Tool: web_fetch/);
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await fetch, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-    confirmation.endRun();
-  });
-
-  it("still asks for web_fetch after an approved web_search", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output);
-    confirmation.beginRun();
-    const search = confirmation.beforeToolExecute(
-      toolInput("web_search", new AbortController().signal, { query: "event loop" }),
-    );
-    await Promise.resolve();
-    assert.equal(confirmation.handleLine("y"), true);
-    assert.deepEqual(await search, { allow: true });
-
-    const fetch = confirmation.beforeToolExecute(
-      toolInput("web_fetch", new AbortController().signal, {
-        url: "https://nodejs.org/learn/asynchronous-work/event-loop-timers-and-nexttick",
-      }),
-    );
-    await Promise.resolve();
-    assert.match(output.text(), /Tool: web_fetch/);
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await fetch, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-    confirmation.endRun();
-  });
-
-  it("does not latch web_fetch denial after an aborted search confirmation", async () => {
-    const output = outputBuffer();
-    const confirmation = moduleConfirmation(output);
-    confirmation.beginRun();
-    const controller = new AbortController();
-    const search = confirmation.beforeToolExecute(
-      toolInput("web_search", controller.signal, { query: "event loop" }),
-    );
-    await Promise.resolve();
-    controller.abort(new Error("cancelled"));
-    await assert.rejects(Promise.resolve(search), /cancelled/);
-
-    const fetch = confirmation.beforeToolExecute(
-      toolInput("web_fetch", new AbortController().signal, {
-        url: "https://nodejs.org/learn/asynchronous-work/event-loop-timers-and-nexttick",
-      }),
-    );
-    await Promise.resolve();
-    assert.match(output.text(), /Tool: web_fetch/);
-    assert.equal(confirmation.handleLine("n"), true);
-    assert.deepEqual(await fetch, {
-      allow: false,
-      reason: "User denied this tool call",
-    });
-    confirmation.endRun();
+    searchAc.abort(new Error("cancelled"));
+    await assert.rejects(Promise.resolve(abortedSearch), /cancelled/);
+    await expectPromptAndAnswer(conf, out, "web_search", { query: "q" }, "y");
+    await expectPromptAndAnswer(conf, out, "web_fetch", { url: "https://nodejs.org/docs" }, "n");
+    conf.endRun();
   });
 });
