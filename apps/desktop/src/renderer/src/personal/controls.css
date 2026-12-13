@@ -1,0 +1,31 @@
+/* One button vocabulary for every personal-shell surface (chat, cards, pages, settings):
+ * .btn-primary for the single next step, .btn-secondary for everything else, .btn-danger for removal.
+ * Imported after page stylesheets so a classed button looks the same wherever it sits. */
+.personal-layout button:is(.btn-primary, .btn-secondary, .btn-danger) {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; max-width: 100%;
+  min-height: 32px; padding: 5px 14px; border-radius: var(--radius-pill); border: 1px solid var(--line-strong);
+  background: var(--surface-soft); color: var(--text); font-size: 13px; font-weight: 500; line-height: 1.35;
+  white-space: normal; overflow-wrap: anywhere; text-align: center; cursor: pointer;
+  transition: background-color .15s, border-color .15s, color .15s, opacity .15s;
+}
+.personal-layout button:is(.btn-primary, .btn-secondary, .btn-danger):disabled { opacity: .5; cursor: not-allowed; }
+.personal-layout button.btn-secondary:hover:not(:disabled) { background: var(--sunken); border-color: var(--muted); }
+.personal-layout button.btn-primary { background: var(--primary); border-color: transparent; color: var(--on-primary); font-weight: 600; }
+.personal-layout button.btn-primary:hover:not(:disabled) { background: var(--primary-hover); border-color: transparent; color: var(--on-primary); }
+.personal-layout button.btn-primary:disabled { background: var(--accent-soft); color: var(--muted); opacity: 1; }
+.personal-layout button.btn-danger { background: transparent; color: var(--muted); }
+.personal-layout button.btn-danger:hover:not(:disabled) { background: #a0444414; border-color: #a0444459; color: var(--red); }
+.personal-theme-dark .personal-layout button.btn-danger:hover:not(:disabled) { background: #e07a7a1f; border-color: #e07a7a66; color: #f09898; }
+
+/* Selected tabs and segments keep their selected surface under the pointer; the base
+ * button hover rule would otherwise make the chosen option look unselected. */
+.personal-layout :is(.personal-segments button[aria-current="page"], .task-segments button[aria-selected="true"], .personal-search-filters button[aria-pressed="true"]),
+.personal-layout :is(.personal-segments button[aria-current="page"], .task-segments button[aria-selected="true"], .personal-search-filters button[aria-pressed="true"]):hover {
+  background: var(--surface-raised); color: var(--text); font-weight: 700; box-shadow: var(--shadow-selected);
+}
+.personal-layout :is(.personal-segments, .task-segments, .personal-search-filters) button:not([aria-current="page"], [aria-selected="true"], [aria-pressed="true"]):hover:not(:disabled) {
+  background: var(--surface-soft); color: var(--text);
+}
+
+/* Collapsible cards put their disclosure arrow on the right edge, like navigation rows. */
+.personal-layout details.card > summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; }

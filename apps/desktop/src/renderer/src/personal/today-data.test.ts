@@ -56,7 +56,7 @@ describe("personal Today view", () => {
   });
   it("keeps task continuation without a memory review queue, without fabricated weather or research", () => {
     const html = render({ tasks: [task("paused")] });
-    assert.match(html, /class="today-chat-button"/);
+    assert.match(html, /class="btn-primary"/);
     assert.doesNotMatch(html, /记忆等你确认/);
     assert.match(html, /查看我的提醒|打开番茄钟/);
     assert.doesNotMatch(html, /天气|研究结果|ryan|自动开始/);

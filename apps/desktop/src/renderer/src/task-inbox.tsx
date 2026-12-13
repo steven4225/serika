@@ -98,7 +98,7 @@ export function TaskInbox({ enabled, busy, canAcknowledge = true, focus, onResul
   }, [detail?.id, focus?.sequence]);
   const clock = reminderClock();
   return <section id="scheduled-results" className="card task-inbox" aria-label="刚刚触发">
-    <div className="card-head"><span>刚刚触发</span><button className="ghost" disabled={!enabled || loading || working} onClick={() => void reload()}>刷新结果</button></div>
+    <div className="card-head"><span>刚刚触发</span><button className="btn-secondary" disabled={!enabled || loading || working} onClick={() => void reload()}>刷新结果</button></div>
     <p className="hint">提醒、日报、资讯和定时 Skill 的结果都在这里。没有变化的检查可不通知；失败与中断不会被当成“没有内容”。</p>
     {!enabled ? <p className="hint">当前未连接工作区，不能读取定时结果。</p> : null}
     {loading ? <p role="status">正在读取结果…</p> : null}

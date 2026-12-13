@@ -4,7 +4,7 @@
 .personal-memory button.memory-item-card {
   display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-start; gap: 8px;
   width: 100%; border: 0; border-radius: 18px; background: var(--surface); color: var(--text); text-align: left;
-  box-shadow: -4px 8px 28px #6868680a, 0 2px 8px #6464640f; padding: 16px;
+  box-shadow: var(--shadow-card); padding: 16px;
 }
 .personal-memory button.memory-summary-card { gap: 12px; }
 .personal-memory button.memory-summary-card:hover,
@@ -27,10 +27,10 @@
 .memory-category-icon.work { background: #f3eadf; color: #a06b32; }
 .memory-item-card strong { font-size: 15px; line-height: 1.5; font-weight: 600; }
 .memory-folder, .memory-understanding, .memory-home { display: flex; flex-direction: column; gap: 12px; }
-.memory-understanding article, .memory-saved-toast { padding: 16px; border-radius: 18px; background: var(--surface); box-shadow: -4px 8px 28px #6868680a, 0 2px 8px #6464640f; }
+.memory-understanding article, .memory-saved-toast { padding: 16px; border-radius: 18px; background: var(--surface); box-shadow: var(--shadow-card); }
 .memory-understanding h2 { font-size: 16px; font-weight: 650; }
 .memory-understanding .message-content { font-size: 16px; line-height: 1.75; }
-.personal-memory .memory-review-banner { justify-content: flex-start; width: 100%; border: 0; border-radius: 16px; background: #fff6ea; color: #8a5931; font-weight: 650; padding: 12px 16px; }
+.personal-memory .memory-review-banner { justify-content: flex-start; width: 100%; border: 0; border-radius: 16px; background: #fff6ea; color: var(--orange); font-weight: 650; padding: 12px 16px; }
 .personal-memory .memory-review-banner:hover { background: #fff1de; }
 .personal-layout .inspector-pane .card.memory-consolidation { background: transparent; box-shadow: none; padding: 0; margin-bottom: 4px; }
 .memory-saved-toast { display: flex; flex-direction: column; gap: 8px; }

@@ -30,7 +30,7 @@ export function SavedTaskNoticeView({ task, onOpen, onDismiss }: {
     {task.notification ? <p className={task.notification.status === "failed" ? "error" : "hint"}>{notification}</p> : null}
     {task.notification?.status === "failed" ? <p className="hint">到期结果已保存，但系统通知未提交成功。请核对通知权限和组件；不会重新执行任务。<NotificationSettingsButton /></p> : null}
     <div className="saved-task-notice-actions">
-      <button type="button" className="allow" onClick={() => { onOpen(task.id); onDismiss(); }}>查看</button>
+      <button type="button" className="btn-primary" onClick={() => { onOpen(task.id); onDismiss(); }}>查看</button>
       <button type="button" className="ghost" aria-label="收起定时结果提示，不标为已读" onClick={onDismiss}>收起</button>
     </div>
   </div>;

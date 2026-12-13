@@ -109,3 +109,8 @@
 ## N. 日用超时检修发现的既有验收缺口
 
 - 固定日用基线 `fcee6ed` 在 macOS 隔离实跑仍有 12 项失败：Computer／continuity 的任务旧状态断言、permission soft reject、RSS 待结算、Skill 状态／schema、依赖 `/proc/self/fd` 的故障注入、桌面 read_file 批准列表和提醒 golden。均与本轮修改前一致，未改业务／断言／快照来消除。逐项核对见 `daily-timeout-telegram-receipts.md`；另行处理这些全套检查的准入问题。
+
+## O. 桌面视觉统一（PR A）看到、但不在本 PR 里改
+
+- `desktopLayout()` 固定返回 `"serika"`，`App.tsx` 中 `layout !== "serika"` 分支与 `app/conversation-row.tsx` 的 classic 渲染已无产品入口，但 `tool-preview-golden.test.ts`、`ui-kit-conversation.test.ts` 仍以 classic `Row` 做 golden；删除需另起一步，同时迁移这两组 golden。
+- `styles.css` 根变量仍是旧冷蓝色系，只靠 `.serika-personal-shell` 覆盖；其余 personal 页面里的硬编码颜色和 22 档圆角只收敛了高频项，没有全部归入 token。

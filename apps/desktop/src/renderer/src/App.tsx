@@ -83,6 +83,7 @@ import "./personal/tasks.css";
 import "./personal/memory.css";
 import "./personal/settings.css";
 import "./personal/conversation.css";
+import "./personal/controls.css";
 
 export function App({ initialLayout }: { initialLayout?: DesktopLayout } = {}) {
   const layout = initialLayout ?? desktopLayout(window.location.search);
@@ -565,7 +566,7 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
                   <h1>你想完成什么？</h1>
                 </div> : null}
                 <div className="conversation-thread">
-                  {historyBefore ? <button className="secondary" disabled={historyLoading} onClick={() => void loadOlderHistory()}>{historyLoading ? "正在读取…" : "查看更早的对话"}</button> : null}
+                  {historyBefore ? <button className="btn-secondary" disabled={historyLoading} onClick={() => void loadOlderHistory()}>{historyLoading ? "正在读取…" : "查看更早的对话"}</button> : null}
                   {layout === "serika" ? <PersonalConversation rows={rows} onRestoreSteer={restoreSteer} workspaceRoot={info?.workspaceRoot ?? undefined} running={activePrimary} streaming={live.streaming} waitingForApproval={approval !== null || herdrSelection !== null} waitLabel={waitLabel} onTrace={(runId, toolCallId) => { openDetails("records"); void openRecord(runId, toolCallId).catch(() => setError("执行追踪读取失败")); }} /> : rows.map(row => <Row key={row.key} row={row} onRestoreSteer={restoreSteer} delivered={delivered.has(row.key)} />)}
                   {info?.memory.enabled ? <MemoryReferences hideEmpty={layout === "serika"} refreshToken={contextRefresh} runId={state.kind === "running" && state.phase === "primary" ? state.runId : runtime.latestPrimaryId()} starting={state.kind === "running" && state.phase === "primary" && state.runId === null} /> : null}
                   {layout !== "serika" && activePrimary && live.streaming ? <div className="row row-text role-assistant live">
@@ -738,7 +739,7 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
                       <Identity info={info} />
                       <dl className="session-facts"><dt>配置</dt><dd>{info.configPath ?? "未指定"}</dd><dt>工作区</dt><dd>{info.workspaceRoot ?? "未配置"}</dd><dt>对话记录</dt><dd>{info.directory}</dd></dl>
                     </section>
-                    <details className="card"><summary>已保存的项目进度</summary><button className="ghost" disabled={busy} onClick={() => void window.runloom.home().then(response => { if (!response.ok) setError(commandError(response)); }).catch(() => setError("概览读取失败"))}>刷新</button><HomeBody view={homeView} /></details>
+                    <details className="card"><summary>已保存的项目进度</summary><button className="btn-secondary" disabled={busy} onClick={() => void window.runloom.home().then(response => { if (!response.ok) setError(commandError(response)); }).catch(() => setError("概览读取失败"))}>刷新</button><HomeBody view={homeView} /></details>
                   </> : null}
                   {settingsRoute === "general" ? <SettingsGeneral info={info} appearance={appearance} busy={busy} onAppearance={onAppearance} /> : null}
                   {settingsRoute === "notifications" ? <SettingsNotifications enabled={info?.modules?.some(module => module.id === "task" && module.enabled) === true} busy={busy} /> : null}

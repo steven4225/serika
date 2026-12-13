@@ -94,7 +94,7 @@ for (const [relative, expectedRunAt] of [
       }));
       assert.match(html, new RegExp(`<h3>设置提醒：${relative} 15:00 开会</h3>`));
       assert.match(html, new RegExp(`<dt>时间</dt><dd>${relative} 15:00</dd>`));
-      assert.doesNotMatch(html, /class="allow" disabled=""/);
+      assert.doesNotMatch(html, /class="btn-primary" disabled=""/);
       assert.equal(controller.confirm({ approvalId: approval.approvalId, decision: "allow" }), true);
       await waitFor(() => controller.getSnapshot().state.kind === "idle");
       assert.equal(controller.getSnapshot().lastPrimaryResult?.status, "completed");
