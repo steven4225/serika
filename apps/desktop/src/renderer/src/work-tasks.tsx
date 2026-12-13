@@ -198,7 +198,7 @@ export function CurrentTask({ view, onOpen, onCompose, compact = false }: { view
     {!compact && task && !view.error ? <p className="current-task-action">{taskVerificationSummary(task) ?? taskNextAction(task)}</p> : null}
     {!compact && phase === "needs_review" ? <p className="hint">上次执行的效果还不确定。先核对，不会自动重做。</p> : null}
     {!compact && task?.delivery && (phase === "awaiting_acceptance" || task.status === "completed") ? <div className="current-task-artifacts">{task.delivery.artifactRefs.map(path => <button className="ghost" key={path} onClick={onOpen}>{path}</button>)}{task.delivery.unresolved.length ? <p className="work-task-warning">仍有未解决事项，请查看交付详情。</p> : null}</div> : null}
-    {!compact ? <div className="work-task-buttons">{canRun && onCompose ? <button className="allow" disabled={view.locked} onClick={onCompose}>{phase === "ready" ? "准备开始任务" : "补充要求并继续"}</button> : null}<button className={canRun ? "ghost" : "allow"} onClick={onOpen}>{action}</button></div> : null}
+    {!compact ? <div className="work-task-buttons">{canRun && onCompose ? <button className="btn-primary" disabled={view.locked} onClick={onCompose}>{phase === "ready" ? "准备开始任务" : "补充要求并继续"}</button> : null}<button className={canRun ? "btn-secondary" : "btn-primary"} onClick={onOpen}>{action}</button></div> : null}
     {!compact && view.notice ? <p className="hint" role="status">{view.notice}</p> : null}
   </section>;
 }
@@ -238,7 +238,7 @@ function CreateTask({ view, onClose, initialGoal = "" }: { view: WorkTaskView; o
     {lines(commands).length > 0 ? <label>测试目录 <small>相对工作区</small><input aria-label="验收测试目录" value={testCwd} onChange={event => setTestCwd(event.target.value)} placeholder="." /></label> : null}
     <p className="hint">测试最后运行。之后再改文件、运行 Shell 或操作应用会使旧测试失效；同目录多条测试可能合成一条命令，按当前授权执行。</p></details>
     <section className="task-create-checks" aria-label="创建前验收摘要"><strong>这项任务如何算完成</strong>{taskFormAcceptance(artifacts, human, commands, testCwd).length ? <ul>{taskFormAcceptance(artifacts, human, commands, testCwd).map(item => <li key={item.id}>{item.method === "automatic" ? "程序核验：" : "你来审核："}{item.description}</li>)}</ul> : <p className="hint">至少填写一个产物、人工验收项或测试命令。</p>}<p className="hint">上述项目均为必需项。文件须本轮写入、读回并与当前磁盘一致。创建不执行，也不授予工具权限。</p></section>
-    <div className="work-task-buttons"><button className="allow" type="submit" disabled={view.locked || !goal.trim() || (!lines(artifacts).length && !lines(human).length && !lines(commands).length)}>创建任务，不执行</button><button type="button" onClick={onClose} disabled={view.acting}>关闭</button></div>
+    <div className="work-task-buttons"><button className="btn-primary" type="submit" disabled={view.locked || !goal.trim() || (!lines(artifacts).length && !lines(human).length && !lines(commands).length)}>创建任务，不执行</button><button type="button" onClick={onClose} disabled={view.acting}>关闭</button></div>
     </fieldset>
     <p className="hint" role="status">{view.draftError ?? (view.draftSaving ? "保存任务草稿…" : view.draftReady ? "任务草稿已保存；关闭表单不会删除，下次打开可继续填写。" : "正在恢复任务草稿…")}</p>
   </form>;
@@ -293,7 +293,7 @@ function TaskDetail({ task, view, onRun, onCompose, heading = true }: { task: Wo
     <div className="work-task-title">{heading ? <h2>{task.goal}</h2> : null}<span className={`work-task-status task-${task.status}`}>{taskStatusLabels[workTaskPhase(task)]}</span></div>
     <p className="task-next-step">下一步：{taskNextAction(task)}。{workTaskPhase(task) === "paused" ? "需要继续时另开一轮；本轮结束不代表交付通过。" : ""}</p>
     {taskVerificationSummary(task) ? <p className="work-task-notice" role="status">{taskVerificationSummary(task)}</p> : null}
-    {actions.run && onCompose ? <div className="work-task-buttons"><button className="allow" disabled={view.locked} onClick={onCompose}>{workTaskPhase(task) === "ready" ? "回到对话，开始任务" : "回到对话，补充要求并继续"}</button></div> : null}
+    {actions.run && onCompose ? <div className="work-task-buttons"><button className="btn-primary" disabled={view.locked} onClick={onCompose}>{workTaskPhase(task) === "ready" ? "回到对话，开始任务" : "回到对话，补充要求并继续"}</button></div> : null}
     <TaskArtifacts task={task} draft={draft} onRun={onRun} locked={!view.enabled || view.loading || view.error !== null} />
     <section><h3>验收标准</h3><ul className="work-task-criteria">{task.acceptance.map(criterion => <li key={criterion.id}>
       <div><strong>{criterion.description}</strong><span>{criterionStatusLabels[criterion.status]}</span></div>
@@ -305,11 +305,11 @@ function TaskDetail({ task, view, onRun, onCompose, heading = true }: { task: Wo
     {humanPreview ? <form className="work-task-form work-task-confirm" onSubmit={event => { event.preventDefault(); void view.accept(humanPreview.id, humanPreview.decision, note); }}>
       <p>确认将「{task.acceptance.find(item => item.id === humanPreview.id)?.description}」记为{humanPreview.decision === "passed" ? "人工通过" : "未通过"}？这不是程序核验。</p>
       <label>验收说明 <small>可留空</small><textarea value={note} onChange={event => setNote(event.target.value)} rows={2} /></label>
-      <div className="work-task-buttons"><button className="allow" disabled={view.locked} type="submit">确认验收决定</button><button type="button" onClick={() => setHumanPreview(null)}>返回</button></div>
+      <div className="work-task-buttons"><button className="btn-primary" disabled={view.locked} type="submit">确认验收决定</button><button type="button" onClick={() => setHumanPreview(null)}>返回</button></div>
     </form> : null}</section>
     {actions.run && !onCompose ? <form className="work-task-form" onSubmit={event => { event.preventDefault(); void view.run(view.instruction); }}>
       <label>本轮补充指令 <small>可留空，默认使用任务目标；启动失败会保留</small><textarea aria-label="本轮任务指令" disabled={view.acting || view.loading || task.status === "running"} rows={2} value={view.instruction} onChange={event => view.setInstruction(event.target.value)} /></label>
-      <div className="work-task-buttons"><button className="allow" disabled={view.locked} type="submit">{workTaskPhase(task) === "ready" ? "开始执行" : "开始下一轮"}</button></div>
+      <div className="work-task-buttons"><button className="btn-primary" disabled={view.locked} type="submit">{workTaskPhase(task) === "ready" ? "开始执行" : "开始下一轮"}</button></div>
       <p className="hint">开启新 Run，不重放之前的工具。工具按当前授权执行；本轮结束不会自动标为验收通过。</p>
     </form> : null}
     {task.delivery ? <section><h3>{["paused", "running", "needs_review"].includes(workTaskPhase(task)) ? "上次交付（已退回，需重新提交）" : "当前交付"}</h3><pre>{task.delivery.summary}</pre>{task.delivery.artifactRefs.length ? <ul>{task.delivery.artifactRefs.map((ref, index) => <li key={index}><code>{ref}</code></li>)}</ul> : null}{task.delivery.unresolved.length ? <div className="work-task-warning"><strong>未解决事项</strong><ul>{task.delivery.unresolved.map((item, index) => <li key={index}>{item}</li>)}</ul></div> : null}</section> : null}
@@ -329,7 +329,7 @@ function TaskDetail({ task, view, onRun, onCompose, heading = true }: { task: Wo
         <label>产物引用 <small>每行一条，仅作交付声明</small><textarea aria-label="交付产物引用" rows={2} value={artifacts} onChange={event => { edited.current.artifacts = true; setArtifacts(event.target.value); }} /></label>
         <label>未解决事项 <small>每行一条，可留空</small><textarea aria-label="未解决事项" rows={2} value={unresolved} onChange={event => setUnresolved(event.target.value)} /></label>
         <p className="hint">{workTaskPhase(task) === "paused" && task.delivery ? "以上沿用上次交付作为草稿，请按本轮实际结果核对。" : ""}不从助手文本生成证据。提交后后端核验自动项；再次提交会清空之前的验收结果。</p>
-        <button className="allow" disabled={view.locked || !summary.trim()} type="submit">{task.delivery ? "重置验收并提交" : "提交交付，核验自动项"}</button>
+        <button className="btn-primary" disabled={view.locked || !summary.trim()} type="submit">{task.delivery ? "重置验收并提交" : "提交交付，核验自动项"}</button>
       </form>
     </details> : null}
     {actions.reconcile ? <section className="work-task-warning task-reconciliation"><h3>先核对未知效果</h3><p>不会自动重做。先阅读最新回执，再自行核对文件或外部应用；下面记录的是你的报告，不是程序验证或工具授权。</p>
@@ -338,7 +338,7 @@ function TaskDetail({ task, view, onRun, onCompose, heading = true }: { task: Wo
       <form className="work-task-form" onSubmit={event => event.preventDefault()}>
         <label>实际观察<select aria-label="效果核对结论" value={observed} onChange={event => setObserved(event.target.value as WorkTaskObservedOutcome)}><option value="still_unknown">仍然不确定</option><option value="applied">已生效</option><option value="partially_applied">部分生效</option><option value="not_applied">未生效（我的判断）</option></select></label>
         <label>核对说明<textarea aria-label="效果核对说明" rows={3} value={note} onChange={event => setNote(event.target.value)} placeholder="核对了什么、看到了什么、还不确定什么" required /></label>
-        <div className="work-task-buttons"><button className="allow" disabled={view.locked || !receiptRead || !note.trim() || observed === "still_unknown"} onClick={() => void view.reconcile(observed, "continue", note.trim())}>记录核对，回到暂停</button><button disabled={view.locked || !receiptRead || !note.trim()} onClick={() => setCancelPreview(true)}>记录核对并取消…</button></div>
+        <div className="work-task-buttons"><button className="btn-primary" disabled={view.locked || !receiptRead || !note.trim() || observed === "still_unknown"} onClick={() => void view.reconcile(observed, "continue", note.trim())}>记录核对，回到暂停</button><button disabled={view.locked || !receiptRead || !note.trim()} onClick={() => setCancelPreview(true)}>记录核对并取消…</button></div>
         <p className="hint">仍然不确定时不能继续。回到暂停后不会启动模型，要另外点击开始下一轮。</p>
       </form>
     </section> : null}
@@ -346,7 +346,7 @@ function TaskDetail({ task, view, onRun, onCompose, heading = true }: { task: Wo
     {task.runIds.length ? <section><h3>关联执行</h3><div className="work-task-run-list">{[...task.runIds].reverse().map(id => <button className="ghost" key={id} onClick={() => onRun(id)}>{id === latest ? "最新执行" : "历史执行"}<code>{id}</code><Icon name="chevron" size={12} /></button>)}</div></section> : null}</details>
     {task.reconciliations.length ? <details><summary>人工核对历史 · 不作为自动验收证据</summary>{task.reconciliations.map(report => <div className="work-task-report" key={report.id}><strong>{({ applied: "已生效", partially_applied: "部分生效", not_applied: "报告未生效", still_unknown: "仍未知" })[report.observedOutcome]}</strong><p>{report.note}</p><small>{report.decision === "continue" ? "决定回到暂停" : "决定取消"} · {formatRecordTime(report.confirmedAt)}</small><code>{report.runId}</code></div>)}</details> : null}
     {actions.cancel ? <button className="ghost" disabled={view.locked} onClick={() => setCancelPreview(true)}>取消此任务…</button> : null}
-    {cancelPreview ? <div className="work-task-confirm" role="group" aria-label="取消任务确认"><p>确认取消这项任务？已发生的效果不会撤回。{actions.reconcile ? "同时保存上方核对结论与说明。" : ""}</p><div className="work-task-buttons"><button className="deny" disabled={view.locked || (actions.reconcile && (!receiptRead || !note.trim()))} onClick={() => { if (actions.reconcile) void view.reconcile(observed, "cancel", note.trim()); else void view.cancel(); }}>确认取消任务</button><button onClick={() => setCancelPreview(false)}>保留任务</button></div></div> : null}
+    {cancelPreview ? <div className="work-task-confirm" role="group" aria-label="取消任务确认"><p>确认取消这项任务？已发生的效果不会撤回。{actions.reconcile ? "同时保存上方核对结论与说明。" : ""}</p><div className="work-task-buttons"><button className="btn-secondary" disabled={view.locked || (actions.reconcile && (!receiptRead || !note.trim()))} onClick={() => { if (actions.reconcile) void view.reconcile(observed, "cancel", note.trim()); else void view.cancel(); }}>确认取消任务</button><button onClick={() => setCancelPreview(false)}>保留任务</button></div></div> : null}
   </div>;
 }
 

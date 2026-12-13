@@ -14,16 +14,16 @@ const markup = (value: PendingApproval) => renderToStaticMarkup(createElement(Ap
 
 for (const preview of ["", " \n\t "]) test(`approval preview guard rejects ${JSON.stringify(preview)}`, () => {
   const html = markup(approval(preview));
-  assert.match(html, /class="allow" disabled=""/);
-  assert.doesNotMatch(html, /class="deny" disabled=""/);
+  assert.match(html, /class="btn-primary" disabled=""/);
+  assert.doesNotMatch(html, /class="btn-secondary" disabled=""/);
   assert.match(html, /正在生成预览/);
 });
 
 test("approval delayed preview becomes enabled only with visible content and hides terminal y/n", () => {
-  assert.match(markup(approval("")), /class="allow" disabled=""/);
+  assert.match(markup(approval("")), /class="btn-primary" disabled=""/);
   const html = markup({ ...approval("提醒确认\n时间：明天 上午10点\n内容：喝水\n允许这次改期？ [y/n] "),
     reminder: { action: "reschedule", time: "明天 上午10点", repeat: "不重复", subject: "喝水" } });
-  assert.doesNotMatch(html, /class="allow" disabled=""/);
+  assert.doesNotMatch(html, /class="btn-primary" disabled=""/);
   assert.match(html, /喝水/);
   assert.match(html, /<h3>调整提醒：明天 上午10点 喝水<\/h3>/);
   assert.match(html, /确认改期/);
@@ -40,8 +40,8 @@ test("approval delayed preview becomes enabled only with visible content and hid
 test("structured computer preview also waits for backend publication before enabling allow", () => {
   const value = { ...approval(""), toolName: "computer_observe", input: { bundleId: "com.apple.TextEdit" } };
   assert.match(markup(value), /列出指定应用窗口/);
-  assert.match(markup(value), /class="allow" disabled=""/);
-  assert.doesNotMatch(markup({ ...value, preview: "观察指定应用窗口" }), /class="allow" disabled=""/);
+  assert.match(markup(value), /class="btn-primary" disabled=""/);
+  assert.doesNotMatch(markup({ ...value, preview: "观察指定应用窗口" }), /class="btn-primary" disabled=""/);
   const exact = markup({ ...value, preview: "观察指定窗口", input: { bundleId: "com.apple.TextEdit", pid: 42, windowId: 731 } });
   assert.match(exact, /已选定，编号在详情里/);
   assert.match(exact.slice(exact.indexOf("<summary>技术详情</summary>")), /windowId[^\d]+731/);
@@ -65,16 +65,16 @@ test("approval offers the conversation grant only when the backend offers one", 
   assert.match(offered, /允许并在本次对话内记住/);
   assert.match(offered, /本次对话内不再询问 read_file/);
   assert.match(offered, /拒绝不会被记住/);
-  assert.match(markup({ ...plain, preview: "", remember: { label: "x" } }), /class="allow ghost" disabled=""/);
+  assert.match(markup({ ...plain, preview: "", remember: { label: "x" } }), /class="btn-secondary" disabled=""/);
 });
 
 test("computer connection check has an approvable visible preview while an empty publication stays blocked", () => {
   const value = { ...approval("检查 CUA 连接\n只读取运行应用列表。Allow this call? [y/n]"), toolName: "computer_check", input: {} };
   const html = markup(value);
   assert.match(html, /检查 CUA 连接/);
-  assert.doesNotMatch(html, /class="allow" disabled=""/);
+  assert.doesNotMatch(html, /class="btn-primary" disabled=""/);
   assert.doesNotMatch(html, /目标信息不完整/);
-  assert.match(markup({ ...value, preview: "" }), /class="allow" disabled=""/);
+  assert.match(markup({ ...value, preview: "" }), /class="btn-primary" disabled=""/);
 });
 
 test("WorkTask save confirmation preserves literal user text and offers a save button", () => {
@@ -82,5 +82,5 @@ test("WorkTask save confirmation preserves literal user text and offers a save b
   const html = markup({ ...approval(preview), toolName: "work_task_create" });
   assert.match(html, /说明 \[y\/n\] 的含义/);
   assert.doesNotMatch(html, /允许保存这条尚未开始的任务？/);
-  assert.match(html, /<button class="allow">确认保存<\/button>/);
+  assert.match(html, /<button class="btn-primary">确认保存<\/button>/);
 });

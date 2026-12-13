@@ -32,7 +32,7 @@
 .settings-subscription, .settings-group, .settings-shortcuts, .settings-manage,
 .personal-layout .personal-settings :is(.card, .setting-block, .capability-list, .context-page, .memory-setup) {
   background: var(--surface); border: 0; border-radius: 20px; min-width: 0; max-width: none; margin: 0;
-  box-shadow: -4px 8px 28px #6868680a, 0 2px 8px #6464640f;
+  box-shadow: var(--shadow-card);
 }
 .personal-layout .personal-settings :is(.card, .setting-block, .context-page, .memory-setup) {
   display: flex; flex-direction: column; gap: 12px; padding: 18px 20px;
@@ -40,7 +40,7 @@
 .personal-layout .personal-settings .capability-list { padding: 2px 20px; }
 .personal-layout .personal-settings .capability-list > p { padding: 16px 0; }
 .personal-settings .setting-block > p { margin: 0; max-width: none; color: var(--muted); font-size: 13px; line-height: 1.6; }
-.personal-settings .setting-block > p.setting-status { color: var(--text); font-size: 13.5px; font-weight: 500; }
+.personal-settings .setting-block > p.setting-status { color: var(--text); font-size: 14px; font-weight: 500; }
 .personal-settings .setting-block > small { margin: 0; line-height: 1.6; }
 .personal-settings :is(.card-head, .setting-head) { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 15px; font-weight: 600; flex-wrap: wrap; min-width: 0; }
 .personal-settings :is(.card-head, .setting-head) > :first-child { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
@@ -110,14 +110,11 @@
 .personal-settings .setting-path-row select { flex: none; }
 .personal-settings .setting-form-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 
-/* 3-tier button hierarchy inside settings:
- * 1. Primary (.btn-primary / .allow / .settings-manage-button): solid brand charcoal pill, legible when disabled
- * 2. Secondary (default action button / .btn-secondary / legacy .ghost): soft-bordered capsule
- * 3. Danger (.btn-danger / .deny): subtle bordered/text capsule with soft red hover feedback */
+/* Unclassed settings buttons (including legacy .ghost) render as the shared secondary button; see controls.css. */
 .personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .settings-mode, .personal-entry-card, .capability-switch, .memory-row)) {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; max-width: 100%;
-  min-height: 32px; padding: 5px 14px; border-radius: 99px; border: 1px solid var(--line-strong);
-  background: #ffffff73; color: var(--text); font-size: 13px; font-weight: 500; line-height: 1.35;
+  min-height: 32px; padding: 5px 14px; border-radius: var(--radius-pill); border: 1px solid var(--line-strong);
+  background: var(--surface-soft); color: var(--text); font-size: 13px; font-weight: 500; line-height: 1.35;
   white-space: normal; overflow-wrap: anywhere; text-align: center; transition: background-color .15s, border-color .15s, color .15s, opacity .15s;
 }
 .personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .settings-mode, .personal-entry-card, .capability-switch, .memory-row)):where(:hover:not(:disabled)) {
@@ -125,21 +122,6 @@
 }
 .personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .settings-mode, .personal-entry-card, .capability-switch, .memory-row)):where(:disabled) {
   opacity: .5; cursor: not-allowed;
-}
-.personal-layout .personal-settings button:is(.btn-primary, .allow, .settings-manage-button) {
-  background: #393542; border-color: transparent; color: #fff; font-weight: 600;
-}
-.personal-layout .personal-settings button:is(.btn-primary, .allow, .settings-manage-button):hover:not(:disabled) {
-  background: #2b2733; border-color: transparent; color: #fff;
-}
-.personal-layout .personal-settings button:is(.btn-primary, .allow, .settings-manage-button):disabled {
-  background: #39354221; border-color: transparent; color: #39354285; opacity: 1;
-}
-.personal-layout .personal-settings button:is(.btn-danger, .deny) {
-  background: transparent; border-color: var(--line-strong); color: var(--muted);
-}
-.personal-layout .personal-settings button:is(.btn-danger, .deny):hover:not(:disabled) {
-  background: #a0444414; border-color: #a0444459; color: var(--red);
 }
 
 /* Action bars and capability switches. */
@@ -153,7 +135,7 @@
 .personal-settings .capability-row p { margin: 4px 0 0; }
 .personal-settings .capability-row small { margin-top: 4px; line-height: 1.6; }
 .personal-settings .capability-control { display: inline-flex; align-items: center; gap: 10px; flex: none; padding-top: 2px; }
-.personal-layout .personal-settings .capability-status { padding-top: 0; font-size: 12.5px; color: var(--muted); }
+.personal-layout .personal-settings .capability-status { padding-top: 0; font-size: 12px; color: var(--muted); }
 .personal-layout .personal-settings .capability-status.enabled { color: var(--text); font-weight: 600; }
 .personal-layout .personal-settings .capability-status.mcp-status-failed { color: var(--red); font-weight: 600; }
 .personal-settings .mcp-server-list { display: flex; flex-direction: column; min-width: 0; }
@@ -161,18 +143,18 @@
 .personal-settings .mcp-server-row:first-child { padding-top: 4px; }
 .personal-settings .mcp-server-row:last-child { padding-bottom: 4px; }
 .personal-settings .mcp-server-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; min-width: 0; }
-.personal-settings .mcp-server-id { font-size: 13.5px; font-weight: 600; color: var(--text); }
+.personal-settings .mcp-server-id { font-size: 14px; font-weight: 600; color: var(--text); }
 .personal-settings .mcp-server-tools { font-size: 13px; line-height: 1.65; color: var(--text); }
 .personal-settings .mcp-server-tools code { font-size: 12px; padding: 1px 6px; border-radius: 6px; background: var(--sunken); }
-.personal-settings .mcp-server-diagnostic { font-size: 12.5px; line-height: 1.55; }
+.personal-settings .mcp-server-diagnostic { font-size: 12px; line-height: 1.55; }
 .personal-layout .personal-settings button.capability-switch {
   position: relative; display: inline-flex; align-items: center; width: 42px; height: 24px; flex: none;
-  padding: 2px; border: 1px solid var(--line-strong); border-radius: 999px; background: #3935421f;
+  padding: 2px; border: 1px solid var(--line-strong); border-radius: var(--radius-pill); background: #3935421f;
   transition: background-color .16s ease, border-color .16s ease;
 }
-.personal-layout .personal-settings button.capability-switch.is-on { background: #393542; border-color: #393542; }
+.personal-layout .personal-settings button.capability-switch.is-on { background: var(--primary); border-color: var(--primary); }
 .personal-layout .personal-settings button.capability-switch:hover:not(:disabled) { border-color: var(--muted); }
-.personal-layout .personal-settings button.capability-switch.is-on:hover:not(:disabled) { background: #2b2733; border-color: #2b2733; }
+.personal-layout .personal-settings button.capability-switch.is-on:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
 .personal-layout .personal-settings button.capability-switch:disabled { opacity: .48; cursor: not-allowed; }
 .capability-switch-thumb {
   width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px #00000029;
@@ -182,7 +164,7 @@
 
 /* Disclosures, diagnostics, recipes, context, and memory rows inside settings. */
 .capability-technical { margin-top: 6px; min-width: 0; }
-.capability-technical summary { color: var(--muted); font-size: 12.5px; cursor: pointer; }
+.capability-technical summary { color: var(--muted); font-size: 12px; cursor: pointer; }
 .personal-settings details > summary { cursor: pointer; }
 .personal-settings details[open] > summary { margin-bottom: 10px; }
 .personal-settings details.card { gap: 0; }
@@ -220,32 +202,9 @@
 .personal-theme-dark .personal-settings select {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23bbb8d1' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2.5 4.5 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E");
 }
-.personal-theme-dark .personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .settings-mode, .personal-entry-card, .capability-switch, .memory-row)) {
-  background: #ffffff0f; border-color: var(--line-strong); color: var(--text);
-}
-.personal-theme-dark .personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .settings-mode, .personal-entry-card, .capability-switch, .memory-row)):where(:hover:not(:disabled)) {
-  background: #ffffff1c; border-color: var(--muted);
-}
-.personal-theme-dark .personal-layout .personal-settings button:is(.btn-primary, .allow, .settings-manage-button) {
-  background: #e7e5ec; border-color: transparent; color: #241f2b;
-}
-.personal-theme-dark .personal-layout .personal-settings button:is(.btn-primary, .allow, .settings-manage-button):hover:not(:disabled) {
-  background: #fff; border-color: transparent; color: #241f2b;
-}
-.personal-theme-dark .personal-layout .personal-settings button:is(.btn-primary, .allow, .settings-manage-button):disabled {
-  background: #ffffff24; border-color: transparent; color: #e7e5ec80; opacity: 1;
-}
-.personal-theme-dark .personal-layout .personal-settings button:is(.btn-danger, .deny) {
-  background: transparent; border-color: var(--line-strong); color: var(--muted);
-}
-.personal-theme-dark .personal-layout .personal-settings button:is(.btn-danger, .deny):hover:not(:disabled) {
-  background: #e07a7a1f; border-color: #e07a7a66; color: #f09898;
-}
 .personal-theme-dark .personal-layout .personal-settings .capability-status.mcp-status-failed { color: #f09898; }
 .personal-theme-dark .personal-layout .personal-settings button.capability-switch { background: #ffffff24; border-color: var(--line-strong); }
-.personal-theme-dark .personal-layout .personal-settings button.capability-switch.is-on { background: #e7e5ec; border-color: #e7e5ec; }
-.personal-theme-dark .personal-layout .personal-settings button.capability-switch.is-on:hover:not(:disabled) { background: #fff; border-color: #fff; }
-.personal-theme-dark .capability-switch.is-on .capability-switch-thumb { background: #241f2b; }
+.personal-theme-dark .capability-switch.is-on .capability-switch-thumb { background: var(--on-primary); }
 
 @media (max-width: 560px) {
   .settings-modes { grid-template-columns: 1fr; }

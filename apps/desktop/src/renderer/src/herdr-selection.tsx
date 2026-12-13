@@ -38,10 +38,10 @@ export function HerdrSelectionCard({ selection, onError }: {
         <dt>终端</dt><dd>{candidate.target.terminalId}</dd>
         <dt>目录</dt><dd>{candidate.target.authorizedDirectory}</dd>
       </dl></details>
-      <button type="button" className="allow" data-candidate-id={candidate.candidateId} disabled={deciding} onClick={() => void choose(candidate.candidateId)}>
+      <button type="button" className="btn-primary" data-candidate-id={candidate.candidateId} disabled={deciding} onClick={() => void choose(candidate.candidateId)}>
         {deciding ? "正在提交选择…" : "本轮使用"}
       </button>
     </div>)}</div>
-    <div className="actions"><button type="button" className="deny" disabled={deciding} onClick={() => void choose(null)}>取消选择</button></div>
+    <div className="actions"><button type="button" className="btn-secondary" disabled={deciding} onClick={() => void choose(null)}>取消选择</button></div>
   </section>;
 }

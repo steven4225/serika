@@ -77,11 +77,11 @@ export function ApprovalCard({ approval, deciding, onDecision }: {
       <details className="technical-id"><summary>详情</summary><p>工具 {TOOL_LABELS[approval.toolName] ?? "这次操作"}</p><code>{approval.toolName}</code><code>{approval.approvalId}</code></details>
       {approval.remember ? <p className="hint approval-remember">选“允许并记住”：{approval.remember.label}。只在本次对话内有效，切换对话或重启后失效，可用 /permissions 查看和清除；拒绝不会被记住。</p> : null}
       <div className="actions">
-        <button className="deny" disabled={deciding} onClick={() => onDecision("deny")}>{reminder ? "先不要" : "拒绝本次调用"}</button>
-        {approval.remember ? <button className="allow ghost" disabled={allowDisabled} onClick={() => onDecision("allow", true)}>
+        <button className="btn-secondary" disabled={deciding} onClick={() => onDecision("deny")}>{reminder ? "先不要" : "拒绝本次调用"}</button>
+        {approval.remember ? <button className="btn-secondary" disabled={allowDisabled} onClick={() => onDecision("allow", true)}>
           {deciding ? "正在提交确认…" : "允许并在本次对话内记住"}
         </button> : null}
-        <button className="allow" disabled={allowDisabled} onClick={() => onDecision("allow")}>
+        <button className="btn-primary" disabled={allowDisabled} onClick={() => onDecision("allow")}>
           {deciding ? "正在提交确认…" : computer?.allowLabel ?? reminder?.allowLabel ?? (approval.toolName === "work_task_create" ? "确认保存" : "允许本次调用")}
         </button>
       </div>

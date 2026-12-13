@@ -107,7 +107,7 @@ export function RecordsPanel({
       <div className="card-head">
         {selectedId ? <button className="ghost" onClick={onBack}>返回执行列表</button> : <span>执行记录</span>}
         <span className="hint">步骤、确认与工具回执 · 不自动重放</span>
-        <button className="ghost" onClick={onRefresh} disabled={records.status === "loading"}>
+        <button className="btn-secondary" onClick={onRefresh} disabled={records.status === "loading"}>
           刷新
         </button>
       </div>

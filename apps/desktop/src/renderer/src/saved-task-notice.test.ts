@@ -40,7 +40,7 @@ test("saved task banner reads latest persisted terminal detail without executing
   const markup = renderToStaticMarkup(React.createElement(SavedTaskNoticeView, { task: record!, onOpen() {}, onDismiss() {} }));
   assert.match(markup, /saved-task-notice-title">该喝水了，起来活动一下。</);
   assert.match(markup, /saved-task-notice-meta">提醒 · 执行结束 · 结束时间 <time datetime="2026-10-11T12:00:00Z">/i);
-  assert.match(markup, /class="allow">查看</);
+  assert.match(markup, /class="btn-primary">查看</);
   assert.match(markup, /收起定时结果提示，不标为已读/);
   assert.doesNotMatch(markup, /不是正文来源|已送达|已提醒|task-water|查看结果/);
 });
@@ -154,7 +154,7 @@ test("saved task banner keeps failure and interrupted titles and leaves long res
   assert.doesNotMatch(long, /task-water/);
   assert.match(long, /saved-task-notice-title">水{41}…</);
   assert.doesNotMatch(long, /水{42}/);
-  assert.match(long, /class="allow">查看</);
+  assert.match(long, /class="btn-primary">查看</);
 });
 
 test("saved task banner mounts once per workspace with one cleaned up read timer and leaves OS privacy intact", async () => {
