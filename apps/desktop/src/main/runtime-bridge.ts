@@ -360,6 +360,7 @@ export class RuntimeBridge {
 
   /** Trusted gateway clock, deliberately separate from renderer run options. */
   telegramAutonomyEnabled() { return this.#app.telegramAutonomyEnabled?.() === true; }
+  telegramAutonomyThreadBound() { return this.#app.moduleConfig?.telegramAutonomy?.threadId !== undefined; }
 
   async runFromChannel(text: string, options?: { receivedAt?: string; memoryConsolidation?: "exclude" }): Promise<RunResponse> {
     const receivedAt = options?.receivedAt;

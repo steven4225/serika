@@ -186,7 +186,7 @@ it('original gateway pairs trimmed command and host shutdown closes real proxy d
       const actual=createTelegramApi('123456:'+ 'X'.repeat(30),async()=>{networkCalls++;throw new Error('Network forbidden');},{proxyUrl:'http://127.0.0.1:9'});
       const api={...actual,identity:async()=>({id:100,username:'offline'}),webhook:async()=>({url:''}),
         updates:async(_offset,signal)=>new Promise(done=>{if(signal.aborted)done([]);else signal.addEventListener('abort',()=>done([]),{once:true});}),
-        send:async(chatId,text,_signal,format)=>{const messageId=transport.length+1;transport.push({direction:'outbound',chatId,text,format,messageId,status:'submitted'});return messageId;},close:async()=>{closeCalls++;await actual.close();}};
+        send:async(chatId,text,_signal,format)=>{const messageId=transport.length+1;transport.push({direction:'outbound',chatId,text,format,messageId,status:'submitted'});return messageId;},setCommands:async()=>{},close:async()=>{closeCalls++;await actual.close();}};
       let clock=Date.now();
       const gateway=new TelegramGateway(host,store,api,()=>clock);host.attachTelegram(gateway);await gateway.initialize();
       const input=new PassThrough(),readiness=[];

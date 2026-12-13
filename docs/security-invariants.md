@@ -10,7 +10,7 @@
 
 ## 2. 自主执行与 Telegram 信任隔离
 
-- **双通道严格隔离**：桌面端前台自主授权（`desktopAutonomy`）与 Telegram 私聊自主授权（`telegramAutonomy`，精确绑定工作区 + Bot + 用户 + 私聊 + `Thread`）互不继承；后台 worker、记忆整理、上下文压缩与定时 Skill 均不继承任何前台自主授权。
+- **双通道严格隔离**：桌面端前台自主授权（`desktopAutonomy`）与 Telegram 私聊自主授权（`telegramAutonomy`：新确认绑定工作区 + Bot + 用户 + 私聊，当前工作区内已登记 `Thread` 通用；存量携带单 `threadId` 的配置在用户于桌面重新确认前仅对该单条 `Thread` 生效）互不继承；后台 worker、记忆整理、上下文压缩与定时 Skill 均不继承任何前台自主授权。
 - **空闲变更与立即急停**：目录授权与自主开关仅允许在空闲态经配置锁与 revision CAS 原子落盘，仅对后续新 `Run` 生效；Telegram 私聊收到 `/stop` 或整条停止指令时立即取消所属 `Run` 并持久化暂停自主执行，须用户显式恢复后才重新生效。
 
 ## 3. Shell 沙箱边界

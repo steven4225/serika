@@ -19,6 +19,7 @@ export interface TelegramApi {
   updates(offset: number, signal: AbortSignal): Promise<TelegramUpdate[]>;
   send(chatId: number, text: string, signal: AbortSignal, format?: "HTML", keyboard?: TelegramKeyboard): Promise<number>;
   answerCallback(id: string, signal: AbortSignal): Promise<void>;
+  setCommands?(commands: readonly { command: string; description: string }[], signal: AbortSignal): Promise<void>;
   close?(): Promise<void>;
 }
 /** One request per call, no hidden retry. Never surface fetch errors containing token URLs. */
@@ -57,6 +58,7 @@ export function createTelegramApi(token: string, request: typeof fetch = fetch, 
     webhook: signal => call("getWebhookInfo", {}, signal),
     updates: (offset, signal) => call("getUpdates", { offset, timeout: 30, limit: 50, allowed_updates: ["message", "callback_query"] }, signal, 40_000),
     answerCallback: async (id, signal) => { await call("answerCallbackQuery", { callback_query_id: id }, signal); },
+    setCommands: async (commands, signal) => { await call("setMyCommands", { commands }, signal); },
     send: async (chatId, text, signal, format, keyboard) => {
       // New formatted parts are bounded before durable admission. Legacy plain sends retain their policy.
       if (format && (!text || text.length > 4096)) throw new TelegramApiError("INVALID_PART", "not_sent");
