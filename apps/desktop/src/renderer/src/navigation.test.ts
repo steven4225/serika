@@ -1,3 +1,6 @@
+// [Golden Test Example — 桌面前端纯状态决策]
+// 标准写法：将交互分支与展示映射抽为纯 TS 函数，直接构造领域状态断言输入输出与优先级边界；
+// 不启动 Electron，绝不读取 .tsx 源码字符串（前端异步派发幂等边界另见同目录 creation-operation.test.ts）。
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { bindTaskComposer, draftKey, completionLabel } from "./navigation.js";

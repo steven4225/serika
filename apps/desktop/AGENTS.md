@@ -13,4 +13,4 @@
 
 ## Product PR
 
-- 产品行为 PR 以仓库根目录 `AGENTS.md` 第 7 节为准。
+- 分支、门禁与 PR 验证规则统一以仓库根目录 [AGENTS.md](../../AGENTS.md) 为准。

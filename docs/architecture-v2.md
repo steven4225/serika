@@ -32,7 +32,7 @@ apps/cli ─────┼─> packages/assistant ─> packages/ai-sdk-adapter 
 - **工具副作用不变量（I1–I5）**：未知外部效果绝不伪装为普通失败、取消或超时；非幂等工具不自动重试，进入显式核对；审批先于执行持久化；只读工具并发严格限定在同时满足 `risk === "read"`、显式声明 `idempotent === true`、未标记 `serial === true`，且本次调用在 `onlyAutoApprove: true` 下自动获准的连续波次内（无挂起 steering、未被取代），并按原调用顺序提交回执、事件与 `afterToolCall`。
 - **回执与 verifier 真相**：完成判定依据宿主落盘回执与结单前必需产物复核，不以模型自述或派发返回冒充成功。
 - **v7 记忆语义**：仅用户原话（含严格校验的相邻确认式来源）可作事实来源；`uncertain` 原话保留；支持撤回与隐私排除；`user`/`project` 作用域隔离；记忆不授予任何工具权限。详见 `docs/context-memory-refactor-plan.md`。
-- **权限边界**：外部能力、目录授权、自主执行、Telegram 信任与 Computer Use 改动须先对照 `docs/legacy/agents-constraints-2026-10-20.md` 对应条目。
+- **权限边界**：外部能力、目录授权、自主执行、Telegram 信任与 Computer Use 改动须先对照 [安全、权限与副作用硬底线](security-invariants.md)。
 - **持久化兼容**：`jcs-sha256:v1` 稳定内容 hash 输出格式不变；数据格式变更采用一次性副本迁移并保留旧备份。
 
 ## 4. 演进路线与当前状态

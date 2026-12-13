@@ -84,7 +84,7 @@ RUNLOOM_MODEL=deepseek node --env-file=.env apps/cli/dist/index.js \
 
 ### A05：隔离小修复已通过，迁移能力未测
 
-配置启用 `modules.read-file` 与 `modules.shell`，不要把任务范围写成宿主已被操作系统限制。输入使用 [开发任务模板](development-task-template.md)。验证命令必须直接运行，不能在后面拼接 `echo`。
+配置启用 `modules.read-file` 与 `modules.shell`，不要把任务范围写成宿主已被操作系统限制。输入使用 [开发任务模板](legacy/development-task-template.md)。验证命令必须直接运行，不能在后面拼接 `echo`。
 
 2026-09-27 真实 DeepSeek TUI（`feat/development-task-loop` 脏工作树，commit `1ddc6a6`）在隔离合成仓库完成：读代码与测试 → `node --test test/sum.test.mjs` 得到工具 `exitCode: 1` → 只把 `src/sum.mjs` 的减法改成加法 → 同命令 `exitCode: 0` → `git status` 仅该文件未暂存。6 个模型步，未触达默认 8 步 / 120 秒执行预算。首次沙箱 DNS 失败和首次 `echo` 掩盖退出码的尝试不算通过；复验在新 Thread。报告见 `/private/tmp/runloom-stage2-a05-retest.kknrMm/A05/live-3/report.md`。
 
