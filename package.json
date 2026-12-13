@@ -16,7 +16,7 @@
     "clean": "tsc -b --clean",
     "typecheck": "tsc -b --pretty false && pnpm --filter @serika/desktop typecheck",
     "harness:check": "node scripts/harness-check.mjs",
-    "verify": "pnpm harness:check && pnpm typecheck",
+    "verify": "pnpm harness:check && node --test scripts/docs-integrity.test.mjs && pnpm typecheck",
     "test": "node scripts/test-home.mjs --home \"$SERIKA_TEST_HOME\" -- /bin/sh -c 'pnpm test:runtime && pnpm desktop:test'",
     "test:file": "node scripts/test-file.mjs",
     "test:prove": "node scripts/test-prove.mjs",

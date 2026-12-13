@@ -39,11 +39,57 @@ function countLines(text) {
 }
 
 function stripFencedBlocks(text) {
-  return text.replace(/^ {0,3}(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?^ {0,3}\1[ \t]*\r?$/gm, '');
+  return text.replace(/^[ \t]*(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?^[ \t]*\1[ \t]*\r?$/gm, '');
+}
+
+function scanInlineCodeSpans(unfencedText) {
+  const spans = [];
+  let plain = '';
+  let i = 0;
+  const len = unfencedText.length;
+
+  while (i < len) {
+    if (unfencedText.charCodeAt(i) !== 96) { // '`'
+      plain += unfencedText[i];
+      i += 1;
+      continue;
+    }
+    let tickCount = 0;
+    while (i + tickCount < len && unfencedText.charCodeAt(i + tickCount) === 96) {
+      tickCount += 1;
+    }
+    let search = i + tickCount;
+    let matchedClose = -1;
+    while (search < len) {
+      const nextTick = unfencedText.indexOf('`', search);
+      if (nextTick === -1) break;
+      let closeCount = 0;
+      while (nextTick + closeCount < len && unfencedText.charCodeAt(nextTick + closeCount) === 96) {
+        closeCount += 1;
+      }
+      if (closeCount === tickCount) {
+        matchedClose = nextTick;
+        break;
+      }
+      search = nextTick + closeCount;
+    }
+    if (matchedClose !== -1) {
+      spans.push(unfencedText.slice(i + tickCount, matchedClose));
+      i = matchedClose + tickCount;
+    } else {
+      plain += unfencedText.slice(i, i + tickCount);
+      i += tickCount;
+    }
+  }
+  return { plain, spans };
 }
 
 function stripFencedAndInlineCode(text) {
-  return stripFencedBlocks(text).replace(/`+[^`]*`+/g, '');
+  return scanInlineCodeSpans(stripFencedBlocks(text)).plain;
+}
+
+function isHiddenNonGithubPath(relPath) {
+  return relPath.split('/').some(seg => seg.startsWith('.') && seg !== '.github');
 }
 
 async function listMarkdownFiles(root) {
@@ -56,16 +102,22 @@ async function listMarkdownFiles(root) {
       );
       return out
         .split('\0')
-        .filter(p => p.endsWith('.md') && existsSync(resolve(root, p)) && statSync(resolve(root, p)).isFile());
+        .filter(
+          p =>
+            p.endsWith('.md') &&
+            !isHiddenNonGithubPath(p) &&
+            existsSync(resolve(root, p)) &&
+            statSync(resolve(root, p)).isFile(),
+        );
     } catch {
       // Fall back to directory walk below
     }
   }
   const found = [];
-  const skip = new Set(['.git', '.worktrees', 'node_modules', 'dist', 'out']);
+  const skip = new Set(['node_modules', 'dist', 'out']);
   async function walk(cur) {
     for (const entry of await readdir(cur, { withFileTypes: true })) {
-      if (skip.has(entry.name)) continue;
+      if (skip.has(entry.name) || (entry.name.startsWith('.') && entry.name !== '.github')) continue;
       const full = join(cur, entry.name);
       if (entry.isDirectory()) await walk(full);
       else if (entry.isFile() && entry.name.endsWith('.md')) {
@@ -170,10 +222,11 @@ export async function validateRepositoryDocs(root = REPO_ROOT) {
     const abs = resolve(root, rel);
     if (!existsSync(abs)) continue;
     const raw = await readFile(abs, 'utf8');
-    const unfenced = stripFencedBlocks(raw);
+    const { spans } = scanInlineCodeSpans(stripFencedBlocks(raw));
 
-    for (const m of unfenced.matchAll(/`([^`\n]+)`/g)) {
-      const span = m[1].trim();
+    for (const rawSpan of spans) {
+      if (rawSpan.includes('\n')) continue;
+      const span = rawSpan.trim();
 
       // Check inline repository file/dir paths in standing instruction docs (without globs or `..` range shorthand)
       if (
@@ -282,6 +335,45 @@ describe('repository documentation integrity & AGENTS.md budget', () => {
       assert.match(joined, /不存在的脚本命令 `pnpm --filter @serika\/desktop fake:smoke`/);
       assert.match(joined, /不得重新引用已封存的 64KB 历史旧约束/);
       assert.match(joined, /悬空引用/);
+    } finally {
+      await rm(fixture, { recursive: true, force: true });
+    }
+  });
+
+  test('ignores untracked hidden dot-directories (except .github) and handles multi-backtick spans & list-indented code fences', async () => {
+    const fixture = await mkdtemp(join(tmpdir(), 'serika-docs-edge-'));
+    try {
+      execFileSync('git', ['init', '-b', 'main'], { cwd: fixture, stdio: 'ignore' });
+      await mkdir(join(fixture, '.claude/commands'), { recursive: true });
+      await mkdir(join(fixture, '.worktrees'), { recursive: true });
+      await mkdir(join(fixture, '.github'), { recursive: true });
+      await writeFile(join(fixture, 'package.json'), JSON.stringify({ scripts: { verify: 'echo ok' } }));
+
+      // Untracked local agent/worktree scratch Markdown with placeholder links must be ignored
+      await writeFile(join(fixture, '.claude/commands/local.md'), 'See [placeholder](nonexistent-scratch.md)\n');
+      await writeFile(join(fixture, '.worktrees/notes.md'), 'See [draft](nonexistent-draft.md)\n');
+
+      // .github Markdown IS part of repo docs and must still be validated
+      await writeFile(join(fixture, '.github/CONTRIBUTING.md'), 'Broken [link](missing-from-github.md)\n');
+
+      // Multi-backtick inline code with single inner backtick + 4-space list-indented fenced block must not false-positive
+      await writeFile(
+        join(fixture, 'AGENTS.md'),
+        [
+          '# AGENTS',
+          '- 双反引号内嵌单反引号：`` ` `` 后面紧跟 `[not-a-link](fake-inline.md)` 以及 `pnpm verify`',
+          '10. 列表缩进四空格围栏示例：',
+          '',
+          '    ```md',
+          '    [example](fake-fenced.md)',
+          '    `pnpm fake:inside:fence`',
+          '    ```',
+        ].join('\n') + '\n',
+      );
+
+      const errors = await validateRepositoryDocs(fixture);
+      assert.equal(errors.length, 1, errors.join('\n'));
+      assert.match(errors[0], /\.github\/CONTRIBUTING\.md 存在失效本地链接 "missing-from-github\.md"/);
     } finally {
       await rm(fixture, { recursive: true, force: true });
     }

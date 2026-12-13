@@ -6,7 +6,7 @@
 ## 1. 验证命令路标
 
 - **单测秒级快跑**：`pnpm test:file <测试文件路径>`（自动创建并清理临时隔离 Home，支持 `packages/*/src/*.test.ts`、`apps/desktop/src/**/*.test.ts(x)` 与 `**/*.test.mjs`）。
-- **提交前必过门禁**：`pnpm verify`（静态反糊弄测试扫描 + 大文件行数水位锁 + 架构依赖检查 + 全仓 TypeScript `typecheck`）。
+- **提交前必过门禁**：`pnpm verify`（静态反糊弄测试扫描 + 大文件行数水位锁 + 架构依赖与文档死链检查 + 全仓 TypeScript `typecheck`）。
 - **改动业务代码验真**：`pnpm test:prove`（在临时隔离 worktree 中执行旧版回退与改动行代码变异，拦截测 Mock 或未锁住逻辑的假测试）。
 - **全量与重档验证**：常规改动跑 `pnpm verify`、受影响包 `pnpm build` 与定向单测；触碰数据迁移、权限放宽或未知副作用语义时先停下确认，并在副本演练后跑全量 `pnpm test` 及 `pnpm --filter @serika/desktop smoke`。本机常驻日用进程运行时可显式加 `SERIKA_B2_RECORD_CONCURRENT_HOME=1` 记录并发心跳，仍须保证 `violations === 0`。
 
