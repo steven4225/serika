@@ -14,13 +14,13 @@
 
 | 关口／项目 | 结果与证据 |
 | --- | --- |
-| 1. 真实 CLI 契约 | 已做。六种正文含普通、中文换行／引号、前导 `-`、精确 `--help`、类选项、Shell 字面量。旧 argv 退出 2；候选退出 1 `server_not_running`，证明解析接受。见 [cli-contract.json](evidence/issue191/cli-contract.json)。无效隔离目标未调用模型。 |
-| 2. 最小修复与定向测试 | 已做。修复前回归用例失败；修复后 typecheck 退出 0，herdr.test／herdr-control.test 共 6/6。见 [targeted-guards.json](evidence/issue191/targeted-guards.json)。 |
+| 1. 真实 CLI 契约 | 已做。六种正文含普通、中文换行／引号、前导 `-`、精确 `--help`、类选项、Shell 字面量。旧 argv 退出 2；候选退出 1 `server_not_running`，证明解析接受。见 cli-contract.json (`evidence/issue191/cli-contract.json`)。无效隔离目标未调用模型。 |
+| 2. 最小修复与定向测试 | 已做。修复前回归用例失败；修复后 typecheck 退出 0，herdr.test／herdr-control.test 共 6/6。见 targeted-guards.json (`evidence/issue191/targeted-guards.json`)。 |
 | 3a. 构建后 HerdrClient → 交互 Pi | 已做。新建隔离 HOME／session／Pi 1.4.0，正文以 `- ` 开始，含中文、换行及引号。Pi transcript 中原文相等、回复新标记、HerdrClient 回读该标记，prompt 恰好一次。 |
-| 3b. Serika 工具与一次审批 | 已做。真实 Controller／AgentLoop、Herdr 与 Pi，Serika 使用脚本模型。正文以 `--help` 开始。一个有效审批、一次 control、一次 read，Run completed，Pi 原文相等、回复与 Serika 回读标记相同。见 [live.json](evidence/issue191/live.json)。 |
+| 3b. Serika 工具与一次审批 | 已做。真实 Controller／AgentLoop、Herdr 与 Pi，Serika 使用脚本模型。正文以 `--help` 开始。一个有效审批、一次 control、一次 read，Run completed，Pi 原文相等、回复与 Serika 回读标记相同。见 live.json (`evidence/issue191/live.json`)。 |
 | 3. unknown／目标约束 | 已做。原有 unknown／取消／身份替换测试保留。本轮没有 TOOL_OUTCOME_UNKNOWN，没有重发或另启 Run；每案一次 prompt。隔离绑定已解除，空闲隔离 session 已停止删除。 |
-| 4. 相关与全套测试 | 已做。隔离 HOME：1862 通过、7 跳过、0 失败，退出 0。见 [verification.json](evidence/issue191/verification.json)。 |
-| 4. desktop smoke | 已做，8/8、退出 0。获准仅将旧版本断言及证据标签适配到既有 v7；真实 macOS Electron 44.4.5、原 preload／IPC、干净源码，保存／重启／撤回／日用路径拒写／旧配置拒绝全部通过。见 [收尾证据](evidence/electron-smoke/issue191-closeout.json) 及 [完整结果](evidence/electron-smoke/result.json)。初轮版本断言失败仍保留在 issue191 归档。 |
+| 4. 相关与全套测试 | 已做。隔离 HOME：1862 通过、7 跳过、0 失败，退出 0。见 verification.json (`evidence/issue191/verification.json`)。 |
+| 4. desktop smoke | 已做，8/8、退出 0。获准仅将旧版本断言及证据标签适配到既有 v7；真实 macOS Electron 44.4.5、原 preload／IPC、干净源码，保存／重启／撤回／日用路径拒写／旧配置拒绝全部通过。见 收尾证据 (`evidence/electron-smoke/issue191-closeout.json`) 及 完整结果 (`evidence/electron-smoke/result.json`)。初轮版本断言失败仍保留在 issue191 归档。 |
 | 人工入口／真实 Serika 模型 | 没做，本批仅授权 Serika 脚本模型宿主闭环。没有原生审批点击或真实 Serika 模型行为验收结论。 |
 
 实机标记分别为 `S191_ADAPTER_d0f957417a114f1797a20d069741c8c1` 和 `S191_HOST_d0f957417a114f1797a20d069741c8c1`。`dispatched:true / verified:false` 只作发送回执，完成依据是 transcript 新回复和明确工具回读。实机模型窗口为 32,768，未测日用大窗口或常驻进程。

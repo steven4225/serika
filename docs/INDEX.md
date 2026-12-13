@@ -52,6 +52,6 @@
 - 独立批次：[round1](v2-pilot/v2-round1.md)、[round2](v2-pilot/v2-round2.md)、[round3](v2-pilot/v2-round3.md)、[Todoist](v2-pilot/todoist.md)、[Computer Read](v2-pilot/computer-read.md)、[ZCode 清理](v2-pilot/zcode-cleanup.md)。
 - 旧设计与验收：[架构 v0](architecture-v0.md)、[旧开发约束](legacy/agents-constraints-2026-10-20.md)、[旧开发任务模板](legacy/development-task-template.md)、[早期模块决策](implementation-decisions.md)、[Memory v4 存储](memory-temporal-store.md)、[原生 Memory A＋B](memory-native-acceptance.md)、[早期长上下文验收](long-context-memory-acceptance.md)、[CM6 手动验收](v2-pilot/cm6-manual-test.md)、[Today.app 交互规格](today-app-interaction-spec.md)。
 
-## Evidence 只作证据查询
+## Evidence 历史证据已清退
 
-[docs/v2-pilot/evidence/](v2-pilot/evidence/) 保存各批次脚本生成的日志、清单、截图和结果。它不是日常文档导航，也不提供当前功能状态或新执行授权。先读对应报告，再按报告中的提交、脚本哈希和相对路径查询证据；目录原位保留。产品行为 PR 不再往这里追加证据，见 [AGENTS.md](../AGENTS.md)。
+`docs/v2-pilot/evidence/` 早先保存的批次运行日志、清单与截图已按 [AGENTS.md](../AGENTS.md) 仓库卫生规则从 Git 跟踪清退并加入 `.gitignore`；各批次验收摘要与哈希保留在对应 `docs/v2-pilot/*.md` 报告正文中。

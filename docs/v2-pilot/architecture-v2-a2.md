@@ -20,14 +20,14 @@
 | 两个 H 的 socket、身份、任务、频道状态隔离 | 已做。`isolates two homes sharing a project without aliases; changing project preserves Thread and disables the old grant` 检查两个 socket/identity 路径、实际 TaskStore/MemoryStore/TG store；`resident-transport.test.ts` 拒绝外来 H 握手。 |
 | 切项目不换 Thread，旧 grant 不静默扩大 | 已做。上述无别名用例实际重建 DesktopRuntime，保留用户历史/Thread/transcripts，旧自主 grant 未启用；TG 三项原授权测试保持断言。 |
 | 新实例不误连日用 resident，不自动注册/替换/启服务 | 已做。H 派生 socket/label；`runtime-ownership.test.ts`、`resident-service.test.ts`、`rss-worker-service.test.ts` 验证无隐式启用、可信参数精确匹配及拒绝替换；服务命令使用注入 runner，未注册真实 OS 服务。 |
-| 产品没有 W/.runloom 存储读写路径 | 已做。[source-search.json](evidence/architecture-v2-a2/source-search.json) 记录 290 个产品源码文件的检索。剩余命中分为 v1 归档虚拟成员 8 行、临时文件后缀/服务 label 5 行、renderer IPC 名 132 行；没有向 W/.runloom 读写存储的路径。测试/验收夹具另列排除规则。 |
+| 产品没有 W/.runloom 存储读写路径 | 已做。source-search.json (`evidence/architecture-v2-a2/source-search.json`) 记录 290 个产品源码文件的检索。剩余命中分为 v1 归档虚拟成员 8 行、临时文件后缀/服务 label 5 行、renderer IPC 名 132 行；没有向 W/.runloom 读写存储的路径。测试/验收夹具另列排除规则。 |
 | 死常量和过时基线清理 | 已做。上述检索中的目标旧常量引用为 0；`baseline-paths.test.ts` 两份基线更新为获批 H 布局。哈希基线、冻结检查器和冻结冒烟未改。 |
 
 Electron 冒烟为真实 Electron、原 preload/IPC、假模型，完成 8/8。它通过获批别名读取同一物理 H/data 文件；独立 H 隔离用例没有别名。32K 与大窗口离线回归包含在统一验证；未进行真实模型质量或系统级沙箱验收。Linux 留审核方独立复现。
 
 ## 3. 前后数字
 
-`git diff --numstat b555a01 6b82c9f` 可复算。[line-changes.json](evidence/architecture-v2-a2/line-changes.json) 含逐文件分类；文档和运行证据不计代码。
+`git diff --numstat b555a01 6b82c9f` 可复算。line-changes.json (`evidence/architecture-v2-a2/line-changes.json`) 含逐文件分类；文档和运行证据不计代码。
 
 | 类别 | 新增 | 删除 | 净值 | 文件数 |
 |---|---:|---:|---:|---:|
@@ -65,16 +65,16 @@ SERIKA_CM6_VERIFY_OUTPUT=/tmp/serika-a2-unified-6b82c9f \
 | `pnpm --filter @serika/desktop smoke` | 0 | 临时干净检出，8/8 |
 | `node examples/eval/cm-step6-offline-audit.mjs` | 0 | 离线审计 |
 
-- [统一报告](evidence/architecture-v2-a2/unified/docs/v2-pilot/evidence/cm-step6/verification.json) SHA-256：`12471fd854ec027a045db4c52975ac53598401c63cb74ef12929956937412d0b`。
-- [证据 hash 清单](evidence/architecture-v2-a2/final-checks.json) SHA-256：`ee3867bbb3670507fc5211a29071a3bc4e361c4c39cc67ed06db44a18447e553`。包含运行时随机编号、源码提交、命令及逐文件 hash。
-- [运行记录](evidence/architecture-v2-a2/runner.log)、[Electron 结果及截图](evidence/architecture-v2-a2/unified/docs/v2-pilot/evidence/electron-smoke/result.json)、[实际夹具别名](evidence/architecture-v2-a2/unified/docs/v2-pilot/evidence/electron-smoke/home-fixture.json)。
+- 统一报告 (`evidence/architecture-v2-a2/unified/docs/v2-pilot/evidence/cm-step6/verification.json`) SHA-256：`12471fd854ec027a045db4c52975ac53598401c63cb74ef12929956937412d0b`。
+- 证据 hash 清单 (`evidence/architecture-v2-a2/final-checks.json`) SHA-256：`ee3867bbb3670507fc5211a29071a3bc4e361c4c39cc67ed06db44a18447e553`。包含运行时随机编号、源码提交、命令及逐文件 hash。
+- 运行记录 (`evidence/architecture-v2-a2/runner.log`)、Electron 结果及截图 (`evidence/architecture-v2-a2/unified/docs/v2-pilot/evidence/electron-smoke/result.json`)、实际夹具别名 (`evidence/architecture-v2-a2/unified/docs/v2-pilot/evidence/electron-smoke/home-fixture.json`)。
 - 冒烟 SHA-256：`9a1d20f8297237fe313858188e4dce6744d9428f0e4e14b03f21d58b767b143f`；冻结检查器：`f45f10aa5f644fdc450d9e8ffef81d45d48f53f38d7455cca00c611b4e43c46a`。
 
 ## 5. 偏差与后续关口
 
-首轮统一验证 `8287c77` 退出 1：UTC runtime 为 1124/0/7，桌面为 621/3/0。三项失败来自 TG 存储 scope 与权限目录耦合。改 `autonomyBinding()` 从宿主当前项目取得权限目录，原断言复测 3/3 后重新跑完整统一验证。[失败原报告](evidence/architecture-v2-a2/prior-unified-failure.json) 保留，不作为通过证据。
+首轮统一验证 `8287c77` 退出 1：UTC runtime 为 1124/0/7，桌面为 621/3/0。三项失败来自 TG 存储 scope 与权限目录耦合。改 `autonomyBinding()` 从宿主当前项目取得权限目录，原断言复测 3/3 后重新跑完整统一验证。失败原报告 (`evidence/architecture-v2-a2/prior-unified-failure.json`) 保留，不作为通过证据。
 
-中间两次 worker 锁测试漏传 `--home`，误写默认 `~/.serika/data`，不符合全路径临时夹具约定。事后仅核对已知路径元数据和进程参数：[元数据记录](evidence/architecture-v2-a2/fixture-incident-metadata.json)。未读取其中内容，也未删除既存 `~/.serika` 或其新目录；没有本轮遗留 worker。原日用 worker 位于旧日用目录，未重启、停止或改动。此处不能写成“全轮测试都只触及临时目录”。所有 worker 子进程测试已显式传临时 H，最终统一验证使用该修复。
+中间两次 worker 锁测试漏传 `--home`，误写默认 `~/.serika/data`，不符合全路径临时夹具约定。事后仅核对已知路径元数据和进程参数：元数据记录 (`evidence/architecture-v2-a2/fixture-incident-metadata.json`)。未读取其中内容，也未删除既存 `~/.serika` 或其新目录；没有本轮遗留 worker。原日用 worker 位于旧日用目录，未重启、停止或改动。此处不能写成“全轮测试都只触及临时目录”。所有 worker 子进程测试已显式传临时 H，最终统一验证使用该修复。
 
 未改 main，未读取日用配置或数据，未调用真实模型，费用 $0；未注册服务或 TG 外发。实现遵循“迁完调用者即删旧 API”和“验证实际产物”：只保留 H 写入路径，使用实际 store、worker/headless 子进程和 Electron 检查。8 处目录层级推算保持待办。
 

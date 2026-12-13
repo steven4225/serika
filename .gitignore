@@ -11,3 +11,5 @@ electron.vite.config.[0-9]*.mjs
 
 # Personal eval inbox (may contain private data)
 evals/inbox/
+docs/v2-pilot/evidence/
+.worktrees/
