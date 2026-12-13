@@ -92,16 +92,12 @@ Oracle 不相信回复里的“完成”：检查实际产物、来源、待审�
 在你自己的本机终端运行（不要在聊天里发送 Key）：
 
 ```sh
-zsh examples/eval/Start-Reliability-Eval.command
-```
-
-脚本隐藏输入 Key，只导出到本次进程环境，退出后清除；固定请求 Command Code `deepseek/deepseek-v4.1-flash-fast`。它不读取旧终端、凭据文件、剪贴板或日用数据。缺 Key、错误模型配置会明确失败，不回退 mock。已有环境变量时也可直接运行：
-
-```sh
 SERIKA_EVAL_LIVE=1 RUNLOOM_MODEL=command-code \
 COMMAND_CODE_MODEL_ID=deepseek/deepseek-v4.1-flash-fast \
 pnpm eval:e2e --suite reliability --repeat 3
 ```
+
+固定请求 Command Code `deepseek/deepseek-v4.1-flash-fast`；不读取旧终端、凭据文件、剪贴板或日用数据。缺 Key、错误模型配置会明确失败，不回退 mock。
 
 | 组 | 场景 | 实际计划 |
 | --- | --- | --- |
@@ -124,7 +120,9 @@ Oracle 还检查：当前回执所称的待审有同一来源的真实候选；�
 ### 本轮：12 次记忆回归＋16 次日用体量压缩
 
 ```sh
-zsh examples/eval/Start-Daily-Level-Eval.command
+SERIKA_EVAL_LIVE=1 RUNLOOM_MODEL=command-code \
+COMMAND_CODE_MODEL_ID=deepseek/deepseek-v4.1-flash-fast \
+pnpm eval:e2e --suite daily-compaction --repeat 1
 ```
 
 固定 fast 模型、隐藏输入 Key。顺序执行 RM03／RM05／RM09／RM11 各 3 变体，再执行 RD01–RD08（日常）与 RL01–RL08（长任务）各一次，分别保留两个报告；即使记忆批失败，也继续执行原计划内的压缩批，不重试或删失败。
