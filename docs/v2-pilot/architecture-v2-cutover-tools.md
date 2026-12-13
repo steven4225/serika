@@ -6,7 +6,7 @@
 
 - `cm-step7-migrate.mjs` 以私密原审核 memory 的固定 SHA 为基线，按完整 ID 生成新增、修改、删除列表，包含前后完整条目和 metadata。清单在仓库外 0700 目录、0600 文件内；待裁决返回 2，不创建迁移输出。裁决文件只允许填写逐项 decision 和 metadataDecision，绑定原审核及当前源 SHA。保留原 14 行裁决及既定转换记录，增量结果另留摘要回执；错误、漏项、重分类、源变化均拒绝。CLI 改为命名参数并要求显式 `--home`，删除旧 positional 入口。
 - `home-import.mjs` 只有显式 `--cutover` 才允许精确默认 home；源仍受原禁止规则约束。目标不存在或为空且非 symlink 才允许，发布前复查原空目录身份再删除空目录并发布 staging。非空默认 home 一律拒绝，包括 replay/recover；隔离 H 原有显式恢复语义保持。
-- [手册](cutover-runbook.md) 改为导入 `~/.serika`，增加私密增量裁决及重跑步骤、动态核对条数，以及开发目录之外固定提交的独立 clone/构建/启动脚本和用户决定升级流程。独立入口日常无需 `--home`；不注册服务。完整 diff 见 [cutover-runbook.diff](evidence/architecture-v2-cutover-tools/cutover-runbook.diff)。
+- [手册](cutover-runbook.md) 改为导入 `~/.serika`，增加私密增量裁决及重跑步骤、动态核对条数，以及开发目录之外固定提交的独立 clone/构建/启动脚本和用户决定升级流程。独立入口日常无需 `--home`；不注册服务。完整 diff 见 cutover-runbook.diff (`evidence/architecture-v2-cutover-tools/cutover-runbook.diff`)。
 
 本轮使用 pstack 的领域建模、边界校验、幂等操作与实物验证原则：选择“不可变原裁决＋SHA 绑定增量”，避免整份重裁决覆盖旧结果；待裁决不创建业务输出；目标准入集中在 importer；用实际 CLI、临时 HOME、tar 和生产 JSONL/v6 reader 核对。没有新增产品执行路径。
 
@@ -20,8 +20,8 @@
 | `--cutover` 默认 home 准入 | 已做。`cutover CLI admits only absent or empty default home...` 在 6 个临时 HOME 中运行真实 CLI：absent/empty 成功，hidden/nonempty/file/symlink/dangling 拒绝；缺 flag、子目录和默认 home 作为源均拒绝；成功后再次导入也拒绝。源 manifest 不变 |
 | 恢复与迁移不变量 | 已做。原 8 个持久化中断边界及退出 73 的真实子进程仍通过；隔离 H 的显式 recover 和无写 replay、来源/Thread/quote 校验、transcript SHA、完整回滚保持 |
 | 手册三处 | 已做文档。默认 H 和逐项裁决命令更新；记忆及文档条数取本次结果，不再硬断言 6/3/3；无 transcript Thread 数和 ID 集合仍必查；固定提交独立发布及升级/回退步骤齐全。shell/内嵌 JS/生成脚本/带单引号路径共 16 项检查通过，生成器只在临时目录写脚本，未安装或启动发布程序 |
-| b0、冻结文件和 Docker | 已做。[audit.json](evidence/architecture-v2-cutover-tools/audit.json) 核对 b0、permission-decisions、冒烟及检查器与 bb409fc 字节相同；相对原 b0 仍只有 desktop/shell_exec，TG 行 538 bytes，SHA `52f3b1dc3ba35898bef93898b912f53d9521ce23915532e14a69c9c6c73f54d3`。Docker 未改 |
-| 统一验证一次 | 已做且退出 0，只运行一次。UTC 与 Asia/Shanghai 每档均 1765 通过、0 失败、7 既有跳过；eval 101/101，冻结真实 Electron 冒烟 8/8，离线审计通过。见 [verification.json](evidence/architecture-v2-cutover-tools/unified/cm-step6/verification.json) |
+| b0、冻结文件和 Docker | 已做。audit.json (`evidence/architecture-v2-cutover-tools/audit.json`) 核对 b0、permission-decisions、冒烟及检查器与 bb409fc 字节相同；相对原 b0 仍只有 desktop/shell_exec，TG 行 538 bytes，SHA `52f3b1dc3ba35898bef93898b912f53d9521ce23915532e14a69c9c6c73f54d3`。Docker 未改 |
+| 统一验证一次 | 已做且退出 0，只运行一次。UTC 与 Asia/Shanghai 每档均 1765 通过、0 失败、7 既有跳过；eval 101/101，冻结真实 Electron 冒烟 8/8，离线审计通过。见 verification.json (`evidence/architecture-v2-cutover-tools/unified/cm-step6/verification.json`) |
 
 证据类型为 macOS 上真实离线 CLI、单元测试，以及统一验证中的真实 Electron＋假模型脚本。未调真实模型、未开 TG 外发、未注册服务，费用 $0。本轮未对 Seatbelt 重新声称独立验收，其源码和权限快照保持 S05 已审核版本。
 
@@ -52,7 +52,7 @@
 | 证据凭据前缀扫描 | 初版 Python 断言 1；核实 10 个文件路径误报、加词边界后 0，无凭据命中 |
 | `SERIKA_CM6_VERIFY_OUTPUT=/private/tmp/serika-cutover-tools-work/unified node packages/assistant/scripts/cm-step6-verify.mjs --home /private/tmp/serika-cutover-tools-work/verify-H` | 0，两时区全套、eval、冻结冒烟和离线审计通过 |
 
-手册旧 SHA `88d6ef1d9a3f0d4bac22b7c99750b4372a36012accb4bce01008b2eb04141e32`；新 SHA `a0f0a3e3c836622ba47a8dc0a28438faaa2cb87daa2fd14ee80acb2a981f1156`。完整 diff、所有源码/日志/截图/结果 hash 见 [manifest.json](evidence/architecture-v2-cutover-tools/manifest.json)，manifest SHA 为 `6ead0def51329b61ef1778d2aaaf990fa27c869256935e67e71d275d0ea9fb55`。
+手册旧 SHA `88d6ef1d9a3f0d4bac22b7c99750b4372a36012accb4bce01008b2eb04141e32`；新 SHA `a0f0a3e3c836622ba47a8dc0a28438faaa2cb87daa2fd14ee80acb2a981f1156`。完整 diff、所有源码/日志/截图/结果 hash 见 manifest.json (`evidence/architecture-v2-cutover-tools/manifest.json`)，manifest SHA 为 `6ead0def51329b61ef1778d2aaaf990fa27c869256935e67e71d275d0ea9fb55`。
 
 ## 5. 偏差、出错与限制
 

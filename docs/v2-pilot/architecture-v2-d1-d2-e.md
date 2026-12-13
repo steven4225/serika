@@ -14,10 +14,10 @@
 |---|---|
 | 完整备份、演练、回滚三项核对 | 已做。导入器第一项测试及实际静态副本均核对文件清单、SHA、逻辑条数、权限模式、无多余文件；备份来自全源枚举，不把产品六-store 导出叫完整备份。符号链接只存链接值，不跟随读取 |
 | 默认预览、幂等、冲突和中断恢复 | 已做。4 项 importer 测试全部通过；覆盖 8 个持久化边界，以及真实子进程在发布后退出 73。普通重跑拒绝未完成状态，显式 `--recover` 才恢复；成功回执先写临时文件再 fsync/rename。同源重复导入无内容或 mtime 变化，源变化/目标冲突停止 |
-| 新隔离 H，只读已确认源 | 已做。最终目标为私密临时 `H-final`，不是日用 H。完整原副本清单前后相同，包含 v6-review 及原备份；源 memory SHA 与目标一致。首次演练 H 和最终 H 均保留，原副本未删除。见 [d2-final-checks.json](evidence/architecture-v2-d1-d2-e/d2-final-checks.json) |
+| 新隔离 H，只读已确认源 | 已做。最终目标为私密临时 `H-final`，不是日用 H。完整原副本清单前后相同，包含 v6-review 及原备份；源 memory SHA 与目标一致。首次演练 H 和最终 H 均保留，原副本未删除。见 d2-final-checks.json (`evidence/architecture-v2-d1-d2-e/d2-final-checks.json`) |
 | 三条偏好、三份项目文档暂在 user | 已做。6 条 entry、3 个 library document 均在导入回执中逐项记 `scope=user`、`暂时在 user`，保留 document 类型。当前仍是 v6，存储字段保持 workspace 原字节；c2 才升级格式和按用户提供路径归项目。本轮没有提前引入 v7 运行时 |
 | 类别、正文、ID、来源、Thread 和回执 | 已做。preference 3、document 3、note 0，library document 3；Memory 全文件字节相等，含来源、ID、进度与已有回执。41 个注册 Thread ID 保留；19 份 transcript / 1436 条提交消息及 41 份 execution-records / 138 个 Run 的原样复制项全部 SHA 一致。源有 22 个注册 Thread 无已提交 transcript，逐个记录在私密回执，不编造消息 |
-| 冷启动可读、不自动执行 | 已做。新进程用生产 Memory/JSONL reader 读全部已提交历史；桌面生产函数恢复 41 个注册 Thread、已保存的当前 Thread、13 份草稿。CLI `--home H-final --check` 退出 0；仅静态预检，不声明模型连通或 worker 存活。见 [desktop-cold-check.json](evidence/architecture-v2-d1-d2-e/desktop-cold-check.json) |
+| 冷启动可读、不自动执行 | 已做。新进程用生产 Memory/JSONL reader 读全部已提交历史；桌面生产函数恢复 41 个注册 Thread、已保存的当前 Thread、13 份草稿。CLI `--home H-final --check` 退出 0；仅静态预检，不声明模型连通或 worker 存活。见 desktop-cold-check.json (`evidence/architecture-v2-d1-d2-e/desktop-cold-check.json`) |
 | 未完成任务和旧运行状态 | 已做。复用既有 `restoreTaskDocument`：scheduled 取消，running 标 interrupted，周期安排暂停，清掉待重试/待通知意图；原历史保留在备份。RSS 不启用，运行锁/token/服务配置仅归档，execution 回执原样留给原核对流程。源无业务 work-tasks.json；非空 WorkTask 源未显式映射目录时拒绝导入，防止隐藏核对记录。checkpoint 留备份待 c1 项目映射 |
 | e 删除残留且不改写入语义 | 已做。`tui-module-config` 旧字段拒绝测试、`app.test` 自动整理开/关测试，以及现有记忆写入、uncertain、撤回、权限、crash 测试通过。无记忆审核模式运行入口；旧字段只由离线工具消费，内部项目 `workspaceRoot` 和持久 TG 数据字段不混改 |
 | b0 逐字节不变 | 已做，SHA `b988e469ca6c830690358de82db65b67a316e9c0256bfa993b3199f8c2e68670`。宿主工具与权限实际输出继续逐项比较；只剔除已退休的配置 mode 元数据，细节见 §5。原权限表亦未变 |
@@ -25,7 +25,7 @@
 
 ## 3. 前后数字
 
-相对 `a138c53`，按 Git numstat；当前 JSON 配置计产品，acceptance/eval/冒烟/统一验证脚本与 test runner 输入计测试。文档及证据不计代码，完整文件归类见 [line-changes.json](evidence/architecture-v2-d1-d2-e/line-changes.json)。
+相对 `a138c53`，按 Git numstat；当前 JSON 配置计产品，acceptance/eval/冒烟/统一验证脚本与 test runner 输入计测试。文档及证据不计代码，完整文件归类见 line-changes.json (`evidence/architecture-v2-d1-d2-e/line-changes.json`)。
 
 | 类别 | 增 | 删 | 净 |
 |---|---:|---:|---:|
@@ -46,7 +46,7 @@
 
 ## 4. 实际命令与退出码
 
-下面 `SOURCE` 只代表用户指定静态副本中的 v6-review，`H` 代表全新私密临时 H，`PLAN` 是受限私密清单。导入私密日志仅本机保留；[command-evidence.json](evidence/architecture-v2-d1-d2-e/command-evidence.json) 保存命令结果摘要与日志 SHA，公开 d2 证据不含用户正文、来源 Thread ID 或私密路径。
+下面 `SOURCE` 只代表用户指定静态副本中的 v6-review，`H` 代表全新私密临时 H，`PLAN` 是受限私密清单。导入私密日志仅本机保留；command-evidence.json (`evidence/architecture-v2-d1-d2-e/command-evidence.json`) 保存命令结果摘要与日志 SHA，公开 d2 证据不含用户正文、来源 Thread ID 或私密路径。
 
 | 命令 | 退出码 / 结果 |
 |---|---|
@@ -61,7 +61,7 @@
 | `SERIKA_CM6_VERIFY_OUTPUT=<checkout 外目录> node packages/assistant/scripts/cm-step6-verify.mjs` | **0**，typecheck、两时区全套、eval、Electron 冒烟、离线审计全部退出 0 |
 | `git diff --check` | 0 |
 
-统一验证绑定干净源码 `aefef90`；完整命令、退出码、日志 SHA 和源码 hash 见 [verification.json](evidence/architecture-v2-d1-d2-e/unified/verification.json)。`unified/live.json` 是离线审计读取已提交的旧实模证据后产生的投影，内含原日期/费用，不是本轮新调用；本轮以 verification.json 的 0 调用/$0 为准。所有产品子进程显式传临时 `--home`；编译器/Node 测试 runner 无 home 参数，进程内夹具显式指定数据路径。
+统一验证绑定干净源码 `aefef90`；完整命令、退出码、日志 SHA 和源码 hash 见 verification.json (`evidence/architecture-v2-d1-d2-e/unified/verification.json`)。`unified/live.json` 是离线审计读取已提交的旧实模证据后产生的投影，内含原日期/费用，不是本轮新调用；本轮以 verification.json 的 0 调用/$0 为准。所有产品子进程显式传临时 `--home`；编译器/Node 测试 runner 无 home 参数，进程内夹具显式指定数据路径。
 
 ### 获批的冻结输入变更
 
@@ -69,17 +69,17 @@
 
 | 脚本 / 提交 | 旧 SHA-256 | 新 SHA-256 / 完整 diff |
 |---|---|---|
-| 冒烟 / `03f1a7a` | `9a1d20f8297237fe313858188e4dce6744d9428f0e4e14b03f21d58b767b143f` | `03a3c7e6d174842edda61770f8f17b7480e6545ee52ffbda2f63a288d07a6c34`；[完整 diff](evidence/architecture-v2-d1-d2-e/smoke-input.diff) |
-| 检查器单行配置 / `1c3d326` | `f45f10aa5f644fdc450d9e8ffef81d45d48f53f38d7455cca00c611b4e43c46a` | `6a5572c3a0a37bb0979e2badcbc3cdbd16cda0849683c716f096a43815de1546`；[完整 diff](evidence/architecture-v2-d1-d2-e/checker-input.diff) |
+| 冒烟 / `03f1a7a` | `9a1d20f8297237fe313858188e4dce6744d9428f0e4e14b03f21d58b767b143f` | `03a3c7e6d174842edda61770f8f17b7480e6545ee52ffbda2f63a288d07a6c34`；完整 diff (`evidence/architecture-v2-d1-d2-e/smoke-input.diff`) |
+| 检查器单行配置 / `1c3d326` | `f45f10aa5f644fdc450d9e8ffef81d45d48f53f38d7455cca00c611b4e43c46a` | `6a5572c3a0a37bb0979e2badcbc3cdbd16cda0849683c716f096a43815de1546`；完整 diff (`evidence/architecture-v2-d1-d2-e/checker-input.diff`) |
 
 | 证据 | SHA-256 |
 |---|---|
-| [unified/verification.json](evidence/architecture-v2-d1-d2-e/unified/verification.json) | `8e8cbd5443e5d7841327f34c896b98dac220116c78fbfb1454c06535bf622049` |
-| [d2-final-checks.json](evidence/architecture-v2-d1-d2-e/d2-final-checks.json) | `5b6b3280f2d06e9c8faff0e09fdf73b42c49bf2abf5ac0d706e0112cec03c847` |
-| [desktop-cold-check.json](evidence/architecture-v2-d1-d2-e/desktop-cold-check.json) | `cce7d86c65438818317d9f53379aad5ebf08fe2d3a3a00e85236680eaf480253` |
-| [line-changes.json](evidence/architecture-v2-d1-d2-e/line-changes.json) | `fe412efa5223c621262637d0a0ab67865122ffde435cc04cbd7a9930806984c1` |
-| [command-evidence.json](evidence/architecture-v2-d1-d2-e/command-evidence.json) | `65e6dc8a65990779b7b382c318a038b032c6d56234b196757f8911cab4b75150` |
-| [final-checks.json](evidence/architecture-v2-d1-d2-e/final-checks.json) | `2c81e087175b49a0ff997580231d055ba4200d7b91a3f17efc9fb640a02e7778` |
+| unified/verification.json (`evidence/architecture-v2-d1-d2-e/unified/verification.json`) | `8e8cbd5443e5d7841327f34c896b98dac220116c78fbfb1454c06535bf622049` |
+| d2-final-checks.json (`evidence/architecture-v2-d1-d2-e/d2-final-checks.json`) | `5b6b3280f2d06e9c8faff0e09fdf73b42c49bf2abf5ac0d706e0112cec03c847` |
+| desktop-cold-check.json (`evidence/architecture-v2-d1-d2-e/desktop-cold-check.json`) | `cce7d86c65438818317d9f53379aad5ebf08fe2d3a3a00e85236680eaf480253` |
+| line-changes.json (`evidence/architecture-v2-d1-d2-e/line-changes.json`) | `fe412efa5223c621262637d0a0ab67865122ffde435cc04cbd7a9930806984c1` |
+| command-evidence.json (`evidence/architecture-v2-d1-d2-e/command-evidence.json`) | `65e6dc8a65990779b7b382c318a038b032c6d56234b196757f8911cab4b75150` |
+| final-checks.json (`evidence/architecture-v2-d1-d2-e/final-checks.json`) | `2c81e087175b49a0ff997580231d055ba4200d7b91a3f17efc9fb640a02e7778` |
 
 
 ## 5. 与计划不符的地方及理由

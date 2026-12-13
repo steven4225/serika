@@ -49,15 +49,15 @@
 ## 4. 实际命令与退出码
 
 - a2：`pnpm typecheck` → 0；worker 测试 12/0/0，连同 rss-digest 合跑 22/0/0。首次统一验证因 RSS 旧 parser 夹具未传 --home 而失败，补显式参数、保留原断言后重跑，退出 0。
-- b0：`pnpm build:runtime` → 0；首次录制对空 bootstrap 比较 → 1（产品未改）；第二次录制及五个权限相关文件 → 0，46/0/0。录制命令与 hash 见 [freeze.json](evidence/architecture-v2-b0/freeze.json)。
+- b0：`pnpm build:runtime` → 0；首次录制对空 bootstrap 比较 → 1（产品未改）；第二次录制及五个权限相关文件 → 0，46/0/0。录制命令与 hash 见 freeze.json (`evidence/architecture-v2-b0/freeze.json`)。
 - b1：`pnpm typecheck` → 0；七个受影响测试文件 → 0，144/0/0；无目录和 scheduled-skill 两文件 → 0，6/0/0。
 - 两阶段分别执行 `SERIKA_CM6_VERIFY_OUTPUT=<独立输出目录> node packages/assistant/scripts/cm-step6-verify.mjs` → **0**。内部依次 typecheck、UTC pnpm test、上海 pnpm test、pnpm eval:test、临时干净检出 pnpm --filter @serika/desktop smoke、offline audit，命令逐项退出码均 0。原始输出及 hash 见各 unified/verification.json；最终源码 `9680896894e31c9722c7b6126b924335ebf575f6` 全程干净。
 
 | 证据 | SHA-256 |
 |---|---|
-| a2 [verification.json](evidence/architecture-v2-a2-correction/unified/verification.json) | `72d1a5c4cde9c65304af4b52a2c88d5991d85e84f527936eec9dbe932f2eaedf` |
-| b0+b1 [verification.json](evidence/architecture-v2-b0-b1/unified/verification.json) | `f348b07b9f1c061d8526cb3832a41ff00e26c2728215dd3bcd32b290aafef6ce` |
-| [final-checks.json](evidence/architecture-v2-b0-b1/final-checks.json)，含逐文件/截图 hash 与行数 | `4707ffa4fd1531bd0a748bda9df55fd2eece6e028ded210c2cce18e0c1988e53` |
+| a2 verification.json (`evidence/architecture-v2-a2-correction/unified/verification.json`) | `72d1a5c4cde9c65304af4b52a2c88d5991d85e84f527936eec9dbe932f2eaedf` |
+| b0+b1 verification.json (`evidence/architecture-v2-b0-b1/unified/verification.json`) | `f348b07b9f1c061d8526cb3832a41ff00e26c2728215dd3bcd32b290aafef6ce` |
+| final-checks.json (`evidence/architecture-v2-b0-b1/final-checks.json`)，含逐文件/截图 hash 与行数 | `4707ffa4fd1531bd0a748bda9df55fd2eece6e028ded210c2cce18e0c1988e53` |
 | 新权限快照（两次 b0 与一次 b1 相同） | `b988e469ca6c830690358de82db65b67a316e9c0256bfa993b3199f8c2e68670` |
 | 原权限表（未改） | `08acd418d5d3831504b7393f72472c2910093a4b4b5d70394275f9847981bace` |
 | 冻结冒烟脚本（未改） | `9a1d20f8297237fe313858188e4dce6744d9428f0e4e14b03f21d58b767b143f` |

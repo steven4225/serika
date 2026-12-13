@@ -21,7 +21,7 @@
 
 用户指定 Serika 项目为 `/Users/a1-6/Code/agents/serika-v2`，personal 保持日用授权目录。项目选择不自动添加 serika-v2 授权。personal 按自己的 Git 根或明确文件夹识别。
 
-手册 §7 已合并配置 v2 与记忆 v7 升级：停止 → 完整备份 → 两项 dry-run → 配置 upgrade → 记忆 upgrade → 启动核对 → 失败时记忆 rollback → 配置 rollback。另注明需要访问 Serika 项目文件时，用户在设置里手动添加授权目录。见 [完整手册 diff](evidence/architecture-v2-c1c2/43d5102c-ef7a-4812-a1f3-6f38b05929a0/runbook.diff)。
+手册 §7 已合并配置 v2 与记忆 v7 升级：停止 → 完整备份 → 两项 dry-run → 配置 upgrade → 记忆 upgrade → 启动核对 → 失败时记忆 rollback → 配置 rollback。另注明需要访问 Serika 项目文件时，用户在设置里手动添加授权目录。见 完整手册 diff (`evidence/architecture-v2-c1c2/43d5102c-ef7a-4812-a1f3-6f38b05929a0/runbook.diff`)。
 
 ### 本窗复审两项修正，2026-10-25
 
@@ -48,7 +48,7 @@
 | c2 共享快照预算不增加 | 已做，保留现有偏好/其他条目两组各 4096 字节的共享上限；five-layer/context 测试和 32K、日用窗口 M1 离线脚本模型检查 |
 | c2 历史 snapshot/update/tool 结果不带入外项目上下文 | 已做，恢复快照校验 project；过滤 foreign memory-updates，移除模型视图中外项目或无归属旧 Memory 工具 parts；`unknown historical Memory tool output is omitted from project model views without mutating transcript`，原 transcript 不改 |
 | c2 完整备份、逐项 dry-run、显式 upgrade、SHA 回执 rollback | 已做，`memory-upgrade.test.mjs` 5 项，含未知项停住、锁/链接/漂移/损坏拒绝覆盖；一致日用副本演练通过 |
-| 权限快照 129 行无差异，冻结文件无改动 | 已做，22 个冻结文件逐字节一致，`frozenDiff` 与 `permissionSnapshotDiff` 均为空，无 C-01 待批准项，见 [audit.json](evidence/architecture-v2-c1c2/43d5102c-ef7a-4812-a1f3-6f38b05929a0/audit.json) |
+| 权限快照 129 行无差异，冻结文件无改动 | 已做，22 个冻结文件逐字节一致，`frozenDiff` 与 `permissionSnapshotDiff` 均为空，无 C-01 待批准项，见 audit.json (`evidence/architecture-v2-c1c2/43d5102c-ef7a-4812-a1f3-6f38b05929a0/audit.json`) |
 
 ### 日用副本逐条归属
 
@@ -72,7 +72,7 @@
 | serika-v2 | 7 | 3 | 3 | 3 | 3 |
 | 无项目 | 3 | 3 | 0 | 0 | 0 |
 
-主上下文显示现有文档索引，正文仍由 memory_read 按需读取。副本演练还检查三条偏好出现在两项目及无项目的真实 Runtime 主请求中，所有来源及除 scope 外条目字段完全相同。完整结果见 [rehearsal.json](evidence/architecture-v2-c1c2/ad8e06a3-2b61-4cf9-965a-6fac69776235/rehearsal.json)。
+主上下文显示现有文档索引，正文仍由 memory_read 按需读取。副本演练还检查三条偏好出现在两项目及无项目的真实 Runtime 主请求中，所有来源及除 scope 外条目字段完全相同。完整结果见 rehearsal.json (`evidence/architecture-v2-c1c2/ad8e06a3-2b61-4cf9-965a-6fac69776235/rehearsal.json`)。
 
 | 文件 | 升级前及回滚后 SHA-256 | 升级后 SHA-256 |
 | --- | --- | --- |
@@ -108,7 +108,7 @@ Node、脚本、data 和旧项目参数由宿主填好并做 Shell 转义；未�
 
 来源 Thread/消息、导入 requestHash 与进度 prefixHash 保持；未改 transcript、配置和授权。重绑工具仅备份和修改 memory.json/projects.json，完整备份指这两个被改文件的原字节，回执另记原权限。
 
-本轮 [合成数据原始演练](evidence/architecture-v2-c1c2/1367484c-4975-4b68-a16a-f980a44127f4/rebind-rehearsal.json) 与 [真实 Electron 结果/截图](evidence/architecture-v2-c1c2/d4c98d84-8195-4d44-9fcb-865ee747f48c/electron/result.json) 可复核上述路径。Electron 共 10 项通过，包含原 7 项和移动提示、重绑可见、回滚后可见 3 项；两文件回滚 SHA 均相同。
+本轮 合成数据原始演练 (`evidence/architecture-v2-c1c2/1367484c-4975-4b68-a16a-f980a44127f4/rebind-rehearsal.json`) 与 真实 Electron 结果/截图 (`evidence/architecture-v2-c1c2/d4c98d84-8195-4d44-9fcb-865ee747f48c/electron/result.json`) 可复核上述路径。Electron 共 10 项通过，包含原 7 项和移动提示、重绑可见、回滚后可见 3 项；两文件回滚 SHA 均相同。
 
 ## 3. 前后数字
 
@@ -175,7 +175,7 @@ c2 产品净 +72 低于预估，原因是绑定 store 后复用既有逻辑并�
 | `packages/assistant/src/testing.ts` | 1 |
 | `packages/assistant/src/transcript-maintenance.test.ts` | 1 |
 
-逐调用位置与第二参数见 [project-id-callers.json](evidence/architecture-v2-c1c2/1367484c-4975-4b68-a16a-f980a44127f4/project-id-callers.json)。按 AST 扫描含导入别名，省略参数 0。
+逐调用位置与第二参数见 project-id-callers.json (`evidence/architecture-v2-c1c2/1367484c-4975-4b68-a16a-f980a44127f4/project-id-callers.json`)。按 AST 扫描含导入别名，省略参数 0。
 
 ## 4. 实际命令与退出码
 
@@ -189,11 +189,11 @@ c2 产品净 +72 低于预估，原因是绑定 store 后复用既有逻辑并�
 | `pnpm eval:test` | 0，101/101 |
 | `node examples/eval/cm-step4.mjs`，不带 live 选项 | 0，M1 16/16，32,768 窗口/有效输入 26,624，以及日用 context 1,000,000/input 256,000 |
 | `SERIKA_CM6_EVIDENCE_DIR=/tmp/serika-c2-offline-audit node examples/eval/cm-step6-offline-audit.mjs` | 0，离线容量检查；保留其实际源码提交记录 |
-| c1 `pnpm --filter @serika/desktop smoke` | 0，原冻结协议 8/8，干净源码 c4aa37e，见 [原始 result](evidence/architecture-v2-c1c2/e64c463f-ce6b-4c51-8ef0-9e83aab4ba22/result.json) |
-| c2 `pnpm build` 后 `node apps/desktop/scripts/electron-scope-smoke.mjs` | 0，获批 v7 协议 7/7，干净源码 09096af，见 [原始 result](evidence/architecture-v2-c1c2/214f3533-9b5f-435a-a740-08e5c2c02c47/electron/result.json) |
+| c1 `pnpm --filter @serika/desktop smoke` | 0，原冻结协议 8/8，干净源码 c4aa37e，见 原始 result (`evidence/architecture-v2-c1c2/e64c463f-ce6b-4c51-8ef0-9e83aab4ba22/result.json`) |
+| c2 `pnpm build` 后 `node apps/desktop/scripts/electron-scope-smoke.mjs` | 0，获批 v7 协议 7/7，干净源码 09096af，见 原始 result (`evidence/architecture-v2-c1c2/214f3533-9b5f-435a-a740-08e5c2c02c47/electron/result.json`) |
 | `node packages/assistant/scripts/memory-scope-rehearsal.mjs <一致备份绝对路径> /tmp/serika-c2-final-rehearsal` | 0，升级→启动→回滚及 SHA/条目数/文档库核对通过 |
 
-完整命令日志的摘要、计数、原始日志 SHA 和外层 guard 记录见 [verification.json](evidence/architecture-v2-c1c2/b37f9bc2-bbf6-41d1-ba6b-9d5d24917b52/verification.json)。c1 全套实际为 runtime 1166 pass / 7 skip、desktop 659 pass、scripts 12 pass。离线 audit 在较早本地 c2 提交运行，保留原 sourceCommit，后续只修复新增冒烟脚本的取证。
+完整命令日志的摘要、计数、原始日志 SHA 和外层 guard 记录见 verification.json (`evidence/architecture-v2-c1c2/b37f9bc2-bbf6-41d1-ba6b-9d5d24917b52/verification.json`)。c1 全套实际为 runtime 1166 pass / 7 skip、desktop 659 pass、scripts 12 pass。离线 audit 在较早本地 c2 提交运行，保留原 sourceCommit，后续只修复新增冒烟脚本的取证。
 
 测试/eval/Electron 使用 `SERIKA_TEST_HOME=<新临时目录>` 和 `SERIKA_B2_RECORD_CONCURRENT_HOME=1`。外层 guard 违规均为 0，日用进程在验证期间自行产生的文件变化单独记录；guard 自测的预期失败只作用于隔离测试目录。
 
@@ -215,13 +215,13 @@ c2 Electron 重启 PID 60507→76457，重启前后 memory SHA 均为 `2135b5f5b
 
 全部在 macOS 和新临时 home 执行，真实模型调用 0、费用 0，未写真实日用目录，重绑只用合成测试数据。32K 与日用大窗口通过 M1 离线检查；真实 Electron 使用原 preload/IPC 和假模型执行项目记忆工具，移动/重绑增加在现有 v7 专用脚本中，旧冻结冒烟不改。
 
-外层 guard 违规均为 0。完整输出、退出码、SHA、22 个冻结文件逐字节比较及 129 行权限快照空 diff 见 [本轮 audit.json](evidence/architecture-v2-c1c2/1367484c-4975-4b68-a16a-f980a44127f4/audit.json)；无 C-01 待批准项。手册新增见 [runbook.diff](evidence/architecture-v2-c1c2/1367484c-4975-4b68-a16a-f980a44127f4/runbook.diff)。本轮 UI 提示文案只有文本变更，冻结布局快照不改；真实 Electron 截图保留用于检查可见错误与恢复。
+外层 guard 违规均为 0。完整输出、退出码、SHA、22 个冻结文件逐字节比较及 129 行权限快照空 diff 见 本轮 audit.json (`evidence/architecture-v2-c1c2/1367484c-4975-4b68-a16a-f980a44127f4/audit.json`)；无 C-01 待批准项。手册新增见 runbook.diff (`evidence/architecture-v2-c1c2/1367484c-4975-4b68-a16a-f980a44127f4/runbook.diff`)。本轮 UI 提示文案只有文本变更，冻结布局快照不改；真实 Electron 截图保留用于检查可见错误与恢复。
 
 ## 5. 与计划不符的地方及理由
 
 - 本窗用户于 2026-10-25 的本轮审核消息批准新增 v7 专用真实 Electron 冒烟，因为冻结脚本硬断言 memory version 6。批准口径以本条消息为准。保留原文件字节、原证据和 c1 原协议结果。冻结汇总入口还绑定旧分支及旧冒烟，本轮逐项执行 typecheck、两时区全套、eval、独立 v7 冒烟和离线审计；未运行 `pnpm verify:cm6`，未修改冻结入口。
 - 测试断言调整单独说明：所有当前 store version 6→7、隐式 workspace fixture→显式 user，project 文档 fixture 显式绑定项目；constructor 的注入边界移至第三参；旧版本拒绝测试由 v1–v5 扩至 v1–v6；直接 Runtime 来源请求添加宿主项目 metadata。旧值不符合已批准 v7 契约，原 CAS/来源/撤回/unknown 断言保留。
-- `memory-v6-store.test.ts` 删除并迁至 `memory-v7-store.test.ts`，原 replacement/withdrawal/source deletion/commit barrier/privacy/capacity 用例均迁移。新增跨项目及 v6 拒绝用例，没有为变绿删除或 skip 行为断言。完整测试改动见 [test-changes.diff](evidence/architecture-v2-c1c2/43d5102c-ef7a-4812-a1f3-6f38b05929a0/test-changes.diff)。
+- `memory-v6-store.test.ts` 删除并迁至 `memory-v7-store.test.ts`，原 replacement/withdrawal/source deletion/commit barrier/privacy/capacity 用例均迁移。新增跨项目及 v6 拒绝用例，没有为变绿删除或 skip 行为断言。完整测试改动见 test-changes.diff (`evidence/architecture-v2-c1c2/43d5102c-ef7a-4812-a1f3-6f38b05929a0/test-changes.diff`)。
 - `cm-step6-live.test.mjs` 中 `actual Controller archives the primary reply before a background summary failure is reported` 原先调用冻结 runChat 写 config v1，当前 Runtime 正确拒绝它。改为 config v2 的直接 Controller fixture，仍断言原回复先归档、backgroundCalls=1、usageCalls=2、后台失败和 passed=false；冻结 helper 不改。
 - 初轮验证暴露尚未迁移的 v6 fixture/缺 scope，以及 dist 中陈旧 v6 编译测试，已迁移调用方并清理陈旧生成物。并行 UTC 与 Shanghai/Electron 运行时，一条上下文隔离测试触发既有 15 秒 timeout/cancel；未放宽 timeout 或删除断言，最终串行 UTC 重跑结果见上。
 - 两轮 v7 冒烟的取证失败已修复：recentOutput 是累计历史，现按本次 user 消息之后取实际 memory_read 结果；配置 SHA 在启动补齐默认值后取基准。原隔离与授权断言保留，最终 7/7。失败原件保留本机私密目录。
@@ -235,4 +235,4 @@ c2 Electron 重启 PID 60507→76457，重启前后 memory SHA 均为 `2135b5f5b
 - pstack 的 Fix root causes 决定在注册边界修复，Migrate callers then delete legacy APIs 决定同时移除构造器与工厂默认值，Prove it works 决定用真实 CLI、store 和 Electron 走完整移动/重绑/回滚。只读 agent 核查后由主 agent 查看实际 diff；注释检查无新增解释性注释或 suppression。
 - 本轮继续停在审核口，不发版、不碰真实日用目录、不做 S2/S3。后续 v2-release-2 由用户另发指令，再做日用验证。
 
-- 首轮本次 Electron 冒烟通过 9 项，最后一次冷启动仍在恢复 WorkTask 时触发输入框的默认 5 秒等待失败。协议增加等待真实 info/listWorkTasks 的只读响应再检查输入框，保留原输入框可用断言和超时值，并记录 hostReadinessMilliseconds；未修改产品或任务恢复逻辑。失败原始结果与截图见 [首轮失败 SHA 清单](evidence/architecture-v2-c1c2/1367484c-4975-4b68-a16a-f980a44127f4/first-electron-failure-manifest.json)，保留其当次 sourceCommit 和结果字段。
+- 首轮本次 Electron 冒烟通过 9 项，最后一次冷启动仍在恢复 WorkTask 时触发输入框的默认 5 秒等待失败。协议增加等待真实 info/listWorkTasks 的只读响应再检查输入框，保留原输入框可用断言和超时值，并记录 hostReadinessMilliseconds；未修改产品或任务恢复逻辑。失败原始结果与截图见 首轮失败 SHA 清单 (`evidence/architecture-v2-c1c2/1367484c-4975-4b68-a16a-f980a44127f4/first-electron-failure-manifest.json`)，保留其当次 sourceCommit 和结果字段。
