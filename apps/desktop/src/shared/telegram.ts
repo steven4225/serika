@@ -1,4 +1,4 @@
-export interface TelegramAutonomySettingInput { enabled: boolean; expectedEnabled: boolean; expectedOwner: { userId: number; chatId: number; threadId: string } }
+export interface TelegramAutonomySettingInput { enabled: boolean; expectedEnabled: boolean; expectedOwner: { userId: number; chatId: number; threadId?: string } }
 
 /** Status only. Bot credentials never cross renderer or resident IPC. */
 export interface TelegramStatus {
@@ -7,9 +7,11 @@ export interface TelegramStatus {
   enabled: boolean;
   autonomyEnabled?: boolean;
   autonomyPaused?: boolean;
+  autonomyThreadBound?: boolean;
   connection: "disabled" | "connecting" | "online" | "failed";
   botUsername: string | null;
   owner: { userId: number; chatId: number; name: string; threadId: string } | null;
+  activeThread?: { threadId: string; title: string } | null;
   pairing: { code: string; expiresAt: string; proposed: { userId: number; chatId: number; name: string } | null } | null;
   lastError: string | null;
   awaitingReview: number;

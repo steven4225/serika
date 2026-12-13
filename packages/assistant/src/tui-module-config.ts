@@ -98,7 +98,7 @@ export interface ResolvedMcpServerConfig {
   timeoutMs: number;
 }
 
-export interface TelegramAutonomyGrant { directory: string; botId: number; userId: number; chatId: number; threadId: string }
+export interface TelegramAutonomyGrant { directory: string; botId: number; userId: number; chatId: number; threadId?: string | undefined }
 
 export interface ResolvedTuiModuleConfig {
   telegramAutonomy?: TelegramAutonomyGrant;
@@ -244,7 +244,7 @@ const tuiModuleConfigSchema = z
         terminal: z.object({ enabled: z.boolean(), target: herdrTargetSchema.optional() }).strict().optional(),
     })
     .strict(),
-    telegramAutonomy: z.object({ authorizedDirectory: nonEmptyString, botId: z.number().int().positive().safe(), userId: z.number().int().positive().safe(), chatId: z.number().int().positive().safe(), threadId: nonEmptyString }).strict().optional(),
+    telegramAutonomy: z.object({ authorizedDirectory: nonEmptyString, botId: z.number().int().positive().safe(), userId: z.number().int().positive().safe(), chatId: z.number().int().positive().safe(), threadId: nonEmptyString.optional() }).strict().optional(),
     desktopAutonomy: z.object({ authorizedDirectory: nonEmptyString }).strict().optional(),
     fileAuthorizations: z.array(fileAuthorizationSchema).optional(),
     contextCompaction: contextCompactionSchema.optional(),
@@ -701,7 +701,7 @@ async function resolveConfiguredMode(
     };
   }));
   return {
-    ...(config.telegramAutonomy?.authorizedDirectory === projectDirectory ? { telegramAutonomy: { directory: projectDirectory, botId: config.telegramAutonomy.botId, userId: config.telegramAutonomy.userId, chatId: config.telegramAutonomy.chatId, threadId: config.telegramAutonomy.threadId } } : {}),
+    ...(config.telegramAutonomy?.authorizedDirectory === projectDirectory ? { telegramAutonomy: { directory: projectDirectory, botId: config.telegramAutonomy.botId, userId: config.telegramAutonomy.userId, chatId: config.telegramAutonomy.chatId, ...(config.telegramAutonomy.threadId !== undefined ? { threadId: config.telegramAutonomy.threadId } : {}) } } : {}),
     ...(config.desktopAutonomy && config.desktopAutonomy.authorizedDirectory === projectDirectory
       ? { desktopAutonomy: { directory: projectDirectory } } : {}),
     configPath: absoluteConfigPath,

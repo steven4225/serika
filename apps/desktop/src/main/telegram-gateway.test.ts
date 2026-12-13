@@ -725,8 +725,8 @@ it("requires desktop binding; foreign, group, bot and duplicate deliveries canno
     assert.equal(f.store.snapshot().offset, 0);
     const desktopThread = f.host.info().threadId;
     await f.bind();
-    assert.equal(f.host.info().threadId, desktopThread, "binding registers a dedicated Thread without selecting it");
-    assert.notEqual(f.store.snapshot().owner!.threadId, desktopThread);
+    assert.equal(f.host.info().threadId, desktopThread, "binding aligns with the active workspace Thread");
+    assert.equal(f.store.snapshot().owner!.threadId, desktopThread);
     await f.gateway.receive(update(2, "foreign", 43));
     await f.gateway.receive(update(3, "group", 42, "group"));
     const bot = update(4, "bot"); bot.message!.from!.is_bot = true;
@@ -1105,10 +1105,12 @@ it("an explicit desktop observation unblocks the channel without rewriting an un
   const f = await fixture();
   try {
     await f.bind();
+    const boundThread = f.store.snapshot().owner!.threadId;
+    await f.host.createThread({ preserveDraft: true });
     await f.store.update(data => { data.inputs.push({ key: "42:2", updateId: 2, text: "uncertain start", state: "unknown", runId: null, taskId: null }); });
     await f.gateway.receive(update(3, "must wait for review")); assert.equal(f.calls(), 0);
     await assert.rejects(f.gateway.reviewInput({ key: "42:2", note: "核对未发现更改" }), /打开 Telegram/);
-    await f.host.selectThread(f.store.snapshot().owner!.threadId);
+    await f.host.selectThread(boundThread);
     await f.gateway.reviewInput({ key: "42:2", note: "用户核对：未发现预期的文件更改" });
     const reviewed = f.store.snapshot().inputs.find(x => x.key === "42:2")!;
     assert.equal(reviewed.state, "reviewed"); assert.equal(reviewed.runId, null); assert.match(reviewed.reviewReport!, /用户核对/);
@@ -1268,7 +1270,7 @@ it("independent TG authorization runs chat and WorkTasks through real file/Shell
     assert.equal(f.host.info().autonomy?.enabled, false);
     await assert.rejects(f.host.setTelegramAutonomyEnabled(setting(false, false)), /配置已变化/);
     const config = JSON.parse(await readFile(join(f.root, "config.json"), "utf8"));
-    assert.deepEqual(config.telegramAutonomy, { authorizedDirectory: f.workspace, botId: 100, userId: 42, chatId: 42, threadId: owner.threadId });
+    assert.deepEqual(config.telegramAutonomy, { authorizedDirectory: f.workspace, botId: 100, userId: 42, chatId: 42 });
     // Foreign users and group chats never reach a model or execute.
     const calls = f.calls(); await f.gateway.receive(update(4, "非法任务", 99)); await f.gateway.receive(update(5, "非法任务", 42, "group"));
     assert.equal(f.calls(), calls);

@@ -1,13 +1,10 @@
 import React from "react";
 import type { ThreadSummary } from "../../shared/ui-contract.js";
 import { formatRecordTime } from "../../shared/execution-records.js";
+import { recentThreads, threadTitle } from "../../shared/thread-list.js";
 import { Icon } from "./icons.js";
-import { visibleThreads, threadTitle } from "./thread-list-data.js";
 
-/** Input is the current workspace's registered list, never filesystem discovery. */
-export function recentThreads(threads: readonly ThreadSummary[], currentId: string, drafts?: ReadonlyMap<string, string>): ThreadSummary[] {
-  return visibleThreads(threads, currentId, drafts).slice(0, 5);
-}
+export { recentThreads };
 
 export function RecentThreads({ threads, currentId, loading, error, busy, onSelect, onAll, drafts }: {
   threads: readonly ThreadSummary[]; currentId: string; loading: boolean; error: string | null; busy: boolean;

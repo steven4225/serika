@@ -1119,7 +1119,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
           const key = taskTrust.noteRunStart({ threadId, ...(scope?.workTaskId ? { workTaskId: scope.workTaskId } : {}) });
           foregroundHerdr?.begin(request, key);
         }
-        const autonomous = entry === "desktop" ? desktopAutonomyEnabled : entry === "telegram" && moduleConfig?.telegramAutonomy?.threadId === threadId && telegramAutonomyEnabled();
+        const autonomous = entry === "desktop" ? desktopAutonomyEnabled : entry === "telegram" && (!moduleConfig?.telegramAutonomy?.threadId || moduleConfig.telegramAutonomy.threadId === threadId) && telegramAutonomyEnabled();
         currentRun.foreground = { entry, autonomous, ...(request ? { request: structuredClone(request) } : {}) };
         return autonomous;
       },

@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { TelegramStatus } from "../../shared/telegram.js";
+import { humanFacingTitle } from "../../shared/human-title.js";
 import type { AutomationOverview } from "@serika/assistant";
 
 export function telegramConnectionLabel(status: TelegramStatus | null) {
@@ -7,8 +8,14 @@ export function telegramConnectionLabel(status: TelegramStatus | null) {
     !status.enabled ? "Telegram 未开启" : status.connection === "online" ? "Telegram 已连接" : status.connection === "connecting" ? "正在连接 Telegram" : "Telegram 连接失败";
 }
 
-export function TelegramPanel({ busy }: { busy: boolean }) {
-  const [status, setStatus] = useState<TelegramStatus | null>(null);
+export function telegramOwnerSummary(status: TelegramStatus): string {
+  if (!status.owner) return "";
+  const title = status.activeThread ? humanFacingTitle(status.activeThread.title, "当前对话") : "";
+  return `已绑定：${status.owner.name}${title ? ` · 当前对话：${title}` : ""}`;
+}
+
+export function TelegramPanel({ busy, initialStatus = null }: { busy: boolean; initialStatus?: TelegramStatus | null }) {
+  const [status, setStatus] = useState<TelegramStatus | null>(initialStatus);
   const [error, setError] = useState("");
   const [working, setWorking] = useState(false);
   const [autonomyPreview, setAutonomyPreview] = useState(false);
@@ -48,20 +55,24 @@ export function TelegramPanel({ busy }: { busy: boolean }) {
     {status?.capacity?.blocked ? <p className="error" role="alert">容量已满，请处理待核对或明确发送失败的项后重新连接。</p> : null}
     {status?.available && !status.tokenConfigured ? <p className="hint">在常驻助手使用的外部环境文件中添加 <code>TELEGRAM_BOT_TOKEN</code>，重启服务后再连接；不要把 Token 发到对话里。</p> : null}
     <p className="hint">在手机私聊中交办事项（需保持 Mac 与常驻助手运行联网）。</p>
-    {status?.owner ? <div className="telegram-owner-row"><strong>已绑定：{status.owner.name}</strong><button type="button" className="btn-secondary" disabled={busy || working} onClick={() => void act(async () => { await window.runloom.selectThread(status.owner!.threadId); return window.runloom.telegramStatus!(); })}>打开 Telegram 对话</button></div> : null}
+    {status?.owner ? <div className="telegram-owner-row"><strong>{telegramOwnerSummary(status)}</strong><button type="button" className="btn-secondary" disabled={busy || working} onClick={() => void act(async () => { await window.runloom.selectThread(status.activeThread?.threadId ?? status.owner!.threadId); return window.runloom.telegramStatus!(); })}>打开 Telegram 对话</button></div> : null}
     {status?.owner && window.runloom.setTelegramAutonomyEnabled ? <div className="telegram-autonomy">
       <div className="setting-head">
         <strong>私聊自主执行 · {status.autonomyPaused ? "已暂停" : status.autonomyEnabled ? "已开启" : "未开启"}</strong>
-        <button type="button" className={status.autonomyEnabled ? "btn-danger" : "btn-secondary"} disabled={busy || working} onClick={() => status.autonomyEnabled
-          ? void act(() => window.runloom.setTelegramAutonomyEnabled!({ enabled: false, expectedEnabled: true, expectedOwner: { userId: status.owner!.userId, chatId: status.owner!.chatId, threadId: status.owner!.threadId } }))
-          : setAutonomyPreview(true)}>{status.autonomyEnabled ? "关闭私聊自主执行" : "开启私聊自主执行…"}</button>
+        <div className="actions">
+          {status.autonomyEnabled && status.autonomyThreadBound ? <button type="button" className="btn-secondary" disabled={busy || working} onClick={() => setAutonomyPreview(true)}>升级为切换对话通用…</button> : null}
+          <button type="button" className={status.autonomyEnabled ? "btn-danger" : "btn-secondary"} disabled={busy || working} onClick={() => status.autonomyEnabled
+            ? void act(() => window.runloom.setTelegramAutonomyEnabled!({ enabled: false, expectedEnabled: true, expectedOwner: { userId: status.owner!.userId, chatId: status.owner!.chatId } }))
+            : setAutonomyPreview(true)}>{status.autonomyEnabled ? "关闭私聊自主执行" : "开启私聊自主执行…"}</button>
+        </div>
       </div>
-      <p className="hint">允许绑定私聊在授权目录内连续执行操作，与桌面授权独立。</p>
-      {autonomyPreview ? <div className="memory-setup-preview"><strong>允许 {status.owner.name} 从当前绑定私聊自主执行？</strong>
-        <p>该私聊可连续读取和修改授权目录内的文件，Shell 复用桌面 Seatbelt，默认断网、不可用时拒绝执行。联网的本机 Shell、Computer 操作、通用本机 CLI 和 Herdr 发送在当前任务内各批准一次后沿用；授权目录或允许名单外会直接拒绝、不会执行。固定目标的 Herdr get/read/wait 按只读规则免逐条确认，每次核对终端身份。后台和定时任务不继承此授权。</p>
+      <p className="hint">允许绑定私聊在当前工作区下切换到的对话中，于授权目录内连续执行操作，与桌面授权独立。</p>
+      {status.autonomyThreadBound ? <p className="hint">{status.autonomyEnabled ? "当前旧授权仅限原单条对话；切换到其他对话不会沿用，请点击上方重新确认后即可跨对话通用。" : "当前旧授权仅限原单条对话；重新开启并确认后，在当前工作区切换对话即可通用。"}</p> : null}
+      {autonomyPreview ? <div className="memory-setup-preview"><strong>允许 {status.owner.name} 从当前绑定私聊在工作区切换对话时自主执行？</strong>
+        <p>该私聊在当前工作区下切换到的对话内，可连续读取和修改授权目录内的文件，Shell 复用桌面 Seatbelt，默认断网、不可用时拒绝执行。联网的本机 Shell、Computer 操作、通用本机 CLI 和 Herdr 发送在当前任务内各批准一次后沿用；授权目录或允许名单外会直接拒绝、不会执行。固定目标的 Herdr get/read/wait 按只读规则免逐条确认，每次核对终端身份。后台和定时任务不继承此授权。</p>
         <p className="hint">更改在新执行中生效。“停止”会取消当前执行并暂停免确认；手机发送“恢复自主执行”或在此重新授权可恢复。</p>
         <div className="actions">
-          <button type="button" className="btn-primary" disabled={busy || working} onClick={() => void act(async () => { const next = await window.runloom.setTelegramAutonomyEnabled!({ enabled: true, expectedEnabled: false, expectedOwner: { userId: status.owner!.userId, chatId: status.owner!.chatId, threadId: status.owner!.threadId } }); setAutonomyPreview(false); return next; })}>确认授权当前私聊</button>
+          <button type="button" className="btn-primary" disabled={busy || working} onClick={() => void act(async () => { const next = await window.runloom.setTelegramAutonomyEnabled!({ enabled: true, expectedEnabled: status.autonomyEnabled === true, expectedOwner: { userId: status.owner!.userId, chatId: status.owner!.chatId } }); setAutonomyPreview(false); return next; })}>确认授权当前私聊</button>
           <button type="button" className="btn-secondary" onClick={() => setAutonomyPreview(false)}>取消</button>
         </div>
       </div> : null}
@@ -69,7 +80,7 @@ export function TelegramPanel({ busy }: { busy: boolean }) {
     <details className="capability-technical"><summary>连接诊断</summary>
       {status?.owner ? <p className="hint">账号 {status.owner.userId} · 私聊 {status.owner.chatId}</p> : null}
       {status?.capacity ? <p className="hint">活动入站 {status.capacity.inputs}/{status.capacity.inputLimit} · 活动投递 {status.capacity.deliveries}/{status.capacity.deliveryLimit}。已结束记录保留归档去重标记。</p> : null}
-      <p className="hint">共享当前工作区记忆，使用独立对话。普通聊天忙时拒绝，不排队；确认、拒绝和停止优先处理。文件和命令是否逐次确认，取决于私聊独立授权；其他工具沿用原权限。</p>
+      <p className="hint">共享当前工作区记忆，与桌面共用当前活跃对话。普通聊天忙时拒绝，不排队；确认、拒绝和停止优先处理。文件和命令是否逐次确认，取决于私聊独立授权；其他工具沿用原权限。</p>
     </details>
     {status?.pairing ? <div className="memory-setup-preview"><strong>在机器人私聊发送：<code>/start {status.pairing.code}</code></strong><p className="hint">有效至 {new Date(status.pairing.expiresAt).toLocaleTimeString()}。发送后点击刷新，再核对账号。</p>
       {status.pairing.proposed ? <><p>待绑定：{status.pairing.proposed.name} · 账号 {status.pairing.proposed.userId} · 私聊 {status.pairing.proposed.chatId}</p><div className="actions"><button type="button" className="btn-primary" disabled={busy || working} onClick={() => void act(() => window.runloom.confirmTelegramPairing!(status.pairing!.code))}>确认这是我的账号并绑定</button></div></> : null}
