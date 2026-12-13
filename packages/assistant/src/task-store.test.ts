@@ -1358,4 +1358,41 @@ describe("WorkspaceTaskStore", () => {
     await assert.rejects(blocked, (error: unknown) => error === "lock_wait_cancelled");
     await holder.release();
   });
+
+  it("upgrades legacy v1 tasks + work-tasks to v5, supports rollback, and preserves review locks", async () => {
+    const { upgradeTaskCopy, rollbackTaskCopy } = await import("./task-store-upgrade.js");
+    const { createWorkTaskStore } = await import("./work-task-store.js");
+    const root = await workspace();
+    const baseArr = { id: "reminder", prompt: "复核", runAt: "2026-11-01T01:00:00.000Z", status: "scheduled",
+      createdAt: "2026-10-31T01:00:00.000Z", startedAt: null, finishedAt: null, threadId: null, runId: null, resultText: null, error: null };
+    const mkWork = (status: string) => ({
+      id: `work-${status}`, revision: 2, threadId: "thread-1", goal: "修复 slug", constraints: [],
+      acceptance: [{ id: "human", description: "ok", method: "human", verification: { kind: "human" }, required: true,
+        status: status === "completed" ? "passed" : "not_run", evidenceRefs: status === "completed" ? ["h1"] : [], note: null }],
+      status, runIds: status === "ready" ? [] : ["run-1"],
+      delivery: status === "awaiting_acceptance" || status === "completed"
+        ? { summary: "done", artifactRefs: [], evidence: status === "completed" ? [{ id: "h1", kind: "human", criterionId: "human", acceptedAt: "2026-10-31T02:00:00.000Z" }] : [], unresolved: [] }
+        : null,
+      reconciliations: [], createdAt: "2026-10-31T01:00:00.000Z", updatedAt: "2026-10-31T01:05:00.000Z",
+    });
+    await writeFile(join(root, "tasks.json"), `${JSON.stringify({ version: 1, tasks: [baseArr, { ...baseArr, id: "failed-job", status: "failed", startedAt: "2026-10-31T01:01:00.000Z", finishedAt: "2026-10-31T01:02:00.000Z", threadId: "tf", runId: "rf", error: { code: "MODEL_FAILED", message: "u" } }] })}\n`);
+    await writeFile(join(root, "work-tasks.json"), `${JSON.stringify({ version: 1, tasks: ["ready", "needs_review", "awaiting_acceptance", "paused", "completed", "cancelled"].map(mkWork) })}\n`);
+    const beforeTasks = await readFile(join(root, "tasks.json")), beforeWork = await readFile(join(root, "work-tasks.json"));
+    const preview = await upgradeTaskCopy({ dataDirectory: root, dryRun: true });
+    assert.equal(preview.blocked, false);
+    assert.equal(preview.counts.arrangements, 2);
+    assert.equal(preview.counts.workTasks, 6);
+    assert.deepEqual(await readFile(join(root, "tasks.json")), beforeTasks);
+    assert.equal((await upgradeTaskCopy({ dataDirectory: root })).blocked, false);
+    await rollbackTaskCopy({ dataDirectory: root });
+    assert.deepEqual(await readFile(join(root, "tasks.json")), beforeTasks);
+    assert.deepEqual(await readFile(join(root, "work-tasks.json")), beforeWork);
+
+    assert.equal((await upgradeTaskCopy({ dataDirectory: root })).blocked, false);
+    const store = createTaskStore(join(root, "tasks.json"), { now: () => Date.parse("2026-11-02T00:00:00.000Z") });
+    const claimed = await store.claimNextDue();
+    assert.equal(claimed.ok && claimed.value?.id, "reminder");
+    const workStore = createWorkTaskStore(store, { workspace: root });
+    assert.equal((await workStore.beginRun("work-needs_review", { expectedRevision: 2, runId: "next" })).ok, false);
+  });
 });
