@@ -181,8 +181,12 @@ describe("tasks page", () => {
     assert.match(detail, /确认取消/);
     assert.doesNotMatch(detail, /task-group/);
     const list = page({ segment: "scheduled", reminders: view.rows, remindersError: message });
-    assert.match(list, /取消结果未确认/);
-    assert.match(list, /读取失败不代表没有提醒/);
+    assert.match(list, /<p class="task-warning" role="alert">取消结果未确认，请刷新核对；不会自动重试。<\/p>/);
+    // A cancel failure is not a read failure, and the warning is never double-punctuated.
+    assert.doesNotMatch(list, /读取失败不代表没有提醒|。。/);
+    const readFailure = page({ segment: "scheduled", reminders: [], remindersError: "提醒读取失败，不代表没有提醒。" });
+    assert.match(readFailure, /<p class="task-warning" role="alert">提醒读取失败，不代表没有提醒。<\/p>/);
+    assert.doesNotMatch(readFailure, /。。/);
   });
 
   it("opens non-reminder schedules in 定时任务 instead of hiding them behind 设置", () => {

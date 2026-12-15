@@ -9,6 +9,6 @@ export function MemoryPanel(props: { libraryAvailable?: boolean; onManage?: () =
     {!props.managementOnly ? <MemoryExtractionFailureHistory enabled={props.memory.enabled} refreshToken={props.refreshToken} busy={!props.controllerIdle} /> : null}
     {props.managementOnly ? <FormalMemories enabled={props.memory.enabled} controllerIdle={props.controllerIdle} refreshToken={props.refreshToken} managementOnly />
       : props.libraryAvailable ? <MemoryLibraryPanel enabled={props.memory.enabled} controllerIdle={props.controllerIdle} refreshToken={props.refreshToken} onManage={props.onManage} />
-      : <p role="status">当前助手宿主需要更新后才能使用记忆文件夹。</p>}
+      : <p role="status">需要更新 Serika 后才能使用记忆文件夹。</p>}
   </div>;
 }

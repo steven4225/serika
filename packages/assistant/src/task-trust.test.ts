@@ -42,9 +42,9 @@ describe("task trust", () => {
   it("names a user wait separately from a model timeout label", () => {
     assert.equal(userWaitLabel({ herdr: true, toolName: "terminal_exec" }), "在等你：选 Pi 目标");
     assert.equal(browserUserWaitLabel({ herdr: true, toolName: "terminal_exec" }), "在等你：选 Pi 目标");
-    assert.equal(userWaitLabel({ toolName: "terminal_exec" }), "在等你：批 主机命令");
-    assert.equal(browserUserWaitLabel({ toolName: "terminal_exec" }), "在等你：批 主机命令");
-    assert.equal(userWaitLabel({ toolName: "write_file" }), "在等你：批 写入文件");
+    assert.equal(userWaitLabel({ toolName: "terminal_exec" }), "等你确认：主机命令");
+    assert.equal(browserUserWaitLabel({ toolName: "terminal_exec" }), "等你确认：主机命令");
+    assert.equal(userWaitLabel({ toolName: "write_file" }), "等你确认：写入文件");
     assert.equal(userWaitLabel({}), null);
     assert.equal(browserUserWaitLabel({}), null);
   });

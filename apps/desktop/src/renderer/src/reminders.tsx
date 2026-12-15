@@ -19,7 +19,7 @@ export function ReminderHome({ rows, other, truncated, loading, error, pendingCa
     <div className="card-head"><span>我的提醒</span></div>
     <p className="hint">已经设好的提醒在这里。到点后的结果在下面，不用再进设置。</p>
     {loading ? <p role="status">正在读取提醒…</p> : null}
-    {error ? <p className="error" role="alert">{error}。读取失败不代表没有提醒。</p> : null}
+    {error ? <p className="error" role="alert">{error}</p> : null}
     {!loading && !error && rows.length === 0 ? <p>还没有提醒。在对话里直接说，例如「每天 9:00 提醒我喝水」。</p> : null}
     {rows.map(row => <div className="capability-row" key={`${row.kind}:${row.id}`}>
       <div>
@@ -70,7 +70,7 @@ export function RemindersPanel({ enabled, busy, identity, refreshSequence }: {
       if (!result.ok) {
         setRows([]);
         setOther(0);
-        setError(`${result.error.code}: ${result.error.message}`);
+        setError(`提醒读取失败，不代表没有提醒：${result.error.message}`);
         return;
       }
       const view = reminderRows(result.value, reminderClock());
@@ -120,7 +120,7 @@ export function RemindersPanel({ enabled, busy, identity, refreshSequence }: {
     try {
       const result = await window.runloom.changeAutomationSchedule(action);
       if (captured !== context.current) return;
-      if (!result.ok) setError(`${result.error.code}: ${result.error.message}`);
+      if (!result.ok) setError(`取消没有完成：${result.error.message}`);
       else { setPendingCancel(null); await reload(); }
     } catch {
       if (captured === context.current) setError("取消结果未确认，请刷新核对；不会自动重试。");

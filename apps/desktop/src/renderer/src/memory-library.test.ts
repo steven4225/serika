@@ -15,7 +15,7 @@ it("shows saved custom folders with actual active document counts, including unf
 });
 it("requires a host that supports real memory documents", () => {
   const html = renderToStaticMarkup(createElement(MemoryPanel, { memory: { enabled: true, autoConsolidate: true }, temporaryThread: false, controllerIdle: true, refreshToken: 0 }));
-  assert.match(html, /宿主需要更新/); assert.doesNotMatch(html, /新建文件夹|memory-category-card/);
+  assert.match(html, /需要更新 Serika/); assert.doesNotMatch(html, /新建文件夹|memory-category-card/);
 });
 it("imports exact UTF-8 Markdown and rejects oversized, binary and invalid UTF-8 files", async () => {
   const file = (name: string, bytes: Uint8Array) => ({ name, size: bytes.byteLength, arrayBuffer: async () => bytes.buffer } as File);

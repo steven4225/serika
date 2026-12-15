@@ -103,7 +103,7 @@ function ScheduledTaskList(props: TasksPageProps & { now: Date; clock: ReturnTyp
   const empty = !props.remindersLoading && !props.remindersError && props.reminders.length === 0;
   return <>
     {props.remindersLoading ? <p className="task-note" role="status">正在读取定时任务…</p> : null}
-    {props.remindersError ? <p className="task-warning" role="alert">{props.remindersError}。读取失败不代表没有提醒。</p> : null}
+    {props.remindersError ? <p className="task-warning" role="alert">{props.remindersError}</p> : null}
     {groups.map(group => <section className="task-group" key={group.bucket} aria-label={group.bucket}>
       <h2>{group.bucket}</h2>
       {group.items.map(item => <button type="button" className="task-row" key={`${item.kind}:${item.id}`} disabled={props.cancelling === true} onClick={() => props.onOpenReminder(item.id)}><span>{item.title}</span><small>{scheduleRowMeta(item)}</small></button>)}
