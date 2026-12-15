@@ -2,25 +2,24 @@ import React, { useEffect, useRef, useState, type ReactNode } from "react";
 import type { ContextBudgetConfig } from "@serika/assistant";
 import type { AppInfo } from "../../../shared/ui-contract.js";
 import type { ResidentServiceState } from "../../../shared/resident-service.js";
-import { PageHeader } from "./page-header.js";
+import { PageHeader, type PageBack } from "./page-header.js";
 import { NavigationRows, RowGroup } from "./settings-rows.js";
 import { BuildIdentityPanel } from "../build-identity-panel.js";
 import { BackupPanel } from "../backup-panel.js";
 import { ResidentServicePanel } from "../resident-service-panel.js";
 import { DailyAutomation } from "../daily-automation-panel.js";
 import { ModelPresetSetting } from "../model-preset-picker.js";
-import { readWhenHostReady, settingsBackTarget, settingsCopy, SETTINGS_CONNECTION_ROWS, SETTINGS_OTHER_ROWS, takeHostRead, type HostReadResult, type SettingsListTarget, type SettingsRoute } from "./settings-model.js";
+import { readWhenHostReady, settingsCopy, SETTINGS_CONNECTION_ROWS, SETTINGS_OTHER_ROWS, takeHostRead, type HostReadResult, type SettingsRoute } from "./settings-model.js";
 
-export function SettingsFrame({ route, onBack, children }: { route: SettingsRoute; onBack: () => void; children: ReactNode }) {
+export function SettingsFrame({ route, back, children }: { route: SettingsRoute; back: PageBack; children: ReactNode }) {
   const copy = settingsCopy(route);
-  const back = settingsBackTarget(route);
   const bodyRef = useRef<HTMLDivElement>(null);
   const scrollPositions = useRef(new Map<SettingsRoute, number>());
   useEffect(() => {
     if (bodyRef.current) bodyRef.current.scrollTop = scrollPositions.current.get(route) ?? 0;
   }, [route]);
   return <div className="personal-settings">
-    <PageHeader key={route} title={copy.title} description={copy.description} back={{ label: back === "hand" ? "回到手札" : "返回设置", onBack }} />
+    <PageHeader key={route} title={copy.title} description={copy.description} back={back} />
     <div ref={bodyRef} className="personal-settings-body" onScroll={() => { if (bodyRef.current) scrollPositions.current.set(route, bodyRef.current.scrollTop); }}>
       {children}
     </div>
@@ -30,7 +29,7 @@ export function SettingsFrame({ route, onBack, children }: { route: SettingsRout
 export function SettingsHome({ info, busy, onOpen }: {
   info: AppInfo | null;
   busy: boolean;
-  onOpen: (route: SettingsListTarget) => void;
+  onOpen: (route: SettingsRoute) => void;
 }) {
   return <>
     <h2 className="settings-section">能力与连接</h2>

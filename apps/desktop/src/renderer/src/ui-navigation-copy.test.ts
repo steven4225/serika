@@ -11,7 +11,7 @@ import { contextOverview } from "../../shared/context-panel.js";
 import { ContextPanel } from "./context.js";
 import { consolidationStatusLabel } from "./memory-consolidation.js";
 import { MemoryPanel } from "./memory.js";
-import { dashboardTabForDetail, detailBackTarget } from "./personal/layout.js";
+import { backFrom, backLabel, dashboardTabForDetail, pagesAfterOpen } from "./personal/layout.js";
 import { SETTINGS_OTHER_ROWS } from "./personal/settings-model.js";
 import { readAppSource } from "../test-support/app-source.js";
 
@@ -66,21 +66,21 @@ it("UI regression 5: settings has one explicit entrance and the persona pill is 
   assert.doesNotMatch(app, /openDetails\("persona"\)/);
   assert.doesNotMatch(app, /\["appearance",/);
   assert.match(app, /aria-label="设置"/);
-  assert.match(app, /onClick=\{\(\) => openSettings\("home"\)\}/);
+  assert.match(app, /onClick=\{\(\) => openSettings\("home", true\)\}/);
   assert.match(app, /detailTab === "tasks" \|\| detailTab === "settings" \|\| detailTab === "memory"/);
   assert.doesNotMatch(app, /openDetails\("modules"\)/);
   assert.match(await source("./personal/settings.tsx"), /aria-label=\{appearance === "dark" \? "切换为浅色外观" : "切换为深色外观"\}/);
 });
 
 it("reminders stay reachable from 手札 and are not a top pill or a settings inbox", async () => {
-  assert.equal(dashboardTabForDetail("reminders"), null);
+  assert.equal(dashboardTabForDetail("reminders"), "手札");
   assert.equal(dashboardTabForDetail("persona"), null);
   assert.equal(dashboardTabForDetail("home"), "设置");
   const app = await readAppSource();
   assert.match(app, /\["手札", "任务", "记忆"\]/);
   assert.match(app, /aria-label="手札与个人助手"/);
   assert.match(app, />手札</);
-  assert.match(app, /回到手札/);
+  assert.equal(backLabel([]), "回到手札");
   assert.doesNotMatch(app, /["']Today["']|回到今天|今天与个人助手|>今天</);
   assert.match(app, /onAutomation=\{\(\) => openDetails\("reminders"\)\}/);
   assert.doesNotMatch(app, /\["手札", "任务", "提醒", "记忆"\]/);
@@ -97,7 +97,8 @@ it("schedule management is a pushed page off reminders, not a disclosure inside 
   const arrangements = app.slice(app.indexOf('<div hidden={detailTab !== "arrangements"}>'), app.indexOf('<div hidden={detailTab !== "reminders"}>'));
   assert.match(arrangements, /<AutomationPanel/);
   assert.match(arrangements, /<RssPanel/);
-  assert.equal(detailBackTarget("arrangements"), "reminders");
-  assert.equal(detailBackTarget("reminders"), null);
-  assert.match(app, /label: "返回提醒"/);
+  const stack = pagesAfterOpen({ stack: [], current: { tab: "reminders", route: "home" }, next: { tab: "arrangements", route: "home" }, fresh: false });
+  assert.equal(backLabel(stack), "返回提醒");
+  assert.deepEqual(backFrom(stack).page, { tab: "reminders", route: "home" });
+  assert.equal(backLabel(backFrom(stack).stack), "回到手札");
 });

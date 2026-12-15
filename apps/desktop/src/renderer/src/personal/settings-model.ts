@@ -17,9 +17,6 @@ export const SETTINGS_ROUTES = [
 
 export type SettingsRoute = (typeof SETTINGS_ROUTES)[number];
 
-/** Records stay on the existing panel. They are a settings handoff, not a pushed settings page. */
-export type SettingsListTarget = SettingsRoute | "records";
-
 /** Poll interval while app info / host IPC is not ready yet. */
 export const SETTINGS_HOST_RETRY_MS = 300;
 export const SETTINGS_HOST_READ_ATTEMPTS = 4;
@@ -62,11 +59,6 @@ export function settingsRouteForInitial(initial: false | "modules" | "context" |
 export function settingsRefreshNeedsRemount(message: { reason?: string; configurationError?: string; info?: { runtimeRecovery?: unknown } }): boolean {
   if (message.reason === "models" && !message.info?.runtimeRecovery) return false;
   return message.reason === undefined || message.configurationError !== undefined;
-}
-
-/** Home returns to 手札. Every pushed pane returns to the settings list. */
-export function settingsBackTarget(route: SettingsRoute): "hand" | "home" {
-  return route === "home" ? "hand" : "home";
 }
 
 export function settingsCopy(route: SettingsRoute): { title: string; description: string } {
