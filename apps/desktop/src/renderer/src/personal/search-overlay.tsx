@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { Search, SlidersHorizontal } from "lucide-react";
+import { Search, SlidersHorizontal, X } from "lucide-react";
 import {
   deferredSearchHint,
   inspectMessageSearch,
@@ -176,6 +176,7 @@ export function SearchOverlay({ drafts, busy = false, currentThreadId, onClose, 
       <div className="personal-search-input-row">
         <Search size={22} aria-hidden="true" />
         <input id={titleId} type="search" autoFocus autoComplete="off" maxLength={200} placeholder="搜索" aria-label="搜索" value={query} onChange={event => setQuery(event.target.value)} />
+        <button type="button" className="personal-search-close" aria-label="关闭搜索" title="关闭（Esc）" onClick={onClose}><X size={18} aria-hidden="true" /></button>
       </div>
       <div className="personal-search-filters" role="toolbar" aria-label="搜索筛选">
         {SEARCH_FILTERS.filter(item => item !== "all").map(item => <button type="button" key={item} aria-pressed={filter === item} onClick={() => { setFilter(item); setIndex(-1); }}>{SEARCH_FILTER_LABEL[item]}</button>)}

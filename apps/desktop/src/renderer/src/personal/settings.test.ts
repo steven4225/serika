@@ -4,8 +4,8 @@ import { it } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { AppInfo } from "../../../shared/ui-contract.js";
-import { dashboardTabForDetail } from "./layout.js";
-import { modulesForSettingsRoute, SETTINGS_ROUTES, settingsRefreshNeedsRemount, settingsRouteForModule, readRecordedCallsWhenActive, readWhenHostReady, recordedCallLabel, recordedCallView, SETTINGS_HOST_RETRY_MS, settingsBackTarget, settingsCopy, settingsRouteForInitial, takeHostRead } from "./settings-model.js";
+import { backLabel, dashboardTabForDetail, pagesAfterOpen } from "./layout.js";
+import { modulesForSettingsRoute, SETTINGS_ROUTES, settingsRefreshNeedsRemount, settingsRouteForModule, readRecordedCallsWhenActive, readWhenHostReady, recordedCallLabel, recordedCallView, SETTINGS_HOST_RETRY_MS, settingsCopy, settingsRouteForInitial, takeHostRead } from "./settings-model.js";
 import { SettingsFrame, SettingsHome } from "./settings.js";
 import { readAppSource } from "../../test-support/app-source.js";
 
@@ -21,7 +21,7 @@ const info = {
 } as AppInfo;
 
 it("settings home is a grouped push list and keeps engineering ids off the chrome", () => {
-  const html = render(createElement(SettingsFrame, { route: "home", onBack() {} }, createElement(SettingsHome, { info, busy: false, onOpen() {} })));
+  const html = render(createElement(SettingsFrame, { route: "home", back: { label: backLabel([]), onBack() {} } }, createElement(SettingsHome, { info, busy: false, onOpen() {} })));
   assert.match(html, /aria-label="回到手札"/);
   assert.match(html, /<h1 tabindex="-1">设置<\/h1>/);
   assert.match(html, /外观、偏好和应用信息/);
@@ -33,10 +33,11 @@ it("settings home is a grouped push list and keeps engineering ids off the chrom
 });
 
 it("a settings row pushes a detail whose back control returns to settings home", () => {
-  assert.equal(settingsBackTarget("home"), "hand");
-  assert.equal(settingsBackTarget("connectors"), "home");
+  const stack = pagesAfterOpen({ stack: [], current: { tab: "settings", route: "home" }, next: { tab: "settings", route: "connectors" }, fresh: false });
+  assert.equal(backLabel([]), "回到手札");
+  assert.equal(backLabel(stack), "返回设置");
   assert.equal(settingsCopy("connectors").title, "连接应用");
-  const html = render(createElement(SettingsFrame, { route: "connectors", onBack() {} }, createElement("p", null, "连接详情")));
+  const html = render(createElement(SettingsFrame, { route: "connectors", back: { label: backLabel(stack), onBack() {} } }, createElement("p", null, "连接详情")));
   assert.match(html, /aria-label="返回设置"/);
   assert.match(html, /<h1 tabindex="-1">连接应用<\/h1>/);
   assert.doesNotMatch(html, /回到手札/);
@@ -158,9 +159,9 @@ it("opening settings stays on the gear and does not select the persona pill", as
   const app = await readAppSource();
   const settings = await readFile(new URL("./settings.tsx", import.meta.url), "utf8");
   assert.match(app, /\["手札", "任务", "记忆"\]/);
-  assert.match(app, /onClick=\{\(\) => openSettings\("home"\)\}/);
+  assert.match(app, /onClick=\{\(\) => openSettings\("home", true\)\}/);
   assert.doesNotMatch(app, /openDetails\("persona"\)/);
-  assert.match(app, /if \(route === "records"\) \{ openDetails\("records"\); return; \}/);
+  assert.match(app, /title="执行记录与用量"[^\n]*onOpen=\{\(\) => openDetails\("records"\)\}/);
   assert.doesNotMatch(settings, /window\.runloom\.listRuns\(/);
   assert.doesNotMatch(settings, /useEffect\(\(\) => \{ void load\(\); \}, \[\]\)/);
   assert.doesNotMatch(settings, /月度用量|订阅未配置/);

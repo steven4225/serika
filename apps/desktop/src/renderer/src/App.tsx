@@ -67,8 +67,8 @@ import { PageHeader } from "./personal/page-header.js";
 import { NavigationRow, NavigationRows, RowGroup } from "./personal/settings-rows.js";
 import { SettingsAbout, SettingsFrame, SettingsGeneral, SettingsHome, SettingsNotifications, SettingsShortcuts } from "./personal/settings.js";
 import { ModelPresetBadge } from "./model-preset-picker.js";
-import { modulesForSettingsRoute, settingsRefreshNeedsRemount, settingsRouteForInitial, type SettingsListTarget, type SettingsRoute } from "./personal/settings-model.js";
-import { clampChatFraction, dashboardTabForDetail, detailBackTarget } from "./personal/layout.js";
+import { modulesForSettingsRoute, settingsRefreshNeedsRemount, settingsRouteForInitial, type SettingsRoute } from "./personal/settings-model.js";
+import { backFrom, backLabel, clampChatFraction, dashboardTabForDetail, pageTitle as personalPageTitle, pagesAfterOpen, type DetailTab, type PersonalPage } from "./personal/layout.js";
 import { humanFacingTitle } from "../../shared/human-title.js";
 import { RemindersPanel } from "./reminders.js";
 import { DesktopWindowFrame } from "./ui-kit/upstream/desktop-window-frame.js";
@@ -152,8 +152,9 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
   const [switchingThread, setSwitchingThread] = useState(false);
   const threadSwitchInFlight = useRef(false);
   const [detailsOpen, setDetailsOpen] = useState(!!initialSettings);
-  const [detailTab, setDetailTab] = useState<"threads" | "tasks" | "reminders" | "arrangements" | "home" | "records" | "memory" | "pomodoro" | "settings">(initialSettings ? "settings" : "home");
+  const [detailTab, setDetailTab] = useState<DetailTab>(initialSettings ? "settings" : "home");
   const [settingsRoute, setSettingsRoute] = useState<SettingsRoute>(settingsRouteForInitial(initialSettings));
+  const [pageStack, setPageStack] = useState<PersonalPage[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const briefFeeds = useTodayBriefFeeds(info?.workspaceRoot != null, automationRefresh, info?.workspaceRoot);
   const [sending, setSending] = useState(false);
@@ -216,7 +217,7 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
       },
       openTaskResult: route => {
         setTaskResultFocus(previous => ({ ...route, sequence: (previous?.sequence ?? 0) + 1 }));
-        setDetailTab("reminders"); setDetailsOpen(true); setMobileDashboard(true);
+        setDetailTab("reminders"); setPageStack([]); setDetailsOpen(true); setMobileDashboard(true);
       },
       settleSentAttachments,
     });
@@ -271,16 +272,14 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
       // Let an inner disclosure or dialog consume Escape first.
       if (searchOpen) return;
       if (event.key === "Escape" && !event.defaultPrevented) {
-        const parent = detailBackTarget(detailTab);
-        if (detailTab === "settings" && settingsRoute !== "home") { setSettingsRoute("home"); return; }
-        if (detailsOpen && parent) { setDetailTab(parent); return; }
-        if (detailsOpen || mobileDashboard) { setDetailsOpen(false); setMobileDashboard(false); }
+        if (detailsOpen) goBack();
+        else if (mobileDashboard) setMobileDashboard(false);
         else void window.runloom.hide();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [detailsOpen, mobileDashboard, searchOpen, detailTab, settingsRoute]);
+  }, [detailsOpen, mobileDashboard, searchOpen, pageStack]);
 
   const submit = useCallback(async () => {
     const line = composerText.trim();
@@ -395,19 +394,20 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
   const reviewTask = workTasks.tasks.find(task => workTaskPhase(task) === "needs_review");
   // The current-task card above the conversation is already that task's entry; a banner would be the second.
   const reviewInCurrentTask = reviewTask !== undefined && workTasks.task?.id === reviewTask.id && workTasks.error === null;
-  const openDetails = (tab: typeof detailTab) => {
-    setDetailTab(tab); setDetailsOpen(true); setMobileDashboard(true);
+  // `fresh` marks top-level entries (pills, header, conversation chips): back from them closes the pane.
+  const showPage = (next: PersonalPage, fresh: boolean) => {
+    setPageStack(stack => pagesAfterOpen({ stack, current: detailsOpen ? { tab: detailTab, route: settingsRoute } : null, next, fresh }));
+    setDetailTab(next.tab); setSettingsRoute(next.route); setDetailsOpen(true); setMobileDashboard(true);
     if (!compact) rememberSidebar(true);
   };
-  const openSettings = (route: SettingsListTarget) => {
-    if (route === "records") { openDetails("records"); return; }
-    setSettingsRoute(route);
-    openDetails("settings");
-  };
-  const backSettings = () => {
-    if (settingsRoute === "home") { setDetailsOpen(false); setMobileDashboard(false); return; }
-    setSettingsRoute("home");
-  };
+  const openDetails = (tab: DetailTab, fresh = false) => showPage({ tab, route: settingsRoute }, fresh);
+  const openSettings = (route: SettingsRoute, fresh = false) => showPage({ tab: "settings", route }, fresh);
+  function goBack() {
+    const { page, stack } = backFrom(pageStack);
+    setPageStack(stack);
+    if (!page) { setDetailsOpen(false); setMobileDashboard(false); return; }
+    setDetailTab(page.tab); setSettingsRoute(page.route);
+  }
   const toggleSidebar = () => {
     if (compact) { setMobileDashboard(value => !value); return; }
     rememberSidebar(!sidebarOpen);
@@ -454,7 +454,7 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
     const draft = drafts.get(draftKey({ workspaceRoot: info?.workspaceRoot ?? null, directory: thread.transcriptDirectory, threadId: thread.threadId }));
     return draft?.text ? [[thread.threadId, draft.text] as const] : [];
   }));
-  const pageTitle = !detailsOpen ? conversationTitle : ({ threads: "全部对话", tasks: "任务", reminders: "提醒", arrangements: "定时安排与订阅", home: "工作区", records: "执行记录", memory: "记忆", pomodoro: "番茄钟", settings: "设置" })[detailTab];
+  const pageTitle = !detailsOpen ? conversationTitle : personalPageTitle({ tab: detailTab, route: settingsRoute });
   const pageDescription = ({ threads: "继续之前的对话，或开始一段新对话。", tasks: "把需要执行和验收的事放在这里；普通聊天不用创建任务。", reminders: "查看已经设好的提醒，以及刚刚触发的结果。", arrangements: "按时间执行的安排和订阅来源；排期不等于已经执行。", home: "查看保存的进度、订阅和当前配置。提醒列表在「提醒」。", records: "核对每次执行的工具结果，区分完成、失败和未知效果。", memory: "已经记住的偏好、项目和工作。", pomodoro: "专注计时，直接操作，不必发消息。", settings: "外观、偏好和应用信息" })[detailTab];
   const newConversation = async (chatDraft?: string) => {
     if (busy || sending || threadSwitchInFlight.current || !info) return;
@@ -526,17 +526,18 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
             busy={busy || sending || switchingThread}
             onSelect={id => void selectConversation(id)}
             onNew={() => void newConversation()}
-            onOpenAll={() => openDetails("threads")}
+            onOpenAll={() => openDetails("threads", true)}
           />
           <span className={`run-state ${status.tone}`} role="status"><span className={`state-dot ${status.tone}`} />{stageLabel}</span>
           <span className="spacer" />
           <button className="personal-mobile-today" type="button" onClick={() => setMobileDashboard(true)}>手札<Icon name="chevron" size={14} /></button>
           {info?.workTasks && !creatingTask && !(detailsOpen && detailTab === "tasks") ? <button className="personal-create-task" type="button" disabled={busy || sending || switchingThread} title={busy ? "本轮结束后可创建新任务" : "在新对话中创建任务"} onClick={() => void openCreateTask()}><Icon name="new-chat" size={15} />创建任务</button> : null}
           {!dashboardOpen ? <button className="personal-sidebar-toggle" type="button" aria-label="搜索" title="搜索" onClick={() => setSearchOpen(true)}><Search size={16} /></button> : null}
+          {!dashboardOpen ? <button className="personal-sidebar-toggle" type="button" aria-label="设置" title="设置" onClick={() => openSettings("home", true)}><Settings2 size={16} /></button> : null}
           <button className="personal-sidebar-toggle" type="button" aria-pressed={dashboardOpen} aria-label={dashboardOpen ? "收起侧栏" : "展开侧栏"} title={dashboardOpen ? "收起侧栏，对话占满窗口" : "展开侧栏"} onClick={toggleSidebar}><Icon name="panel" size={16} /></button>
           <button className="icon-button personal-new-chat" type="button" aria-label="新对话" title="新对话；保留当前草稿" disabled={busy || sending || switchingThread || !info} onClick={() => void newConversation()}><Icon name="new-chat" /></button>
         </header>
-        <WorkspaceContextStrip info={info} onOpenProject={() => openSettings("advanced")} onOpenAutonomy={() => openSettings("shell")} />
+        <WorkspaceContextStrip info={info} onOpenProject={() => openSettings("advanced", true)} onOpenAutonomy={() => openSettings("shell", true)} />
         {isMockModel(info?.modelAlias) || info?.entryMode === "test" ? <div className="model-mode-notice" role="status">{info?.entryMode === "test" ? "隔离测试 · 会话和记忆不属于日用工作区。" : ""}{isMockModel(info?.modelAlias) ? "模拟模型，不会调用真实模型。" : ""}</div> : null}
         {info ? <SavedTaskNotice key={`${info.configPath}:${info.workspaceRoot}`} enabled={!!info.workspaceRoot} workspaceRoot={info.workspaceRoot ?? ""} refreshSequence={automationRefresh} onDismiss={() => runtime.refreshAutomation()} onOpen={taskId => {
           const workspaceRoot = info.workspaceRoot;
@@ -652,11 +653,11 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
           <nav className="personal-segments" aria-label="个人助手页面">
             {(["手札", "任务", "记忆"] as const).map(tab => <button type="button" key={tab}
               aria-current={(detailsOpen ? dashboardTabForDetail(detailTab) : "手札") === tab ? "page" : undefined}
-              onClick={() => { if (tab === "手札") { setDetailsOpen(false); setMobileDashboard(true); } else if (tab === "任务") { setTaskFocused(false); openDetails("tasks"); } else openMemory(); }}>{tab}</button>)}
+              onClick={() => { if (tab === "手札") { setDetailsOpen(false); setMobileDashboard(true); } else if (tab === "任务") { setTaskFocused(false); openDetails("tasks", true); } else openDetails("memory", true); }}>{tab}</button>)}
           </nav>
           <div className="personal-dashboard-actions">
             <button type="button" className="personal-circle" aria-label="搜索" title="搜索" aria-expanded={searchOpen} onClick={() => setSearchOpen(true)}><Search size={18} /></button>
-            <button type="button" className="personal-circle" aria-label="设置" title="设置" aria-current={detailsOpen && dashboardTabForDetail(detailTab) === "设置" ? "page" : undefined} onClick={() => openSettings("home")}><Settings2 size={18} /></button>
+            <button type="button" className="personal-circle" aria-label="设置" title="设置" aria-current={detailsOpen && dashboardTabForDetail(detailTab) === "设置" ? "page" : undefined} onClick={() => openSettings("home", true)}><Settings2 size={18} /></button>
           </div>
         </header>
         <div className="personal-today-scroll" hidden={detailsOpen}>
@@ -669,9 +670,7 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
         </div>
           <section className="inspector" hidden={!detailsOpen} aria-label={pageTitle}>
             {detailTab === "tasks" || detailTab === "settings" || detailTab === "memory" ? null : <PageHeader title={pageTitle} description={pageDescription}
-              back={detailBackTarget(detailTab) === "reminders"
-                ? { label: "返回提醒", onBack: () => setDetailTab("reminders") }
-                : { label: "回到手札", onBack: () => { setDetailsOpen(false); setMobileDashboard(false); } }} />}
+              back={{ label: backLabel(pageStack), onBack: goBack }} />}
             <div className="inspector-pane" ref={inspectorScroll} onScroll={() => { if (inspectorScroll.current) inspectorPositions.current.set(inspectorKey, inspectorScroll.current.scrollTop); }}>
               {detailTab === "threads" && info ? <ThreadsPanel info={info} drafts={threadDrafts} busy={busy || switchingThread} onSelect={selectConversation} onCreate={() => newConversation()} onChanged={refreshThreads} /> : null}
               <div hidden={detailTab !== "tasks"}>
@@ -698,7 +697,7 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
                 }} focus={taskResultFocus?.workspaceRoot === info?.workspaceRoot ? taskResultFocus : null} />
               </div>
               <div hidden={detailTab !== "settings"}>
-                <SettingsFrame route={settingsRoute} onBack={backSettings}>
+                <SettingsFrame route={settingsRoute} back={{ label: backLabel(pageStack), onBack: goBack }}>
                   {settingsRoute === "home" ? <SettingsHome info={info} busy={busy} onOpen={openSettings} /> : null}
                   {settingsRoute === "connectors" && info ? <>
                     <CapabilitiesPanel info={info} modules={modulesForSettingsRoute("connectors", info.modules)} busy={busy} />
@@ -729,7 +728,7 @@ function AssistantPage({ drafts, layout, initialSettings = false, initialSetting
                     <CapabilitiesPanel info={info} modules={modulesForSettingsRoute("advanced", info.modules)} busy={busy} initialError={initialSettings === "modules" ? initialSettingsError : null} />
                     <RowGroup>
                       <NavigationRow title="上下文与压缩" description="查看长对话预算和压缩状态。" onOpen={() => openSettings("context")} />
-                      <NavigationRow title="执行记录与用量" description="核对工具回执、未知效果和模型调用。" onOpen={() => openSettings("records")} />
+                      <NavigationRow title="执行记录与用量" description="核对工具回执、未知效果和模型调用。" onOpen={() => openDetails("records")} />
                       <NavigationRow title="对话与历史" description="查找、登记或恢复当前工作区的旧对话。" onOpen={() => openDetails("threads")} />
                     </RowGroup>
                     <details className="card"><summary>命令与诊断</summary><div className="serika-command-list">{info.commands.map(name => <button type="button" className="ghost" key={name} disabled={busy} onClick={() => prepareInput(`/${name} `)}>/{name}</button>)}</div><button type="button" className="ghost" onClick={() => setShowOutput(value => !value)}>{showOutput ? "隐藏系统输出" : "查看系统输出"}</button></details>

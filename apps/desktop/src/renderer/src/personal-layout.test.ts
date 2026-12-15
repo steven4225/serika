@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import { readFile } from "node:fs/promises";
 import {
+  backFrom,
+  backLabel,
   clampChatFraction,
   dashboardTabForDetail,
   loadChatFraction,
@@ -10,6 +12,8 @@ import {
   PERSONAL_COMPACT_BREAKPOINT,
   PERSONAL_SIDEBAR_KEY,
   PERSONAL_SPLIT_KEY,
+  pagesAfterOpen,
+  type PersonalPage,
 } from "./personal/layout.js";
 
 it("personal split starts equal and preserves both pane minima while resizing", () => {
@@ -72,7 +76,8 @@ it("existing details remain reachable under the personal dashboard tabs", () => 
   assert.equal(dashboardTabForDetail("home"), "设置");
   assert.equal(dashboardTabForDetail("pomodoro"), "手札");
   assert.equal(dashboardTabForDetail("tasks"), "任务");
-  assert.equal(dashboardTabForDetail("reminders"), null);
+  assert.equal(dashboardTabForDetail("reminders"), "手札");
+  assert.equal(dashboardTabForDetail("arrangements"), "手札");
   assert.equal(dashboardTabForDetail("memory"), "记忆");
   assert.equal(dashboardTabForDetail("persona"), null);
   assert.equal(dashboardTabForDetail("threads"), null);
@@ -81,4 +86,39 @@ it("existing details remain reachable under the personal dashboard tabs", () => 
   for (const detail of ["records", "context", "modules"]) {
     assert.equal(dashboardTabForDetail(detail), "设置");
   }
+});
+
+const settingsPage = (route: PersonalPage["route"]): PersonalPage => ({ tab: "settings", route });
+const page = (tab: PersonalPage["tab"]): PersonalPage => ({ tab, route: "home" });
+
+it("back and Esc climb one level at a time through pages opened inside the pane", () => {
+  let stack = pagesAfterOpen({ stack: [], current: settingsPage("home"), next: settingsPage("advanced"), fresh: false });
+  stack = pagesAfterOpen({ stack, current: settingsPage("advanced"), next: settingsPage("context"), fresh: false });
+  assert.equal(backLabel(stack), "返回高级");
+  let step = backFrom(stack);
+  assert.deepEqual(step.page, settingsPage("advanced"));
+  assert.equal(backLabel(step.stack), "返回设置");
+  step = backFrom(step.stack);
+  assert.deepEqual(step.page, settingsPage("home"));
+  assert.deepEqual(backFrom(step.stack), { page: null, stack: [] });
+  // Records and threads opened from 高级 return there instead of closing the pane.
+  const records = pagesAfterOpen({ stack: [settingsPage("home")], current: settingsPage("advanced"), next: page("records"), fresh: false });
+  assert.deepEqual(backFrom(records).page, settingsPage("advanced"));
+});
+
+it("top-level entries start fresh, and reopening never grows the stack", () => {
+  const deep = [settingsPage("home"), settingsPage("advanced")];
+  assert.deepEqual(pagesAfterOpen({ stack: deep, current: page("records"), next: page("memory"), fresh: true }), []);
+  // Opening from the conversation (pane closed) starts fresh even without the flag.
+  assert.deepEqual(pagesAfterOpen({ stack: deep, current: null, next: settingsPage("shell"), fresh: false }), []);
+  // Clicking the page that is already shown, repeatedly, is a no-op.
+  let stack = deep;
+  for (let i = 0; i < 3; i += 1) stack = pagesAfterOpen({ stack, current: page("records"), next: page("records"), fresh: false });
+  assert.deepEqual(stack, deep);
+  // Navigating back down to a page already below is a return, not a loop.
+  assert.deepEqual(pagesAfterOpen({ stack: deep, current: page("records"), next: settingsPage("home"), fresh: false }), []);
+  assert.deepEqual(pagesAfterOpen({ stack: [page("reminders")], current: page("arrangements"), next: page("reminders"), fresh: false }), []);
+  // Settings pages are distinct by route; a non-settings tab ignores the route.
+  assert.equal(pagesAfterOpen({ stack: [], current: settingsPage("home"), next: settingsPage("about"), fresh: false }).length, 1);
+  assert.equal(pagesAfterOpen({ stack: [], current: { tab: "memory", route: "home" }, next: { tab: "memory", route: "about" }, fresh: false }).length, 0);
 });
