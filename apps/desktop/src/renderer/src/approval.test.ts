@@ -59,7 +59,7 @@ test("herdr control card states the task reuse instead of a one-shot allow", () 
 test("approval offers the conversation grant only when the backend offers one", () => {
   const plain = { ...approval("读取文件 a.txt"), toolName: "read_file" };
   const html = markup(plain);
-  assert.match(html, /不写入本次对话记住；沿用范围以下方说明为准/);
+  assert.match(html, /只批准这一次；如有沿用，以下方说明为准/);
   assert.doesNotMatch(html, /允许并在本次对话内记住/);
   const offered = markup({ ...plain, remember: { label: "本次对话内不再询问 read_file" } });
   assert.match(offered, /允许并在本次对话内记住/);

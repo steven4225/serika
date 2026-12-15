@@ -133,7 +133,7 @@ export function ConversationSwitcher({
               <Icon name="new-chat" size={14} />新对话
             </button>
             <button type="button" className="ghost" onClick={() => { setOpen(false); onOpenAll(); }}>
-              全部对话与详情
+              全部对话
             </button>
           </div>
         </div>
