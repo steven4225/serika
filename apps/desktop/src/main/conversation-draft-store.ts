@@ -1,9 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
-import type { ConversationDraftScope, ConversationDraft, ConversationDraftState, UncertainSteer } from "../shared/conversation-drafts.js";
-import { emptyTaskDrafts, MAX_CONVERSATION_DRAFT_BYTES, type TaskCreationDraft, type TaskDrafts, type TaskDraftUpdate } from "../shared/conversation-drafts.js";
-export type { ConversationDraftScope, ConversationDraft, ConversationDraftState, UncertainSteer } from "../shared/conversation-drafts.js";
+import {
+  MAX_CONVERSATION_DRAFT_BYTES, draftScope, emptyTaskDrafts, sameDraftScope,
+  type AppInfo, type ConversationDraft, type ConversationDraftScope, type ConversationDraftState,
+  type DesktopSteerInput, type DesktopSteerResponse, type TaskCreationDraft, type TaskDrafts,
+  type TaskDraftUpdate, type UncertainSteer,
+} from "../shared/ui-contract.js";
+import type { RuntimeBridge } from "./runtime-bridge.js";
+export type { ConversationDraft, ConversationDraftScope, ConversationDraftState, UncertainSteer } from "../shared/ui-contract.js";
+
 interface StoredConversation extends ConversationDraftState { scope: ConversationDraftScope }
 interface DraftRegistry { version: 1; conversations: Record<string, StoredConversation> }
 
@@ -13,43 +19,35 @@ const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_CONVERSATIONS = 100;
 const queues = new Map<string, Promise<unknown>>();
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-function boundedString(value: unknown, bytes: number, nonempty = false): value is string {
-  return typeof value === "string" && Buffer.byteLength(value, "utf8") <= bytes && (!nonempty || value.trim().length > 0);
-}
-function validTaskId(value: unknown): value is string { return boundedString(value, 256, true) && !["__proto__", "constructor", "prototype"].includes(value); }
-function validScope(value: unknown): value is ConversationDraftScope {
-  return isObject(value) && (value.workspaceRoot === null || (boundedString(value.workspaceRoot, 4096, true) && isAbsolute(value.workspaceRoot)))
-    && boundedString(value.directory, 4096, true) && isAbsolute(value.directory) && boundedString(value.threadId, 256, true);
-}
-function validDraft(value: unknown): value is ConversationDraft {
-  return isObject(value) && boundedString(value.text, MAX_DRAFT_BYTES) && typeof value.excludeFromMemory === "boolean" && (value.createTask === undefined || value.createTask === true);
-}
-function validSteer(value: unknown): value is UncertainSteer {
-  return isObject(value) && boundedString(value.id, 256, true) && boundedString(value.runId, 256, true) && boundedString(value.text, MAX_STEER_BYTES, true)
-    && (value.taskId === undefined || validTaskId(value.taskId));
-}
-function validCreation(value: unknown): value is TaskCreationDraft {
-  return isObject(value) && ["goal", "constraints", "artifacts", "human", "commands", "testCwd"].every(key => boundedString(value[key], MAX_DRAFT_BYTES))
-    && (value.template === null || boundedString(value.template, 256, true));
-}
-function validTaskDrafts(value: unknown): value is TaskDrafts {
-  return isObject(value) && (value.creation === null || validCreation(value.creation)) && isObject(value.instructions)
-    && Object.keys(value.instructions).length <= 100 && Object.entries(value.instructions).every(([id, text]) => validTaskId(id) && boundedString(text, MAX_DRAFT_BYTES))
-    && (value.composerTaskId === null || validTaskId(value.composerTaskId));
-}
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const boundedString = (v: unknown, bytes: number, nonempty = false): v is string =>
+  typeof v === "string" && Buffer.byteLength(v, "utf8") <= bytes && (!nonempty || v.trim().length > 0);
+const validTaskId = (v: unknown): v is string => boundedString(v, 256, true) && !["__proto__", "constructor", "prototype"].includes(v);
+const validScope = (v: unknown): v is ConversationDraftScope =>
+  isObject(v) && (v.workspaceRoot === null || (boundedString(v.workspaceRoot, 4096, true) && isAbsolute(v.workspaceRoot))) &&
+  boundedString(v.directory, 4096, true) && isAbsolute(v.directory) && boundedString(v.threadId, 256, true);
+const validDraft = (v: unknown): v is ConversationDraft =>
+  isObject(v) && boundedString(v.text, MAX_DRAFT_BYTES) && typeof v.excludeFromMemory === "boolean" && (v.createTask === undefined || v.createTask === true);
+const validSteer = (v: unknown): v is UncertainSteer =>
+  isObject(v) && boundedString(v.id, 256, true) && boundedString(v.runId, 256, true) && boundedString(v.text, MAX_STEER_BYTES, true) && (v.taskId === undefined || validTaskId(v.taskId));
+const validCreation = (v: unknown): v is TaskCreationDraft =>
+  isObject(v) && ["goal", "constraints", "artifacts", "human", "commands", "testCwd"].every((k) => boundedString(v[k], MAX_DRAFT_BYTES)) && (v.template === null || boundedString(v.template, 256, true));
+const validTaskDrafts = (v: unknown): v is TaskDrafts =>
+  isObject(v) && (v.creation === null || validCreation(v.creation)) && isObject(v.instructions) &&
+  Object.keys(v.instructions).length <= 100 && Object.entries(v.instructions).every(([id, text]) => validTaskId(id) && boundedString(text, MAX_DRAFT_BYTES)) &&
+  (v.composerTaskId === null || validTaskId(v.composerTaskId));
+
 function normalizeScope(scope: ConversationDraftScope): ConversationDraftScope {
   if (!validScope(scope)) throw new Error("Invalid conversation draft identity");
-  return { workspaceRoot: scope.workspaceRoot === null ? null : resolve(scope.workspaceRoot), directory: resolve(scope.directory), threadId: scope.threadId };
+  return {
+    workspaceRoot: scope.workspaceRoot === null ? null : resolve(scope.workspaceRoot),
+    directory: resolve(scope.directory),
+    threadId: scope.threadId,
+  };
 }
-function scopeKey(scope: ConversationDraftScope): string {
-  return createHash("sha256").update(JSON.stringify([scope.workspaceRoot, scope.directory, scope.threadId])).digest("hex");
-}
-function emptyState(): ConversationDraftState { return { draft: { text: "", excludeFromMemory: false }, uncertainSteer: null }; }
+const scopeKey = (s: ConversationDraftScope) => createHash("sha256").update(JSON.stringify([s.workspaceRoot, s.directory, s.threadId])).digest("hex");
+const emptyState = (): ConversationDraftState => ({ draft: { text: "", excludeFromMemory: false }, uncertainSteer: null });
 
-/** Local UI intent only: contains no approval, authorization, or instructions to replay a Run. */
 export class ConversationDraftStore {
   readonly path: string;
   constructor(userData: string) {
@@ -57,7 +55,6 @@ export class ConversationDraftStore {
     this.path = join(resolve(userData), "conversation-drafts.json");
   }
 
-  /** Orderly quit waits for writes already admitted by the main-process IPC handlers. */
   async flush(): Promise<void> {
     while (queues.has(this.path)) await queues.get(this.path);
   }
@@ -74,25 +71,26 @@ export class ConversationDraftStore {
     if (typeof draft?.text === "string" && Buffer.byteLength(draft.text) > MAX_DRAFT_BYTES) throw new Error("内容太长，请分段。已有草稿未被覆盖。");
     if (!validDraft(draft)) throw new Error("Invalid conversation draft or draft exceeds 64 KiB");
     const captured: ConversationDraft = { text: draft.text, excludeFromMemory: draft.excludeFromMemory, ...(draft.createTask ? { createTask: true } : {}) };
-    await this.#update(scope, state => { state.draft = captured; });
+    await this.#update(scope, (state) => {
+      state.draft = captured;
+    });
   }
 
   async saveTaskDraft(scope: ConversationDraftScope, update: TaskDraftUpdate): Promise<void> {
     const captured = structuredClone(update);
     if (!isObject(captured) || !["creation", "instruction", "composer", "created"].includes(captured.kind)) throw new Error("Invalid task draft update");
     if (captured.kind === "creation" && captured.value !== null && !validCreation(captured.value)) throw new Error("Invalid task creation draft");
-    if (captured.kind === "instruction" && (!validTaskId(captured.taskId) || !boundedString(captured.text, MAX_DRAFT_BYTES)
-      || (captured.expectedText !== undefined && !boundedString(captured.expectedText, MAX_DRAFT_BYTES)))) throw new Error("Invalid task instruction draft");
+    if (captured.kind === "instruction" && (!validTaskId(captured.taskId) || !boundedString(captured.text, MAX_DRAFT_BYTES) || (captured.expectedText !== undefined && !boundedString(captured.expectedText, MAX_DRAFT_BYTES)))) throw new Error("Invalid task instruction draft");
     if (captured.kind === "created" && (!validTaskId(captured.taskId) || !boundedString(captured.expectedGoal, MAX_DRAFT_BYTES, true))) throw new Error("Invalid created task binding");
     if (captured.kind === "composer" && captured.taskId !== null && !validTaskId(captured.taskId)) throw new Error("Invalid task composer target");
-    await this.#update(scope, state => {
+    await this.#update(scope, (state) => {
       const tasks = state.taskDrafts ?? emptyTaskDrafts();
       if (captured.kind === "created") {
         if (tasks.composerTaskId === captured.taskId && !state.draft.createTask && state.draft.text === "") return;
         if (state.draft.createTask !== true || state.draft.text.trim() !== captured.expectedGoal.trim()) throw new Error("Task draft changed before binding");
-        tasks.composerTaskId = captured.taskId; state.draft = { text: "", excludeFromMemory: false };
-      }
-      else if (captured.kind === "creation") tasks.creation = captured.value;
+        tasks.composerTaskId = captured.taskId;
+        state.draft = { text: "", excludeFromMemory: false };
+      } else if (captured.kind === "creation") tasks.creation = captured.value;
       else if (captured.kind === "composer") tasks.composerTaskId = captured.taskId;
       else {
         if (captured.expectedText !== undefined && (tasks.instructions[captured.taskId] ?? "").trim() !== captured.expectedText.trim()) return;
@@ -108,9 +106,8 @@ export class ConversationDraftStore {
   async saveUncertainSteer(scope: ConversationDraftScope, steer: UncertainSteer): Promise<void> {
     if (!validSteer(steer)) throw new Error("Invalid uncertain Steer request or text exceeds 4 KiB");
     const captured = { id: steer.id, runId: steer.runId, text: steer.text, ...(steer.taskId === undefined ? {} : { taskId: steer.taskId }) };
-    await this.#update(scope, state => {
-      if (state.uncertainSteer && (state.uncertainSteer.id !== captured.id || state.uncertainSteer.runId !== captured.runId
-        || state.uncertainSteer.text !== captured.text || state.uncertainSteer.taskId !== captured.taskId)) {
+    await this.#update(scope, (state) => {
+      if (state.uncertainSteer && (state.uncertainSteer.id !== captured.id || state.uncertainSteer.runId !== captured.runId || state.uncertainSteer.text !== captured.text || state.uncertainSteer.taskId !== captured.taskId)) {
         throw new Error("An uncertain Steer request must be reconciled before another request is saved");
       }
       state.uncertainSteer = captured;
@@ -124,25 +121,25 @@ export class ConversationDraftStore {
     });
   }
 
-  async clearUncertainSteer(scope: ConversationDraftScope, expectedId: string): Promise<boolean> {
+  clearUncertainSteer(scope: ConversationDraftScope, expectedId: string): Promise<boolean> {
     return this.acknowledgeSteer(scope, expectedId);
   }
 
-  /** Acknowledgement is not task completion; clear only the draft which supplied this request. */
   async acknowledgeSteer(scope: ConversationDraftScope, expectedId: string, options: { clearMatchingDraft?: boolean } = {}): Promise<boolean> {
     if (!boundedString(expectedId, 256, true)) throw new Error("Invalid uncertain Steer request id");
     let cleared = false;
-    await this.#update(scope, state => {
-      if (state.uncertainSteer?.id === expectedId) {
-        if (options.clearMatchingDraft) {
-          const pending = state.uncertainSteer;
-          if (pending.taskId && state.taskDrafts) {
-            if (state.taskDrafts.instructions[pending.taskId]?.trim() === pending.text.trim()) delete state.taskDrafts.instructions[pending.taskId];
-          } else if (state.draft.text.trim() === pending.text.trim()) state.draft = { text: "", excludeFromMemory: false };
+    await this.#update(scope, (state) => {
+      if (state.uncertainSteer?.id !== expectedId) return;
+      if (options.clearMatchingDraft) {
+        const pending = state.uncertainSteer;
+        if (pending.taskId && state.taskDrafts) {
+          if (state.taskDrafts.instructions[pending.taskId]?.trim() === pending.text.trim()) delete state.taskDrafts.instructions[pending.taskId];
+        } else if (state.draft.text.trim() === pending.text.trim()) {
+          state.draft = { text: "", excludeFromMemory: false };
         }
-        state.uncertainSteer = null;
-        cleared = true;
       }
+      state.uncertainSteer = null;
+      cleared = true;
     });
     return cleared;
   }
@@ -154,20 +151,26 @@ export class ConversationDraftStore {
       const key = scopeKey(normalized);
       const state = registry.conversations[key] ?? { scope: normalized, ...emptyState() };
       update(state);
-      // Empty drafts do not consume the bounded registry indefinitely.
-      if (state.draft.text === "" && !state.draft.createTask && !state.draft.excludeFromMemory && state.uncertainSteer === null && !state.taskDrafts) delete registry.conversations[key];
-      else registry.conversations[key] = state;
-      if (Object.keys(registry.conversations).length > MAX_CONVERSATIONS) throw new Error("Conversation draft storage is full (100 conversations); existing drafts were not removed");
+      if (state.draft.text === "" && !state.draft.createTask && !state.draft.excludeFromMemory && state.uncertainSteer === null && !state.taskDrafts) {
+        delete registry.conversations[key];
+      } else {
+        registry.conversations[key] = state;
+      }
+      if (Object.keys(registry.conversations).length > MAX_CONVERSATIONS) {
+        throw new Error("Conversation draft storage is full (100 conversations); existing drafts were not removed");
+      }
       await this.#write(registry);
     });
   }
 
   async #serialized<T>(operation: () => Promise<T>): Promise<T> {
-    // Electron's single-instance main owns writes. Also serialize separate store instances in that process.
-    const previous = queues.get(this.path) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(operation);
+    const next = (queues.get(this.path) ?? Promise.resolve()).catch(() => undefined).then(operation);
     queues.set(this.path, next);
-    try { return await next; } finally { if (queues.get(this.path) === next) queues.delete(this.path); }
+    try {
+      return await next;
+    } finally {
+      if (queues.get(this.path) === next) queues.delete(this.path);
+    }
   }
 
   async #read(): Promise<DraftRegistry> {
@@ -176,10 +179,16 @@ export class ConversationDraftStore {
       const text = await readFile(this.path, "utf8");
       if (Buffer.byteLength(text, "utf8") > MAX_FILE_BYTES) throw new Error("Draft file exceeds 2 MiB");
       const registry: unknown = JSON.parse(text);
-      if (!isObject(registry) || registry.version !== 1 || !isObject(registry.conversations) || Object.keys(registry.conversations).length > MAX_CONVERSATIONS) throw new Error("Invalid draft registry");
+      if (!isObject(registry) || registry.version !== 1 || !isObject(registry.conversations) || Object.keys(registry.conversations).length > MAX_CONVERSATIONS) {
+        throw new Error("Invalid draft registry");
+      }
       for (const [key, value] of Object.entries(registry.conversations)) {
-        if (!isObject(value) || !validScope(value.scope) || !validDraft(value.draft) || (value.uncertainSteer !== null && !validSteer(value.uncertainSteer))
-          || (value.taskDrafts !== undefined && !validTaskDrafts(value.taskDrafts)) || key !== scopeKey(normalizeScope(value.scope))) throw new Error("Invalid stored conversation draft");
+        if (!isObject(value) || !validScope(value.scope) || !validDraft(value.draft) ||
+          (value.uncertainSteer !== null && !validSteer(value.uncertainSteer)) ||
+          (value.taskDrafts !== undefined && !validTaskDrafts(value.taskDrafts)) ||
+          key !== scopeKey(normalizeScope(value.scope))) {
+          throw new Error("Invalid stored conversation draft");
+        }
       }
       return registry as unknown as DraftRegistry;
     } catch (error) {
@@ -191,16 +200,105 @@ export class ConversationDraftStore {
   async #write(registry: DraftRegistry): Promise<void> {
     const text = `${JSON.stringify(registry)}\n`;
     if (Buffer.byteLength(text, "utf8") > MAX_FILE_BYTES) throw new Error("Conversation draft storage exceeds 2 MiB; existing drafts were not removed");
-    await mkdir(resolve(this.path, ".."), { recursive: true });
+    const parent = resolve(this.path, "..");
     const temporaryPath = `${this.path}.${randomUUID()}.tmp`;
+    await mkdir(parent, { recursive: true });
     try {
       const file = await open(temporaryPath, "wx", 0o600);
-      try { await file.writeFile(text, "utf8"); await file.sync(); } finally { await file.close(); }
+      try {
+        await file.writeFile(text, "utf8");
+        await file.sync();
+      } finally {
+        await file.close();
+      }
       await rename(temporaryPath, this.path);
-      const directory = await open(resolve(this.path, ".."), "r");
-      try { await directory.sync(); } finally { await directory.close(); }
+      const directory = await open(parent, "r");
+      try {
+        await directory.sync();
+      } finally {
+        await directory.close();
+      }
     } finally {
-      await unlink(temporaryPath).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
+      await unlink(temporaryPath).catch((err: NodeJS.ErrnoException) => {
+        if (err.code !== "ENOENT") throw err;
+      });
     }
+  }
+}
+
+export class ConversationDraftSession {
+  constructor(
+    private host: { info(): AppInfo; current: Pick<RuntimeBridge, "snapshot" | "steer" | "getRun"> },
+    private store: ConversationDraftStore,
+  ) {}
+
+  #scope(expected: ConversationDraftScope) {
+    const scope = draftScope(this.host.info());
+    if (!expected || !sameDraftScope(scope, expected)) throw new Error("会话已切换，旧草稿没有写入当前对话");
+    return scope;
+  }
+
+  load(expected: ConversationDraftScope) { return this.store.load(this.#scope(expected)); }
+  save(expected: ConversationDraftScope, draft: ConversationDraft) { return this.store.saveDraft(this.#scope(expected), draft); }
+  saveTask(expected: ConversationDraftScope, update: TaskDraftUpdate) { return this.store.saveTaskDraft(this.#scope(expected), update); }
+  flush() { return this.store.flush(); }
+
+  async steer(input: DesktopSteerInput): Promise<DesktopSteerResponse> {
+    const scope = this.#scope(input?.scope);
+    let pending: UncertainSteer | null;
+    try {
+      pending = (await this.store.load(scope)).uncertainSteer;
+    } catch {
+      return { ok: false, reason: "storage" };
+    }
+    if (pending) return { ok: false, reason: "unresolved" };
+    try {
+      await this.store.saveUncertainSteer(scope, { id: input.id, runId: input.expectedRunId, text: input.text, ...(input.taskId ? { taskId: input.taskId } : {}) });
+    } catch {
+      return { ok: false, reason: "storage" };
+    }
+    if (!sameDraftScope(scope, this.host.info())) {
+      await this.store.clearUncertainSteer(scope, input.id);
+      throw new Error("会话已切换，补充未发送");
+    }
+    const result = await this.host.current.steer(input);
+    if (!result.ok && result.reason !== "failed") await this.store.clearUncertainSteer(scope, input.id);
+    return result;
+  }
+
+  async acknowledge(expected: ConversationDraftScope, id: string) {
+    const scope = this.#scope(expected);
+    const pending = (await this.store.load(scope)).uncertainSteer;
+    if (!pending || pending.id !== id) return null;
+    const result = await this.host.current.getRun(pending.runId);
+    this.#scope(expected);
+    if (!result.ok) throw new Error("接收凭证暂不可用，草稿保持锁定");
+    const run = result.run;
+    if (!run || run.runId !== pending.runId || run.threadId !== scope.threadId || run.phase !== "primary") return null;
+    const receipt = run.steers?.find((r) => r.id === id && r.runId === pending.runId && r.text === pending.text);
+    if (!receipt) return null;
+    await this.store.acknowledgeSteer(scope, id, { clearMatchingDraft: receipt.status !== "not_applied" });
+    return receipt;
+  }
+
+  async release(expected: ConversationDraftScope, id: string) {
+    const scope = this.#scope(expected);
+    if (this.host.current.snapshot().state.kind !== "idle") throw new Error("本轮还在运行，请先核对接收状态");
+    const state = await this.store.load(scope);
+    if (!state.uncertainSteer) return true;
+    if (state.uncertainSteer.id !== id) return false;
+    if (state.uncertainSteer.taskId) {
+      const pending = state.uncertainSteer;
+      const existing = state.taskDrafts?.instructions[pending.taskId!];
+      if (existing?.trim() && existing.trim() !== pending.text.trim()) throw new Error("原任务另有新草稿，请先保存两份内容；本次没有清除任何内容。");
+      if (!existing) await this.store.saveTaskDraft(scope, { kind: "instruction", taskId: pending.taskId!, text: pending.text });
+      await this.store.saveTaskDraft(scope, { kind: "composer", taskId: pending.taskId! });
+      return this.store.clearUncertainSteer(scope, id);
+    }
+    if (state.draft.text.trim() && state.draft.text.trim() !== state.uncertainSteer.text.trim()) {
+      throw new Error("输入框另有一份草稿。请先复制保存它，再把待核对补充移回输入框；本次没有清除任何内容。");
+    }
+    if (!state.draft.text) await this.store.saveDraft(scope, { text: state.uncertainSteer.text, excludeFromMemory: false });
+    return this.store.clearUncertainSteer(scope, id);
   }
 }
