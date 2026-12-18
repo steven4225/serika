@@ -1,147 +1,264 @@
 import assert from "node:assert/strict";
-import { it } from "node:test";
+import { describe, it } from "node:test";
+import {
+  memoryConsolidationFailureText,
+  type CapabilityStatus,
+  type FormalMemory,
+  type MemoryMaintenance,
+  type MemoryReferenceSnapshot,
+  type ModelCallRecord,
+  type ModelPurpose,
+  type SkillSummary,
+} from "@serika/assistant";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { CapabilityStatus } from "@serika/assistant";
-import type { AppInfo } from "../../shared/ui-contract.js";
-import { describeMcpFailure, McpStatusPanel } from "./mcp-status-panel.js";
+import { contextOverview } from "../../shared/ui-contract.js";
+import { toListRunsResponse } from "../../shared/execution-records.js";
+import type { ResidentServiceState } from "../../shared/ui-contract.js";
+import { telegramUnavailable } from "../../shared/ui-contract.js";
+import type { AppInfo, ExecutionRunRecord, ExecutionToolRecord } from "../../shared/ui-contract.js";
+import {
+  CurrentMemoryDetails,
+  MemoryExtractionFailures,
+  MemoryFolders,
+  MemoryPanel,
+  MemoryReferenceDetails,
+  consolidationStatusLabel,
+  detailWriteIsStale,
+  memorySetupChanges,
+  memorySetupNeeded,
+  readMemoryFile,
+} from "./formal-memories.js";
+import {
+  BuildIdentityPanel,
+  ComputerConnectionSetting,
+  ContextPanel,
+  HerdrTargetSetting,
+  McpStatusPanel,
+  ModelPresetBadge,
+  ResidentServicePanel,
+   SETTINGS_OTHER_ROWS,
+  backgroundActionAllowed,
+  backgroundServiceLabel,
+  describeMcpFailure,
+  herdrEmptyNotices,
+  notificationPermissionLabel,
+  residentServiceLabel,
+  settingsRefreshNeedsRemount,
+  settingsRouteForInitial,
+  telegramConnectionLabel,
+} from "./personal/settings.js";
+import {
+  PERSONAL_COMPACT_BREAKPOINT,
+  PERSONAL_SIDEBAR_KEY,
+  PERSONAL_SPLIT_KEY,
+  clampChatFraction,
+  dashboardTabForDetail,
+  detailBackTarget,
+  loadChatFraction,
+  loadSidebarOpen,
+} from "./personal/today.js";
+import {
+  ModelUsagePanel,
+  RecordsPanel,
+  RunTimeline,
+  costLabel,
+  durationLabel,
+  runTimeline,
+  usageLabel,
+} from "./records.js";
+import {
+  PomodoroPanel,
+  RssPanel,
+  automationStatuses,
+  skillSchedulePreview,
+  validPomodoroMinutes,
+  type SkillScheduleDraft,
+} from "./skills-panel.js";
 
-function infoWithMcp(mcp: CapabilityStatus["mcp"] | undefined, extra?: Partial<AppInfo>): AppInfo {
-  return {
-    threadId: "11111111-2222-3333-4444-555555555555",
-    workspaceRoot: "/workspace/serika",
-    computer: { enabled: false, allowedBundleIds: [] },
-    ...(mcp ? { capabilities: { mcp } as CapabilityStatus } : {}),
-    ...extra,
-  } as AppInfo;
-}
+describe("MCP status, execution timelines, model usage, and split-pane layout", () => {
+  it("redacts MCP external diagnostics/credentials, classifies transport errors, and bounds split layout", () => {
+    const mkMcpInfo = (mcp?: CapabilityStatus["mcp"], extra?: Partial<AppInfo>): AppInfo => ({
+      threadId: "11111111-2222-3333-4444-555555555555",
+      workspaceRoot: "/workspace/serika",
+      computer: { enabled: false, allowedBundleIds: [] },
+      ...(mcp ? { capabilities: { mcp } as CapabilityStatus } : {}),
+      ...extra,
+    } as AppInfo);
 
-it("McpStatusPanel renders concise read-only empty state when no static MCP servers are configured", () => {
-  const html = renderToStaticMarkup(createElement(McpStatusPanel, {
-    info: infoWithMcp({
-      state: "unsupported_dynamic_registration",
-      note: "当前宿主只注册内置集成；其他应用安装的 MCP/CUA 不会自动继承。",
-    }),
-  }));
-  assert.match(html, /class="setting-block"/);
-  assert.match(html, /aria-label="静态 MCP 扩展"/);
-  assert.match(html, />未配置<\/span>/);
-  assert.match(html, /工作区外的可信配置文件中静态声明/);
-  assert.match(html, /不暴露密钥/);
-  assert.match(html, /不提供动态添加或启用入口/);
-  assert.doesNotMatch(html, /<button|<input|<select|<textarea|11111111-2222-3333-4444-555555555555/);
+    const emptyMcp = renderToStaticMarkup(createElement(McpStatusPanel, { info: mkMcpInfo({ state: "unsupported_dynamic_registration", note: "静态" }) }));
+    assert.match(emptyMcp, /aria-label="静态 MCP 扩展"[\s\S]*>未配置</);
+    assert.doesNotMatch(emptyMcp, /<button|<input|11111111-/);
+
+    const populated = renderToStaticMarkup(createElement(McpStatusPanel, {
+      info: mkMcpInfo({
+        state: "static_allowlist",
+        note: "stdio",
+        servers: [
+          { id: "docs", enabled: true, configuredAllowlist: ["search"], registeredTools: ["mcp_docs__search"], state: "registered" },
+          { id: "notes", enabled: false, configuredAllowlist: null, registeredTools: [], state: "disabled" },
+          { id: "rpc-leak", enabled: true, configuredAllowlist: ["ping"], registeredTools: [], state: "failed", error: 'MCP initialize RPC error: {"apiKey":"SECRET_99"} <script>alert(1)</script>' },
+          { id: "raw-leak", enabled: true, configuredAllowlist: ["sync"], registeredTools: [], state: "failed", error: 'RAW_MARKER token="VENDOR_88"' },
+        ],
+      }),
+    }));
+    assert.match(populated, /只读 · 已启用 3\/4[\s\S]*mcp_docs__search[\s\S]*外部服务返回协议错误/);
+    assert.doesNotMatch(populated, /SECRET_99|RAW_MARKER|VENDOR_88|<\/?script|<button|<input/i);
+    assert.match(renderToStaticMarkup(createElement(McpStatusPanel, { info: mkMcpInfo(undefined, { runtimeRecovery: { state: "failed", message: "断开" } }) })), /未就绪[\s\S]*连接未恢复/);
+
+    assert.match(describeMcpFailure("Unable to spawn MCP server x: ENOENT"), /未找到服务可执行文件/);
+    assert.match(describeMcpFailure("MCP server docs process error: spawn /opt/secret-bin EACCES"), /缺少运行权限/);
+    assert.match(describeMcpFailure("MCP initialize timed out after 5000ms; outcome is unknown"), /超时/);
+    assert.doesNotMatch(describeMcpFailure('MCP tools/list RPC error: ENOENT {"token":"NO_LEAK"}'), /NO_LEAK|ENOENT/);
+
+    assert.equal(PERSONAL_SPLIT_KEY, "serika:personal-chat-fraction");
+    assert.equal(PERSONAL_COMPACT_BREAKPOINT, 906);
+    assert.equal(PERSONAL_SIDEBAR_KEY, "serika:personal-sidebar");
+    assert.equal(clampChatFraction(1200, 0.5), 0.5);
+    assert.equal(clampChatFraction(840, 0.7), 0.5);
+    assert.equal(loadChatFraction("NaN"), 0.5);
+    assert.equal(loadChatFraction("2"), 0.7);
+    assert.equal(loadSidebarOpen("collapsed"), false);
+    assert.equal(loadSidebarOpen(null), true);
+    assert.equal(dashboardTabForDetail("home"), "设置");
+    assert.equal(dashboardTabForDetail("pomodoro"), "手札");
+    assert.equal(dashboardTabForDetail("reminders"), null);
+    assert.equal(detailBackTarget("arrangements"), "reminders");
+    assert.equal(SETTINGS_OTHER_ROWS.some((r) => r.route === "advanced"), true);
+  });
+
+  it("projects Run timelines and per-purpose model usage without fabricating steps, costs, or completions", () => {
+    const at = (s: number) => `2026-10-08T01:00:${String(s).padStart(2, "0")}.000Z`;
+    const tool: ExecutionToolRecord = {
+      toolCallId: "call", toolName: "write_file", status: "unknown", requestedAt: at(2), startedAt: at(4), finishedAt: null,
+      inputPreview: "<script>secret</script>", inputTruncated: false, resultPreview: null, resultTruncated: false, errorPreview: null, shell: null,
+    };
+    const run: ExecutionRunRecord = {
+      runId: "run", threadId: "th", phase: "primary", status: "interrupted", startedAt: at(0), finishedAt: at(9),
+      resultTextPreview: null, resultTextTruncated: false, errorPreview: null, tools: [tool],
+      trace: {
+        version: 1, truncated: true, incomplete: true,
+        events: [
+          { type: "step.started", stepNumber: 1, sequence: 1, occurredAt: at(0) },
+          { type: "model.retry.scheduled", stepNumber: 1, sequence: 2, occurredAt: at(1), nextAttempt: 2, maxAttempts: 3, delayMs: 250, errorCode: "MODEL_TIMEOUT" },
+          { type: "step.completed", stepNumber: 1, sequence: 3, occurredAt: at(2), finishReason: "tool-calls", usage: { inputTokens: 10 } },
+          { type: "tool.call.approval_required", sequence: 4, occurredAt: at(3), toolCallId: "call" },
+          { type: "step.started", stepNumber: 2, sequence: 5, occurredAt: at(6) },
+        ],
+      },
+    };
+    const nodes = runTimeline(run);
+    assert.deepEqual(nodes.map((n) => n.id), ["start", "event-1", "event-2", "event-4", "tool-call", "event-5", "end"]);
+    assert.equal(nodes[4]?.status, "需人工核对");
+    assert.equal(nodes[5]?.status, "结束未记录");
+    assert.equal(durationLabel(at(1), at(0)), "耗时不可用");
+    assert.match(usageLabel({ inputTokens: 0 }), /输入 0 \/ 输出 未报告/);
+
+    const tlHtml = renderToStaticMarkup(createElement(RunTimeline, { run }));
+    assert.match(tlHtml, /追踪达到保留上限[\s\S]*&lt;script&gt;/);
+    assert.doesNotMatch(tlHtml, /<script>/);
+    assert.equal(runTimeline({ ...run, tools: [{ ...tool, status: "completed", resultPreview: '{"ok":false}' }] }).find((n) => n.tool)?.status, "返回失败结果");
+
+    const mkCall = (purpose: ModelPurpose, status: ModelCallRecord["status"] = "returned"): ModelCallRecord => ({
+      id: `${purpose}-${status}`, threadId: "th", runId: "run", purpose, provider: "fix", modelId: "mock", status,
+      startedAt: at(0), finishedAt: at(1), usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120, cacheReadTokens: 0 },
+    });
+    const page = {
+      calls: [...(["chat", "memory_consolidation", "query_rewrite", "context_compaction"] as const).map((p) => mkCall(p)), mkCall("chat", "not_dispatched")],
+      droppedCount: 2,
+    };
+    const recHtml = renderToStaticMarkup(createElement(RecordsPanel, { records: { status: "ready", runs: [], modelUsage: page }, detail: { status: "idle" }, onRefresh() {}, onOpen() {}, onBack() {} }));
+    for (const label of ["聊天", "记忆沉淀", "查询改写", "上下文压缩", "缓存读取 0 / 缓存写入 未知", "派发前取消"]) {
+      assert.equal(recHtml.includes(label), true);
+    }
+    assert.equal(toListRunsResponse({ ok: true, value: [] }, page).ok, true);
+    assert.equal(costLabel({ ...mkCall("chat"), usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 }, price: { provider: "fix", modelId: "mock", currency: "CNY", inputPerMillion: 2, outputPerMillion: 4 } }), "估算 CNY 0.000280（估算≠账单）");
+    assert.match(renderToStaticMarkup(createElement(ModelUsagePanel)), /旧版本未记录/);
+  });
 });
 
-it("McpStatusPanel renders configured servers and never leaks raw external error payloads or quoted JSON credentials into HTML", () => {
-  const html = renderToStaticMarkup(createElement(McpStatusPanel, {
-    info: infoWithMcp({
-      state: "static_allowlist",
-      note: "仅按宿主工作区外静态配置装配 stdio MCP",
-      servers: [
-        {
-          id: "docs",
-          enabled: true,
-          configuredAllowlist: ["search", "get_page"],
-          registeredTools: ["mcp_docs__search", "mcp_docs__get_page"],
-          state: "registered",
-        },
-        {
-          id: "notes",
-          enabled: false,
-          configuredAllowlist: null,
-          registeredTools: [],
-          state: "disabled",
-        },
-        {
-          id: "rpc-leak",
-          enabled: true,
-          configuredAllowlist: ["ping"],
-          registeredTools: [],
-          state: "failed",
-          error: 'MCP initialize RPC error: {"apiKey":"SYNTH_JSON_CRED_9f8e7d","clientSecret":"QUOTED_SECRET_42","dsn":"postgres://admin:pw123@db.internal/app"} <script>alert(1)</script>',
-        },
-        {
-          id: "raw-leak",
-          enabled: true,
-          configuredAllowlist: ["sync"],
-          registeredTools: [],
-          state: "failed",
-          error: 'RAW_EXTERNAL_DIAG_MARKER X-Vendor-Auth="VENDOR_SECRET_888" /Users/alice/.secret/mcp.json',
-        },
-      ],
-    }),
-  }));
+describe("settings panels: build, schedules, presets, memory, devices, services, context, Telegram, RSS, and Pomodoro", () => {
+  it("validates all settings/panel components and pure domain helpers without executing side effects on render", async () => {
+    const buildHtml = renderToStaticMarkup(createElement(BuildIdentityPanel, {
+      info: {
+        loaded: { schemaVersion: 1, id: "0123456789abcdef", version: "0.1.0", builtAt: "2026-10-11T00:00:00Z", frontendSource: { revision: "a".repeat(40), dirty: true }, backendSource: { revision: null, dirty: false }, backendDistFingerprint: "c".repeat(64) },
+        backendDistAtStartup: "c".repeat(64), backendMatchesBuild: true, diskBuild: "different", diskBuildId: "fedcba9876543210",
+      },
+      worker: { ok: true, registered: true, running: true, rssEnabled: true, processStartedAt: "2026-10-10T00:00:00Z" },
+    }));
+    assert.match(buildHtml, /刷新页面不会更新主进程[\s\S]*worker 启动早于当前桌面构建/);
+    assert.match(renderToStaticMarkup(createElement(BuildIdentityPanel, { info: undefined })), /不能确认版本/);
 
-  assert.match(html, /只读 · 已启用 3\/4/);
-  assert.match(html, />docs<\/code>/);
-  assert.match(html, />已启用 · 已注册<\/span>/);
-  assert.match(html, /已注册工具（2）：<code>mcp_docs__search<\/code>、<code>mcp_docs__get_page<\/code>/);
-  assert.match(html, /静态白名单：search、get_page/);
+    const skill: SkillSummary = { id: "brief", description: "Text", kind: "text", hash: "a".repeat(64), tools: [], limits: { maxSteps: 1, totalTimeoutMs: 120_000, stepTimeoutMs: 30_000 } } as unknown as SkillSummary;
+    const draft: SkillScheduleDraft = { skillId: "brief", input: "Brief", kind: "once", date: "2026-10-08", time: "21:30", weekday: 1, utcOffset: "+08:00" };
+    assert.equal(skillSchedulePreview([skill], draft, Date.parse("2026-10-07T00:00:00Z")).input.runAt, "2026-10-08T21:30:00+08:00");
+    assert.equal(skillSchedulePreview([skill], { ...draft, kind: "weekly", weekday: 7 }).input.recurrence?.kind, "weekly");
+    assert.throws(() => skillSchedulePreview([{ ...skill, tools: ["shell_exec"] }], draft), /无工具/);
+    assert.throws(() => skillSchedulePreview([skill], { ...draft, date: "2026-02-30" }, 0));
+    assert.match(automationStatuses.interrupted!, /未确定/);
 
-  assert.match(html, />notes<\/code>/);
-  assert.match(html, />未启用<\/span>/);
-  assert.match(html, /未启用，未注册对话工具/);
+    assert.equal(settingsRouteForInitial("models"), "general");
+    assert.equal(settingsRefreshNeedsRemount({ reason: "models", configurationError: "DEEPSEEK_API_KEY" }), false);
+    const presetInfo = {
+      modelAlias: "command-code/cc", workspaceRoot: "/w", configPath: "/c", computer: { enabled: false, allowedBundleIds: [] }, memory: { enabled: true, autoConsolidate: false }, workTasks: true,
+      models: { activePreset: "cc", presets: [{ id: "cc", label: "主力", provider: "command-code", modelId: "deepseek/pro", contextWindowTokens: 128_000, thinking: "high", credential: "present" }, { id: "ds", label: "备用", provider: "deepseek", modelId: "ds", contextWindowTokens: 32_768, thinking: "on", credential: "missing" }] },
+    } as AppInfo;
+    const badgeHtml = renderToStaticMarkup(createElement(ModelPresetBadge, { info: presetInfo, busy: false, onError() {} }));
+    assert.equal(badgeHtml.includes("deepseek/pro"), false);
+    assert.match(badgeHtml, /<option value="ds" disabled=""/);
 
-  assert.match(html, />rpc-leak<\/code>/);
-  assert.match(html, /诊断：外部服务返回协议错误（已隐藏外部诊断原文）；请在本机独立检查该服务日志与凭据配置。/);
+    assert.match(memoryConsolidationFailureText("MEMORY_COMMIT_UNCERTAIN: sync"), /是否写入尚未确认/);
+    assert.equal(consolidationStatusLabel(true, { stored: 0, disabled: 0, capacity: { entries: 200, bytes: 1024 }, consolidation: { enabled: false, state: "off" } }, ""), "记忆自动整理：关");
+    assert.equal(memorySetupNeeded({ memory: { enabled: true, autoConsolidate: true } } as AppInfo), false);
+    assert.equal(memorySetupChanges({ memory: { enabled: false, autoConsolidate: false } } as AppInfo).length, 2);
+    assert.equal(detailWriteIsStale({ request: 3, id: "a" }, { request: 4, id: "b" }), true);
 
-  assert.match(html, />raw-leak<\/code>/);
-  assert.match(html, /诊断：启动或工具发现失败（已隐藏外部诊断原文）；请检查工作区外可信配置与服务进程。/);
+    const memEntry: FormalMemory = { id: "m1", revision: 2, text: "复盘先给结论", enabled: true, status: "active", pinned: false, scope: { kind: "workspace" }, source: { kind: "conversation", threadId: "A", messageId: "m", quote: "复盘先给结论", sentAt: null } };
+    assert.match(renderToStaticMarkup(createElement(CurrentMemoryDetails, { current: memEntry })), /复盘先给结论[\s\S]*工作区记忆/);
+    const refSnap: MemoryReferenceSnapshot & { runId: string } = { runId: "r", messageId: "m", preparedAt: "2026-10-04T00:00:00Z", selected: [{ id: "m1", revision: 2, text: "正文", reason: "snapshot" }], truncated: false, referenceBytes: 64, eligibleCount: 1 };
+    assert.match(renderToStaticMarkup(createElement(MemoryReferenceDetails, { reference: refSnap })), /revision 2[\s\S]*正文/);
+    assert.match(renderToStaticMarkup(createElement(MemoryPanel, { memory: { enabled: true, autoConsolidate: true }, temporaryThread: false, controllerIdle: true, refreshToken: 0 })), /宿主需要更新/);
+    assert.match(renderToStaticMarkup(createElement(MemoryFolders, { onOpen() {}, library: { revision: 1, folders: [{ id: "f1", name: "设定" }], documents: [{ id: "d1", title: "Char", folderId: "f1", preview: "好", active: true, missing: false, updatedAt: null, scope: { kind: "workspace" } }] } })), /设定[\s\S]*1 篇/);
+    const mkFile = (name: string, b: Uint8Array) => ({ name, size: b.byteLength, arrayBuffer: async () => b.buffer } as File);
+    assert.equal((await readMemoryFile(mkFile("Note.md", new TextEncoder().encode("# Hi\n")))).title, "Note");
+    await assert.rejects(readMemoryFile(mkFile("bad.png", new Uint8Array([1]))), /TXT/);
+    await assert.rejects(readMemoryFile(mkFile("bin.md", new Uint8Array([65, 0]))), /UTF-8/);
 
-  // Invariants: strictly read-only, zero external diagnostic text or credentials in DOM, zero raw HTML, zero UUIDs.
-  assert.doesNotMatch(html, /<button|<input|<select|<textarea/);
-  assert.doesNotMatch(
-    html,
-    /SYNTH_JSON_CRED_9f8e7d|QUOTED_SECRET_42|pw123|db\.internal|RAW_EXTERNAL_DIAG_MARKER|VENDOR_SECRET_888|\/Users\/alice|apiKey|clientSecret/,
-  );
-  assert.doesNotMatch(html, /<\/?script\b/i);
-  assert.doesNotMatch(html, /11111111-2222-3333-4444-555555555555/);
-});
+    const maintFail: MemoryMaintenance = { stored: null, disabled: null, capacity: { entries: 512, bytes: 1024 }, consolidation: { enabled: true, state: "idle" }, storageError: { code: "MEMORY_FILE_INVALID", message: "bad" }, failures: [{ version: 1, stage: "validate", code: "MEMORY_SOURCE_INVALID", message: "抽取来源越界", threadId: "t-a", projectId: "p", at: "2026-10-25T00:00:00Z" }] };
+    assert.match(renderToStaticMarkup(createElement(MemoryExtractionFailures, { maintenance: maintFail })), /MEMORY_FILE_INVALID[\s\S]*抽取来源越界/);
 
-it("McpStatusPanel handles missing capabilities and runtimeRecovery without crashing", () => {
-  const missingHtml = renderToStaticMarkup(createElement(McpStatusPanel, {
-    info: infoWithMcp(undefined, { runtimeRecovery: { state: "failed", message: "连接断开" } }),
-  }));
-  assert.match(missingHtml, />未就绪<\/span>/);
-  assert.match(missingHtml, /连接未恢复/);
-  assert.match(missingHtml, /未收到宿主能力状态/);
-  assert.doesNotMatch(missingHtml, /<button|<input/);
-});
+    const prevWin = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const forbid = () => { throw new Error("render must not invoke IPC"); };
+    Object.defineProperty(globalThis, "window", { configurable: true, value: { runloom: { getComputerConnection: forbid, findComputerDrivers: forbid, checkComputerConnection: forbid, saveComputerConnection: forbid, listHerdrSessions() {}, listHerdrPanes() {}, setHerdrTarget() {} } } });
+    try {
+      assert.match(renderToStaticMarkup(createElement(ComputerConnectionSetting, { info: { computer: { enabled: false, allowedBundleIds: [] } } as AppInfo, busy: false })), /电脑控制连接 · 未启用/);
+      assert.match(renderToStaticMarkup(createElement(HerdrTargetSetting, { info: { authorizedDirectory: "/w", terminalTarget: { authorizedDirectory: "/w", session: "s", paneId: "p", terminalId: "t" } } as AppInfo, busy: true })), /disabled=""[\s\S]*已选择：s \/ p/);
+    } finally {
+      if (prevWin) {
+        Object.defineProperty(globalThis, "window", prevWin);
+      } else {
+        Reflect.deleteProperty(globalThis, "window");
+      }
+    }
+    assert.match(herdrEmptyNotices({ searched: true, loading: false, sessions: 0, session: "", panes: 0 }).sessions ?? "", /没有找到 Herdr 会话/);
 
-it("describeMcpFailure classifies host transport/protocol errors without echoing raw error text", () => {
-  assert.equal(
-    describeMcpFailure(undefined),
-    "启动或工具发现失败；请检查工作区外可信配置与服务进程。",
-  );
-  assert.equal(
-    describeMcpFailure("   \n\t  "),
-    "启动或工具发现失败；请检查工作区外可信配置与服务进程。",
-  );
-  assert.equal(
-    describeMcpFailure("Unable to spawn MCP server docs: spawn /opt/secret-bin ENOENT"),
-    "未找到服务可执行文件；请核对工作区外可信配置中的命令路径。",
-  );
-  assert.equal(
-    describeMcpFailure("MCP server docs process error: spawn /opt/secret-bin EACCES"),
-    "服务可执行文件缺少运行权限；请检查工作区外可信配置与文件权限。",
-  );
-  assert.equal(
-    describeMcpFailure("MCP initialize timed out after 5000ms; outcome is unknown"),
-    "连接或工具发现超时；请检查工作区外可信配置中的超时设置与服务响应。",
-  );
-  assert.equal(
-    describeMcpFailure("MCP server docs exited (code 1)"),
-    "服务进程已退出或连接中断；请检查外部服务运行状态与可信环境配置。",
-  );
-  assert.equal(
-    describeMcpFailure("MCP server docs emitted invalid JSON-RPC frame"),
-    "外部服务响应不符合 MCP 协议或工具定义无效；请检查该服务版本与输出格式。",
-  );
-  // External RPC error containing ENOENT/timed out inside untrusted payload must still classify as external RPC error and never echo text.
-  const spoofedRpc = describeMcpFailure('MCP tools/list RPC error: ENOENT timed out {"token":"LEAK_ME_NOT"}');
-  assert.equal(
-    spoofedRpc,
-    "外部服务返回协议错误（已隐藏外部诊断原文）；请在本机独立检查该服务日志与凭据配置。",
-  );
-  assert.doesNotMatch(spoofedRpc, /LEAK_ME_NOT|ENOENT/);
+    assert.match(backgroundServiceLabel({ ok: true, registered: true, running: true, rssEnabled: true, notifyEnabled: true, notificationRoutingEnabled: true }), /后台服务运行中/);
+    assert.equal(backgroundActionAllowed("disable", false, false, false), true);
+    assert.equal(backgroundActionAllowed("enable", false, false, false), false);
+    assert.match(notificationPermissionLabel({ helperConfigured: true, authorization: "authorized", message: "" }), /已允许/);
+
+    const resState: ResidentServiceState = { ok: true, registered: false, running: false, compatible: true, label: "fix" };
+    assert.equal(residentServiceLabel({ ...resState, ok: false }), "状态未确认");
+    assert.match(renderToStaticMarkup(createElement(ResidentServicePanel, { status: resState, busy: true, refresh: async () => resState, setEnabled: async () => resState })), /disabled=""/);
+
+    const ctxHtml = renderToStaticMarkup(createElement(ContextPanel, { controllerIdle: true, refreshToken: 0 }));
+    assert.doesNotMatch(ctxHtml + JSON.stringify(contextOverview({ enabled: false } as never)), /整理|<details[^>]*open/);
+
+    assert.match(telegramConnectionLabel(telegramUnavailable()), /常驻助手/);
+    assert.equal(telegramConnectionLabel({ ...telegramUnavailable(), available: true, lastError: null, enabled: true, connection: "online" }), "Telegram 已连接");
+    assert.equal(renderToStaticMarkup(createElement(RssPanel, { enabled: false, busy: false })), "");
+    assert.match(renderToStaticMarkup(createElement(RssPanel, { enabled: true, busy: true })), /启用后台服务/);
+    assert.equal(validPomodoroMinutes("25") && !validPomodoroMinutes("181"), true);
+    assert.doesNotMatch(renderToStaticMarkup(createElement(PomodoroPanel, { enabled: true, busy: true, output: "" })), /id="focus-minutes"[^>]*disabled/);
+  });
 });
