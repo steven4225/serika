@@ -19,12 +19,7 @@ export interface TaskUpgradeRow {
 export interface TaskUpgradePlan {
   blocked: boolean;
   reasons: string[];
-  counts: {
-    arrangements: number;
-    workTasks: number;
-    recurring: number;
-    from: Record<string, number>;
-  };
+  counts: { arrangements: number; workTasks: number; recurring: number; from: Record<string, number> };
   rows: TaskUpgradeRow[];
 }
 
@@ -38,92 +33,69 @@ export interface TaskUpgradeReceipt {
 }
 
 const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 function assertAuthorizedCopy(dataDirectory: string): string {
-  const directory = resolve(dataDirectory);
-  const blocked = [resolve(homedir(), ".serika"), resolve(homedir(), ".config", "serika")];
-  for (const block of blocked) {
-    if (directory === block || directory.startsWith(`${block}${sep}`)) {
-      throw new Error("拒绝操作日用 home；只允许已授权副本");
-    }
+  const dir = resolve(dataDirectory);
+  for (const block of [resolve(homedir(), ".serika"), resolve(homedir(), ".config", "serika")]) {
+    if (dir === block || dir.startsWith(`${block}${sep}`)) throw new Error("拒绝操作日用 home；只允许已授权副本");
   }
-  return directory;
+  return dir;
 }
 
-function mapArrangement(task: LegacyTaskRecord): TaskRecordV4 {
-  const status = task.status === "scheduled" || task.status === "failed" || task.status === "interrupted" ? "pending" : task.status;
-  return { ...task, kind: "arrangement", status };
-}
+const mapArrangement = (t: LegacyTaskRecord): TaskRecordV4 => ({
+  ...t, kind: "arrangement",
+  status: t.status === "scheduled" || t.status === "failed" || t.status === "interrupted" ? "pending" : t.status,
+});
 
-function bump(counts: Record<string, number>, status: string): void {
-  counts[status] = (counts[status] ?? 0) + 1;
-}
+const legacyWorkStatus = (t: WorkTask): string =>
+  t.status === "running" || t.status === "completed" || t.status === "cancelled" ? t.status
+    : t.effectReviewRequired ? "needs_review" : t.acceptanceOpen ? "awaiting_acceptance"
+    : t.runIds.length === 0 && t.delivery === null ? "ready" : "paused";
 
 export function planTaskUpgrade(tasksValue: unknown | null, workTasksValue: unknown | null): { plan: TaskUpgradePlan; document?: ReturnType<typeof validateTaskDocument> } {
   const reasons: string[] = [];
   const from: Record<string, number> = {};
   const rows: TaskUpgradeRow[] = [];
-  const arrangements = tasksValue === null ? [] : readLegacyTaskDocument(tasksValue).tasks.map(mapArrangement);
-  const recurring = tasksValue === null ? [] : readLegacyTaskDocument(tasksValue).recurringTasks;
-  const legacyTasks = tasksValue === null ? [] : readLegacyTaskDocument(tasksValue).tasks;
+  const bump = (key: string) => { from[key] = (from[key] ?? 0) + 1; };
+  const legacyDoc = tasksValue === null ? { tasks: [], recurringTasks: [] } : readLegacyTaskDocument(tasksValue);
+  const arrangements = legacyDoc.tasks.map(mapArrangement);
   const workTasks = workTasksValue === null ? [] : mapLegacyWorkTasks(workTasksValue);
-  for (const task of legacyTasks) bump(from, `arrangement:${task.status}`);
-  if (workTasksValue !== null && isRecord(workTasksValue) && Array.isArray(workTasksValue.tasks)) {
-    for (const task of workTasksValue.tasks) {
-      if (isRecord(task) && typeof task.status === "string") bump(from, `work:${task.status}`);
-    }
+  for (const t of legacyDoc.tasks) {
+    bump(`arrangement:${t.status}`);
+    rows.push({ id: t.id, kind: "arrangement", from: t.status, to: mapArrangement(t).status, effectReviewRequired: false, acceptanceOpen: false });
+    if (t.status === "running") reasons.push(`未结算定时实例 ${t.id}`);
   }
-  for (const task of legacyTasks) {
-    rows.push({ id: task.id, kind: "arrangement", from: task.status, to: mapArrangement(task).status, effectReviewRequired: false, acceptanceOpen: false });
-    if (task.status === "running") reasons.push(`未结算定时实例 ${task.id}`);
+  if (isRecord(workTasksValue) && Array.isArray(workTasksValue.tasks)) {
+    for (const t of workTasksValue.tasks) if (isRecord(t) && typeof t.status === "string") bump(`work:${t.status}`);
   }
-  for (const task of workTasks) {
-    const fromStatus = legacyWorkStatus(task);
-    rows.push({ id: task.id, kind: "work", from: fromStatus, to: task.status, effectReviewRequired: task.effectReviewRequired, acceptanceOpen: task.acceptanceOpen });
-    if (task.status === "running") reasons.push(`未结算工作任务 ${task.id}`);
+  for (const t of workTasks) {
+    rows.push({ id: t.id, kind: "work", from: legacyWorkStatus(t), to: t.status, effectReviewRequired: t.effectReviewRequired, acceptanceOpen: t.acceptanceOpen });
+    if (t.status === "running") reasons.push(`未结算工作任务 ${t.id}`);
   }
-  const ids = [...arrangements, ...workTasks].map((task) => task.id);
+  const ids = [...arrangements, ...workTasks].map(t => t.id);
   if (new Set(ids).size !== ids.length) reasons.push("任务 ID 冲突");
-  const operations = [...arrangements, ...workTasks, ...recurring].flatMap((task) => task.creation ? [task.creation.operationId] : []);
-  if (new Set(operations).size !== operations.length) reasons.push("创建键冲突");
+  const ops = [...arrangements, ...workTasks, ...legacyDoc.recurringTasks].flatMap(t => t.creation ? [t.creation.operationId] : []);
+  if (new Set(ops).size !== ops.length) reasons.push("创建键冲突");
   let document: ReturnType<typeof validateTaskDocument> | undefined;
   if (reasons.length === 0) {
     try {
-      document = validateTaskDocument({ version: 5, tasks: [...workTasks, ...arrangements], recurringTasks: recurring });
-      const bytes = Buffer.byteLength(`${JSON.stringify(document)}\n`, "utf8");
-      if (bytes > TASK_FILE_MAX_BYTES) reasons.push("合并后的 tasks.json 超过 16 MiB，未截断");
+      document = validateTaskDocument({ version: 5, tasks: [...workTasks, ...arrangements], recurringTasks: legacyDoc.recurringTasks });
+      if (Buffer.byteLength(`${JSON.stringify(document)}\n`, "utf8") > TASK_FILE_MAX_BYTES) reasons.push("合并后的 tasks.json 超过 16 MiB，未截断");
     } catch (error) {
       reasons.push(error instanceof Error ? error.message : "合并结果无法通过 v5 校验");
     }
   }
   return {
-    plan: {
-      blocked: reasons.length > 0,
-      reasons,
-      counts: { arrangements: arrangements.length, workTasks: workTasks.length, recurring: recurring.length, from },
-      rows,
-    },
-    ...(document === undefined || reasons.length > 0 ? {} : { document }),
+    plan: { blocked: reasons.length > 0, reasons, counts: { arrangements: arrangements.length, workTasks: workTasks.length, recurring: legacyDoc.recurringTasks.length, from }, rows },
+    ...(document && reasons.length === 0 ? { document } : {}),
   };
-}
-
-function legacyWorkStatus(task: WorkTask): string {
-  if (task.status === "running" || task.status === "completed" || task.status === "cancelled") return task.status;
-  if (task.effectReviewRequired) return "needs_review";
-  if (task.acceptanceOpen) return "awaiting_acceptance";
-  if (task.runIds.length === 0 && task.delivery === null) return "ready";
-  return "paused";
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 async function readOptional(path: string, max: number): Promise<{ bytes: Buffer; value: unknown } | null> {
   try {
     const stats = await lstat(path);
-    if (!stats.isFile() || stats.isSymbolicLink()) throw new Error(`${path} 不是普通文件`);
-    if (stats.size > max) throw new Error(`${path} 超过读取限额`);
+    if (!stats.isFile() || stats.isSymbolicLink() || stats.size > max) throw new Error(`${path} 非法或超限`);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
@@ -133,64 +105,52 @@ async function readOptional(path: string, max: number): Promise<{ bytes: Buffer;
 }
 
 async function writeNew(path: string, text: string): Promise<void> {
-  const temporary = `${path}.${randomUUID()}.tmp`;
-  const handle = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-  try {
-    await handle.writeFile(text, "utf8");
-    await handle.sync();
-  } finally { await handle.close(); }
-  await rename(temporary, path);
-  const directory = await open(dirname(path), "r");
-  try { await directory.sync(); } finally { await directory.close(); }
+  const tmp = `${path}.${randomUUID()}.tmp`;
+  const handle = await open(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  try { await handle.writeFile(text, "utf8"); await handle.sync(); } finally { await handle.close(); }
+  await rename(tmp, path);
+  const dir = await open(dirname(path), "r");
+  try { await dir.sync(); } finally { await dir.close(); }
 }
 
 export async function upgradeTaskCopy(input: { dataDirectory: string; dryRun?: boolean }): Promise<TaskUpgradePlan & { dryRun: boolean; receipt?: TaskUpgradeReceipt }> {
-  const directory = assertAuthorizedCopy(input.dataDirectory);
-  const tasksPath = join(directory, "tasks.json");
-  const workPath = join(directory, "work-tasks.json");
-  const tasks = await readOptional(tasksPath, TASK_FILE_MAX_BYTES);
-  const work = await readOptional(workPath, WORK_TASK_FILE_MAX_BYTES);
-  if (tasks !== null && isRecord(tasks.value) && tasks.value.version === 5) {
-    if (work !== null) throw new Error("tasks.json 已是 v5，同时仍有 work-tasks.json；未合并");
-    const document = validateTaskDocument(tasks.value);
+  const dir = assertAuthorizedCopy(input.dataDirectory);
+  const tasksPath = join(dir, "tasks.json"), workPath = join(dir, "work-tasks.json");
+  const tasks = await readOptional(tasksPath, TASK_FILE_MAX_BYTES), work = await readOptional(workPath, WORK_TASK_FILE_MAX_BYTES);
+  if (tasks && isRecord(tasks.value) && tasks.value.version === 5) {
+    if (work) throw new Error("tasks.json 已是 v5，同时仍有 work-tasks.json；未合并");
+    const doc = validateTaskDocument(tasks.value);
     return { dryRun: input.dryRun === true, blocked: false, reasons: [], counts: {
-      arrangements: document.tasks.filter((task) => task.kind === "arrangement").length,
-      workTasks: document.tasks.filter((task) => task.kind === "work").length,
-      recurring: document.recurringTasks.length, from: {},
+      arrangements: doc.tasks.filter(t => t.kind === "arrangement").length,
+      workTasks: doc.tasks.filter(t => t.kind === "work").length,
+      recurring: doc.recurringTasks.length, from: {},
     }, rows: [] };
   }
   const planned = planTaskUpgrade(tasks?.value ?? null, work?.value ?? null);
-  if (input.dryRun === true || planned.plan.blocked || planned.document === undefined) {
-    return { ...planned.plan, dryRun: input.dryRun === true };
-  }
+  if (input.dryRun === true || planned.plan.blocked || !planned.document) return { ...planned.plan, dryRun: input.dryRun === true };
   const locks = [];
   for (const path of [tasksPath, workPath]) {
     const lock = await tryAcquireFlock(`${path}.lock`);
-    if (lock === null) throw new Error("任务文件正被写入；未升级");
+    if (!lock) throw new Error("任务文件正被写入；未升级");
     locks.push(lock);
   }
   try {
-    const againTasks = await readOptional(tasksPath, TASK_FILE_MAX_BYTES);
-    const againWork = await readOptional(workPath, WORK_TASK_FILE_MAX_BYTES);
+    const [againTasks, againWork] = await Promise.all([readOptional(tasksPath, TASK_FILE_MAX_BYTES), readOptional(workPath, WORK_TASK_FILE_MAX_BYTES)]);
     if (sha(againTasks?.bytes ?? Buffer.alloc(0)) !== sha(tasks?.bytes ?? Buffer.alloc(0)) || sha(againWork?.bytes ?? Buffer.alloc(0)) !== sha(work?.bytes ?? Buffer.alloc(0))) {
       throw new Error("升级期间源文件已变化；未写入");
     }
     const text = `${JSON.stringify(planned.document)}\n`;
-    if (tasks !== null) await writeFile(join(directory, "tasks.json.pre-v5"), tasks.bytes, { flag: "wx", mode: 0o600 });
+    if (tasks) await writeFile(join(dir, "tasks.json.pre-v5"), tasks.bytes, { flag: "wx", mode: 0o600 });
     await writeNew(tasksPath, text);
+    if (work) await rename(workPath, join(dir, "work-tasks.json.pre-v5"));
     const receipt: TaskUpgradeReceipt = {
-      version: 1,
-      dataDirectory: directory,
-      tasksBeforeSha256: tasks === null ? null : sha(tasks.bytes),
-      workTasksBeforeSha256: work === null ? null : sha(work.bytes),
+      version: 1, dataDirectory: dir,
+      tasksBeforeSha256: tasks ? sha(tasks.bytes) : null,
+      workTasksBeforeSha256: work ? sha(work.bytes) : null,
       tasksAfterSha256: sha(Buffer.from(text)),
-      legacyWorkTaskRenamed: work === null,
+      legacyWorkTaskRenamed: true,
     };
-    if (work !== null) {
-      await rename(workPath, join(directory, "work-tasks.json.pre-v5"));
-      receipt.legacyWorkTaskRenamed = true;
-    }
-    await writeFile(join(directory, "tasks-v5-upgrade.json"), `${JSON.stringify(receipt)}\n`, { mode: 0o600 });
+    await writeFile(join(dir, "tasks-v5-upgrade.json"), `${JSON.stringify(receipt)}\n`, { mode: 0o600 });
     return { ...planned.plan, dryRun: false, receipt };
   } finally {
     for (const lock of locks.reverse()) await lock.release();
@@ -198,25 +158,21 @@ export async function upgradeTaskCopy(input: { dataDirectory: string; dryRun?: b
 }
 
 export async function rollbackTaskCopy(input: { dataDirectory: string }): Promise<{ restored: true }> {
-  const directory = assertAuthorizedCopy(input.dataDirectory);
-  const receiptPath = join(directory, "tasks-v5-upgrade.json");
+  const dir = assertAuthorizedCopy(input.dataDirectory);
+  const receiptPath = join(dir, "tasks-v5-upgrade.json"), tasksPath = join(dir, "tasks.json");
   const receipt = JSON.parse(await readFile(receiptPath, "utf8")) as TaskUpgradeReceipt;
-  const tasksPath = join(directory, "tasks.json");
-  const current = await readFile(tasksPath);
-  if (sha(current) !== receipt.tasksAfterSha256) throw new Error("升级后已有新写入；停止回滚，不用备份覆盖副作用");
-  const tasksBackup = join(directory, "tasks.json.pre-v5");
-  const workBackup = join(directory, "work-tasks.json.pre-v5");
+  if (sha(await readFile(tasksPath)) !== receipt.tasksAfterSha256) throw new Error("升级后已有新写入；停止回滚，不用备份覆盖副作用");
   if (receipt.tasksBeforeSha256 === null) await rm(tasksPath);
   else {
-    const original = await readFile(tasksBackup);
+    const backup = join(dir, "tasks.json.pre-v5"), original = await readFile(backup);
     if (sha(original) !== receipt.tasksBeforeSha256) throw new Error("定时任务备份 SHA 不符；未回滚");
     await writeNew(tasksPath, original.toString("utf8"));
-    await rm(tasksBackup);
+    await rm(backup);
   }
   if (receipt.workTasksBeforeSha256 !== null) {
-    const original = await readFile(workBackup);
+    const backup = join(dir, "work-tasks.json.pre-v5"), original = await readFile(backup);
     if (sha(original) !== receipt.workTasksBeforeSha256) throw new Error("工作任务备份 SHA 不符；未回滚");
-    await rename(workBackup, join(directory, "work-tasks.json"));
+    await rename(backup, join(dir, "work-tasks.json"));
   }
   await rm(receiptPath);
   return { restored: true };

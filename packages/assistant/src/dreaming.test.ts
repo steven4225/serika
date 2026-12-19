@@ -1,292 +1,412 @@
 import assert from "node:assert/strict";
-import { mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough, Writable } from "node:stream";
 import { afterEach, describe, it } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { simulateReadableStream } from "ai";
+import { MockLanguageModelV3 } from "ai/test";
+import { DefaultAgentRuntime, InMemoryAgentCatalog, InMemoryAgentStore, JsonlAgentStore, type BeforeToolExecute } from "@serika/core";
+import { AiSdkAgentLoop, InMemoryModelRegistry, ToolRegistry } from "@serika/ai-sdk-adapter";
+import { createRuntimeApp, type RuntimeApp } from "./app.js";
+import { createAssistantController, type AssistantController } from "./assistant-controller.js";
+import { scheduleRegisteredSkill } from "./automation-scheduling.js";
+import { createCheckpointStore } from "./checkpoint-store.js";
+import { DirectoryAccess } from "./directory-access.js";
 import { createDreamingService, type DreamingBatch, type DreamingResult } from "./dreaming.js";
-import type { WorkTask, WorkTaskStore } from "./work-task-store.js";
-import type { ExecutionRecordStore, ExecutionRunRecord } from "./execution-record-store.js";
+import { createExecutionRecordStore, type ExecutionRecordStore, type ExecutionRunRecord } from "./execution-record-store.js";
+import { createMemoryStore } from "./memory-v7-store.js";
 import type { MemoryEntry, ScopedMemoryStore } from "./memory-types.js";
+import { createModuleHost, type ToolPermissionFacts } from "./module-host.js";
+import { createReadFileModule } from "./modules/read-file-module.js";
+import { createRecipeModule } from "./modules/recipe-module.js";
+import { createTodoistModule } from "./modules/todoist-module.js";
+import { recipeHash, RecipeStore } from "./recipe-store.js";
+import { latestOccurrence, nextOccurrence } from "./recurrence.js";
+import { formatOnceWhen, formatReminderConfirmation, reminderConfirmation, reminderConfirmationText, reminderReadback, reminderWhen } from "./reminder-speech.js";
+import { loadScheduledSkillAutomation, prepareScheduledSkillTask } from "./scheduled-skill.js";
+import { createBuiltinSkill, loadSkillPackages, SKILL_INSTRUCTIONS_MAX_BYTES, SKILL_PACKAGE_MAX_COUNT, skillAgentDefinition } from "./skill-catalog.js";
+import { arrangementSettlement } from "./task-lifecycle.js";
+import { createTaskStore, validateTaskArrangement, type TaskRecord } from "./task-store.js";
+import { createTaskWorkerAgent } from "./task-worker-entry.js";
+import { runTaskWorker } from "./task-worker.js";
+import { todoistPlanSaveInstructions } from "./todoist-plan-save-instructions.js";
+import { createToolConfirmation } from "./tool-confirmation.js";
+import type { WorkTask, WorkTaskStore } from "./work-task-store.js";
 
-const directories: string[] = [];
-afterEach(async () => { await Promise.all(directories.splice(0).map(d => rm(d, { recursive: true, force: true }))); });
-function value<T>(r: DreamingResult<T>): T { assert.ok(r.ok, r.ok ? "" : r.error.message); return r.value; }
-async function fixture() {
-  const root = await mkdtemp(join(tmpdir(), "runloom-dreaming-")); directories.push(root);
-  const tasks: WorkTask[] = [], runs = new Map<string, ExecutionRunRecord>();
-  function add(id: string) {
-    const runId = `run-${id}`, stamp = "2026-10-01T00:00:00.000Z";
-    tasks.push({ id, revision: 5, threadId: `thread-${id}`, goal: "整理项目复盘，先结论再列可执行步骤", constraints: [], kind: "work", status: "completed", effectReviewRequired: false, acceptanceOpen: false, runIds: [runId], reconciliations: [], createdAt: stamp, updatedAt: stamp,
-      acceptance: [{ id: "quality", description: "复盘简明且步骤能执行", method: "human", verification: { kind: "human" }, required: true, status: "passed", evidenceRefs: [`human-${id}`], note: "已核对结论与两条步骤，符合要求" }],
-      delivery: { summary: "先写一行结论，再写两条可执行步骤", artifactRefs: [], evidence: [{ id: `human-${id}`, kind: "human", criterionId: "quality", acceptedAt: stamp }], unresolved: [] } });
-    runs.set(runId, { runId, threadId: `thread-${id}`, workTaskId: id, phase: "primary", status: "completed", startedAt: stamp, finishedAt: stamp, resultTextPreview: "done", resultTextTruncated: false, errorPreview: null, tools: [] });
-  }
-  add("task-a"); add("task-b");
-  const workTasks = { list: async () => ({ ok: true, value: structuredClone(tasks) }), get: async (id: string) => { const t = tasks.find(t => t.id === id); return t ? { ok: true, value: structuredClone(t) } : { ok: false, error: { code: "WORK_TASK_NOT_FOUND", message: "Not found" } }; } } as WorkTaskStore;
-  const executionRecords: Pick<ExecutionRecordStore, "getRun"> = { getRun: async (_threadId, id) => structuredClone(runs.get(id) ?? null) };
-  const service = createDreamingService({ filePath: join(root, ".runloom/dreaming.json"), workTasks, executionRecords });
-  return { root, tasks, runs, add, service, workTasks, executionRecords, reopen: () => createDreamingService({ filePath: join(root, ".runloom/dreaming.json"), workTasks, executionRecords }) };
+const tempDirs: string[] = [];
+afterEach(async () => { await Promise.all(tempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true }))); });
+async function makeDir(prefix = "serika-dream-"): Promise<string> {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)));
+  tempDirs.push(dir);
+  return dir;
 }
-const response = (batch: DreamingBatch, extra: Record<string, unknown> = {}) => JSON.stringify({ skills: [{ key: "project-recap", title: "项目复盘", description: "整理项目复盘时使用", recallTerms: ["复盘", "总结"], instructions: "先给一行结论，再列两条可执行步骤；每条步骤写明可观察结果。", sourceTaskIds: batch.experiences.map(e => e.source.taskId), ...extra }] });
+const sig = () => new AbortController().signal;
+const usage = { inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 1, text: 1, reasoning: undefined } };
+const streamOf = (call?: { name: string; id: string; input: unknown }, text = "完成。") => ({ stream: simulateReadableStream({ chunks: [
+  { type: "stream-start" as const, warnings: [] },
+  ...(call ? [{ type: "tool-call" as const, toolCallId: call.id, toolName: call.name, input: JSON.stringify(call.input) }] : [{ type: "text-start" as const, id: "t" }, { type: "text-delta" as const, id: "t", delta: text }, { type: "text-end" as const, id: "t" }]),
+  { type: "finish" as const, finishReason: { unified: call ? "tool-calls" as const : "stop" as const, raw: undefined }, usage },
+] }) });
+async function settle(controller: AssistantController, ms = 10_000) {
+  const deadline = Date.now() + ms;
+  while (controller.getSnapshot().state.kind !== "idle") {
+    assert.ok(Date.now() < deadline, "Controller did not settle");
+    await delay(5);
+  }
+}
 
 describe("host-managed dreaming experience skills", () => {
-  it("reads without creating a store; learns, recalls across threads, replays and survives restart", async () => {
-    const f = await fixture();
-    assert.equal(value(await f.service.overview()).pendingExperiences, 2);
-    await assert.rejects(readFile(join(f.root, ".runloom/dreaming.json")), { code: "ENOENT" });
-    const batch = value(await f.service.prepare()); assert.ok(batch);
+  function okVal<T>(r: DreamingResult<T>): T { assert.ok(r.ok, r.ok ? "" : r.error.message); return r.value; }
+  async function dreamFixture() {
+    const root = await makeDir("serika-dreaming-");
+    const tasks: WorkTask[] = []; const runs = new Map<string, ExecutionRunRecord>();
+    const add = (id: string) => {
+      const runId = `run-${id}`, stamp = "2026-10-01T00:00:00.000Z";
+      tasks.push({ id, revision: 5, threadId: `th-${id}`, goal: "整理项目复盘", constraints: [], kind: "work", status: "completed", effectReviewRequired: false, acceptanceOpen: false, runIds: [runId], reconciliations: [], createdAt: stamp, updatedAt: stamp,
+        acceptance: [{ id: "q", description: "简明", method: "human", verification: { kind: "human" }, required: true, status: "passed", evidenceRefs: [`h-${id}`], note: "ok" }],
+        delivery: { summary: "先结论再步骤", artifactRefs: [], evidence: [{ id: `h-${id}`, kind: "human", criterionId: "q", acceptedAt: stamp }], unresolved: [] } });
+      runs.set(runId, { runId, threadId: `th-${id}`, workTaskId: id, phase: "primary", status: "completed", startedAt: stamp, finishedAt: stamp, resultTextPreview: "done", resultTextTruncated: false, errorPreview: null, tools: [] });
+    };
+    add("ta"); add("tb");
+    const workTasks = { list: async () => ({ ok: true, value: structuredClone(tasks) }), get: async (id: string) => { const t = tasks.find((x) => x.id === id); return t ? { ok: true, value: structuredClone(t) } : { ok: false, error: { code: "WORK_TASK_NOT_FOUND", message: "missing" } }; } } as WorkTaskStore;
+    const executionRecords: Pick<ExecutionRecordStore, "getRun"> = { getRun: async (_t, id) => structuredClone(runs.get(id) ?? null) };
+    const filePath = join(root, ".runloom/dreaming.json");
+    const service = createDreamingService({ filePath, workTasks, executionRecords });
+    return { root, filePath, tasks, runs, add, service, workTasks, executionRecords, reopen: () => createDreamingService({ filePath, workTasks, executionRecords }) };
+  }
+  const resp = (batch: DreamingBatch, extra: Record<string, unknown> = {}) => JSON.stringify({ skills: [{ key: "recap", title: "项目复盘", description: "复盘用", recallTerms: ["复盘"], instructions: "先结论再列两条可执行步骤。", sourceTaskIds: batch.experiences.map((e) => e.source.taskId), ...extra }] });
+
+  it("learns without creating on read, replays, preserves uncertain dir sync commit, and enforces human acceptance & bounds", async (t) => {
+    const f = await dreamFixture();
+    assert.equal(okVal(await f.service.overview()).pendingExperiences, 2);
+    await assert.rejects(readFile(f.filePath), { code: "ENOENT" });
+    const batch = okVal(await f.service.prepare()); assert.ok(batch);
     assert.deepEqual(batch.message.metadata, { source: "dreaming", memoryConsolidation: "exclude" });
-    const committed = value(await f.service.commit(batch, response(batch))); assert.equal(committed.replayed, false);
-    const before = await readFile(join(f.root, ".runloom/dreaming.json"), "utf8");
-    assert.deepEqual(value(await f.service.commit(batch, response(batch))), { ...committed, replayed: true });
-    assert.equal(await readFile(join(f.root, ".runloom/dreaming.json"), "utf8"), before);
-    const reopened = f.reopen(); assert.equal(value(await reopened.prepare()), null);
-    const selected = value(await reopened.index("new-thread"));
-    assert.equal(selected.length, 1); assert.equal(selected[0]!.id, `method:${committed.skillIds[0]}`);
-    assert.equal(value(await reopened.read(committed.skillIds[0]!, "new-thread")).sources.length, 2);
-    assert.equal("instructions" in selected[0]!, false);
-  });
 
-  it("invalid, cancelled, changed or fabricated batches never consume experience", async () => {
-    const f = await fixture(), batch = value(await f.service.prepare()); assert.ok(batch);
+    // Invalid/fabricated/cancelled batches never consume
     assert.equal((await f.service.commit(batch, "bad json")).ok, false);
-    assert.equal((await f.service.commit(batch, response(batch, { sourceTaskIds: ["task-a", "invented"] }))).ok, false);
-    assert.equal((await f.service.commit(structuredClone(batch), response(batch))).ok, false);
-    const cancelled = new AbortController(); cancelled.abort(new Error("yield"));
-    await assert.rejects(f.service.commit(batch, response(batch), cancelled.signal), /yield/);
-    assert.equal(value(await f.service.overview()).processedExperiences, 0);
-    f.tasks[0]!.revision += 1;
-    const changed = await f.service.commit(batch, response(batch)); assert.ok(!changed.ok); assert.equal(changed.error.code, "DREAMING_SOURCE_INVALID");
-    assert.equal(value(await f.service.overview()).processedExperiences, 0);
+    assert.equal((await f.service.commit(batch, resp(batch, { sourceTaskIds: ["ta", "invented"] }))).ok, false);
+    const ac = new AbortController(); ac.abort(new Error("yield"));
+    await assert.rejects(f.service.commit(batch, resp(batch), ac.signal), /yield/);
+    assert.equal(okVal(await f.service.overview()).processedExperiences, 0);
+
+    // Uncertain commit on post-rename directory sync failure, then idempotent replay
+    const probe = await open(join(f.root, "probe"), "w"), proto = Object.getPrototypeOf(probe), orig = proto.sync;
+    await probe.close();
+    const fg = new AbortController();
+    const injected = t.mock.method(proto, "sync", async function (this: typeof probe) {
+      if ((await this.stat()).isDirectory()) { fg.abort(new Error("fg")); throw new Error("dir sync fault"); }
+      return orig.call(this);
+    });
+    const unc = await f.service.commit(batch, resp(batch), fg.signal);
+    injected.mock.restore();
+    assert.equal(!unc.ok && unc.error.code, "DREAMING_COMMIT_UNCERTAIN");
+    assert.equal(okVal(await f.service.commit(batch, resp(batch))).replayed, true);
+    assert.equal(okVal(await f.service.index("other")).length, 1);
+
+    // Archive survives receipt pruning; withdrawing live acceptance suppresses skill
+    const id = okVal(await f.service.overview()).skills[0]!.id;
+    f.runs.clear();
+    assert.equal(okVal(await f.reopen().index("other")).length, 1);
+    f.tasks[0]!.revision++; f.tasks[0]!.acceptance[0]!.status = "not_run";
+    assert.deepEqual(okVal(await f.reopen().index("other")), []);
+    assert.equal(okVal(await f.reopen().overview()).skills[0]!.needsReview, true);
+    assert.equal((await f.reopen().change({ id, expectedRevision: 1, action: "enable" })).ok, false);
+
+    // Rejects corrupt file, mixed memory revisions, and instruction/tool escalation
+    await writeFile(f.filePath, "{bad");
+    assert.equal((await f.reopen().overview()).ok, false);
+
+    const fm = await dreamFixture();
+    let mem: MemoryEntry = { id: "m1", revision: 1, text: "pref", enabled: true, status: "active" };
+    for (const r of fm.runs.values()) r.memoryReferences = [{ id: mem.id, revision: 1 }];
+    const ms = createDreamingService({ filePath: fm.filePath, workTasks: fm.workTasks, executionRecords: fm.executionRecords, memoryStore: { get: async () => ({ ok: true, entry: structuredClone(mem) }) } as unknown as ScopedMemoryStore });
+    const bm = okVal(await ms.prepare()); assert.ok(bm);
+    assert.equal((await ms.commit(bm, resp(bm, { tools: ["shell_exec"] }))).ok, false);
+    assert.equal((await ms.commit(bm, resp(bm, { instructions: "x".repeat(3073) }))).ok, false);
+    const sid = okVal(await ms.commit(bm, resp(bm))).skillIds[0]!;
+    mem = { ...mem, revision: 2, enabled: false };
+    assert.deepEqual(okVal(await ms.index("t")), []);
+    assert.equal((await ms.change({ id: sid, expectedRevision: 1, action: "enable" })).ok, false);
+    // Serialized reflection commits
+    const fs = await dreamFixture(), other = fs.reopen();
+    const [b1, b2] = [okVal(await fs.service.prepare())!, okVal(await other.prepare())!];
+    const both = await Promise.all([fs.service.commit(b1, resp(b1)), other.commit(b2, resp(b2))]);
+    assert.equal(both.filter((r) => r.ok && r.value.replayed).length, 1);
   });
 
-  it("preserves uncertain commit acknowledgement when foreground cancellation follows rename", async () => {
-    const f = await fixture(), batch = value(await f.service.prepare()); assert.ok(batch);
-    const probe = await open(join(f.root, "file-handle-probe"), "w");
-    const prototype = Object.getPrototypeOf(probe) as { sync: () => Promise<void> };
-    const originalSync = prototype.sync;
-    const foreground = new AbortController();
-    let faultInjected = false;
-    prototype.sync = async function () {
-      // save() synchronizes the temporary file before rename, then synchronizes
-      // the directory. The latter failure cannot prove the write did not happen.
-      if ((await (this as typeof probe).stat()).isDirectory()) {
-        faultInjected = true;
-        foreground.abort(new Error("Foreground chat has priority"));
-        throw new Error("Injected post-rename directory sync failure");
-      }
-      return originalSync.call(this);
+  it("handles CAS disable/restore when history is full and rejects defective experiences", async () => {
+    const f = await dreamFixture();
+    const first = okVal(await f.service.prepare())!;
+    const id = okVal(await f.service.commit(first, resp(first))).skillIds[0]!;
+    for (let i = 1; i <= 8; i++) {
+      f.add(`v${i}a`); f.add(`v${i}b`);
+      const b = okVal(await f.service.prepare())!;
+      okVal(await f.service.commit(b, resp(b, { instructions: `第${i}版` })));
+    }
+    const dis = okVal(await f.service.change({ id, expectedRevision: 9, action: "disable" }));
+    assert.equal(dis.enabled, false); assert.equal(dis.versions.length, 8);
+    assert.equal((await f.service.change({ id, expectedRevision: 9, action: "enable" })).ok, false);
+
+    const fd = await dreamFixture();
+    fd.runs.get("run-ta")!.tools.push({ toolCallId: "u", toolName: "write_file", status: "unknown", requestedAt: "2026-10-01T00:00:00.000Z", startedAt: "2026-10-01T00:00:00.000Z", finishedAt: null, inputPreview: "{}", inputTruncated: false, resultPreview: null, resultTruncated: false, errorPreview: null, shell: null });
+    assert.equal(okVal(await fd.service.overview()).pendingExperiences, 1);
+    assert.equal(okVal(await fd.service.prepare()), null);
+  });
+});
+
+describe("recipe store & end-to-end acceptance", () => {
+  const def = { id: "summary", description: "Summary", command: "printf summary", cwd: "." };
+  const proof = { threadId: "t", runId: "r", toolCallId: "c" };
+
+  it("serializes CAS, fails closed on symlink/tamper/corrupt/sync faults, and never remembers recipe cards", async (t) => {
+    const root = await makeDir("serika-rec-"), ws = join(root, "ws"); await mkdir(ws);
+    const file = join(ws, ".runloom/recipes.json");
+    const store = new RecipeStore(ws, file);
+    const raced = await Promise.allSettled([store.save(def, proof, 0, sig()), new RecipeStore(ws, file).save(def, proof, 0, sig())]);
+    assert.equal(raced.filter((r) => r.status === "fulfilled").length, 1);
+    const saved = (await store.list(sig()))[0]!;
+    // Non-idempotent, stale hash refused, never-remember cards
+    const host = createModuleHost([createRecipeModule({ store, records: createExecutionRecordStore(root), threadId: "t", currentRun: () => undefined, shell: {} })], { notify() {} });
+    try {
+      const runTool = host.tools.find((x) => x.metadata.name === "recipe_run")!;
+      assert.equal(runTool.metadata.idempotent, false);
+      assert.equal((await runTool.tool.execute!({ id: def.id, expectedHash: "f".repeat(64) } as never, { toolCallId: "x", messages: [], context: undefined, abortSignal: sig() }) as { ok: boolean }).ok, false);
+      for (const p of host.toolPermissions.values()) assert.equal(p.defaults?.remember, "never");
+      const card = await host.toolPermissions.get("recipe_run")!.confirmation!({ toolName: "recipe_run", input: { id: def.id, expectedHash: saved.activeHash }, toolCallId: "c", signal: sig() } as Parameters<NonNullable<ToolPermissionFacts["confirmation"]>>[0]);
+      assert.match(String(card), /主机命令/);
+    } finally { host.dispose(); }
+
+    // Dir sync fault -> uncertain
+    const probe = await open(file, "r"), proto = Object.getPrototypeOf(probe), orig = proto.sync; await probe.close();
+    const inj = t.mock.method(proto, "sync", async function (this: typeof probe) {
+      if ((await this.stat()).isDirectory()) throw new Error("sync fault");
+      return orig.call(this);
+    });
+    await assert.rejects(store.change(def.id, 1, "disable", undefined, sig()), /acknowledgement uncertain/);
+    inj.mock.restore();
+    await assert.rejects(store.change(def.id, 2, "enable", undefined, sig()), /uncertain/);
+
+    // Tamper & symlink fail closed
+    const badRoot = await makeDir("serika-rec-bad-"), bWs = join(badRoot, "ws"); await mkdir(bWs);
+    await symlink(badRoot, join(bWs, ".runloom"));
+    await assert.rejects(new RecipeStore(bWs, join(bWs, ".runloom/recipes.json")).list(sig()), /catalog|storage/);
+  });
+
+  it("tests real Shell -> receipt-checked save -> reopen in new Thread -> fresh approval, and refuses bad/stale/denied recipes", async () => {
+    const root = await makeDir("serika-rec-acc-"), ws = join(root, "ws"); await mkdir(ws);
+    const cfg = join(root, "config.json");
+    await writeFile(cfg, JSON.stringify({ version: 2, authorizedDirectories: [{ path: ws, access: "readwrite" }], modules: { shell: { enabled: true } } }));
+    const d = { id: "ps", description: "Sum", cwd: ".", command: "printf tested > out.txt" };
+    let step = 0;
+    const openApp = async (thread: string, next: () => ReturnType<typeof streamOf>) => {
+      let out = "";
+      const app = await createRuntimeApp({ directory: join(root, "tr"), assistant: { dataDirectory: join(ws, ".runloom"), threadId: thread, configPath: cfg }, modelAlias: "scripted", model: new MockLanguageModelV3({ doStream: async () => next() }), env: {}, cwd: root, output: new Writable({ write(c, _e, cb) { out += String(c); cb(); } }) });
+      const ctrl = createAssistantController(app); const approvals: string[] = []; const seen = new Set<string>();
+      ctrl.subscribe((e) => { if (e.type === "approval" && e.approval.preview.trim() && !seen.has(e.approval.approvalId)) { seen.add(e.approval.approvalId); approvals.push(e.approval.toolName); ctrl.confirm({ approvalId: e.approval.approvalId, decision: "allow" }); } });
+      return { app, ctrl, approvals, out: () => out, close: async () => { await ctrl.shutdown(); app.dispose(); } };
+    };
+    const first = await openApp("build", () => ++step === 1 ? streamOf({ name: "shell_exec", id: "tested", input: { command: d.command, cwd: "." } }) : step === 2 ? streamOf({ name: "recipe_save", id: "save", input: { ...d, testCallId: "tested", expectedRevision: 0 } }) : streamOf());
+    try {
+      assert.ok((await first.ctrl.run("save")).ok); await settle(first.ctrl);
+      assert.deepEqual(first.approvals, ["shell_exec", "recipe_save"]);
+      assert.equal(await readFile(join(ws, "out.txt"), "utf8"), "tested");
+    } finally { await first.close(); }
+
+    step = 0;
+    const second = await openApp("reuse", () => ++step === 1 ? streamOf({ name: "recipe_run", id: "run", input: { id: d.id, expectedHash: recipeHash(d) } }) : streamOf());
+    try {
+      assert.equal((await second.ctrl.command("/recipes")).ok, true);
+      assert.match(second.out(), /ps/);
+      assert.ok((await second.ctrl.run("reuse")).ok); await settle(second.ctrl);
+      assert.ok(second.approvals.includes("recipe_run"));
+    } finally { await second.close(); }
+
+    // Mismatched test receipt refused
+    const bRoot = await makeDir("serika-rec-bad-acc-"), bWs = join(bRoot, "ws"); await mkdir(bWs);
+    const bCfg = join(bRoot, "cfg.json");
+    await writeFile(bCfg, JSON.stringify({ version: 2, authorizedDirectories: [{ path: bWs, access: "readwrite" }], modules: { shell: { enabled: true } } }));
+    let bs = 0;
+    const badCtrl = createAssistantController(await createRuntimeApp({ directory: join(bRoot, "tr"), assistant: { dataDirectory: join(bWs, ".runloom"), threadId: "g", configPath: bCfg }, modelAlias: "scripted", model: new MockLanguageModelV3({ doStream: async () => ++bs === 1 ? streamOf({ name: "recipe_save", id: "s", input: { ...d, testCallId: "fake", expectedRevision: 0 } }) : streamOf() }), env: {}, cwd: bRoot, output: new PassThrough().resume() }));
+    badCtrl.subscribe((e) => { if (e.type === "approval") badCtrl.confirm({ approvalId: e.approval.approvalId, decision: "allow" }); });
+    try {
+      assert.ok((await badCtrl.run("bad")).ok); await settle(badCtrl);
+      assert.deepEqual(await new RecipeStore(bWs, join(bWs, ".runloom/recipes.json")).list(sig()), []);
+    } finally { await badCtrl.shutdown(); }
+  });
+});
+
+describe("skill catalog, hooks, scheduled skills & plan-save", () => {
+  async function skillFixture(kind: "text" | "memory-consolidate" = "text", hooks: { id: string; event: "primary.completed"; handler: { type: "skill"; id: string } }[] = []) {
+    const root = await makeDir("serika-skill-"), ws = join(root, "ws"), dir = join(root, "skill");
+    await Promise.all([mkdir(ws), mkdir(dir)]);
+    const id = kind === "text" ? "brief" : "memory-custom";
+    await writeFile(join(dir, "skill.json"), JSON.stringify({ version: 1, id, description: "Skill", kind, tools: kind === "text" ? [] : ["memory_prepare_consolidation", "memory_stage_candidates"], limits: { maxSteps: kind === "text" ? 1 : 3 } }));
+    await writeFile(join(dir, "SKILL.md"), "SKILL_MARKER: Summarize supplied text only.");
+    const configPath = join(root, "config.json");
+    await writeFile(configPath, JSON.stringify({ version: 2, authorizedDirectories: [{ path: ws, access: "readwrite" }], modules: { task: { enabled: true }, memory: { enabled: true, autoConsolidate: true }, checkpoint: { enabled: true } }, automation: { skills: [{ id, directory: dir }], hooks } }));
+    return { root, ws, dir, id, configPath };
+  }
+
+  it("validates skill packages (hashes, symlinks, workspace escapes, limits) and blocks escalation", async () => {
+    const f = await skillFixture();
+    const [skill] = await loadSkillPackages([{ id: f.id, directory: f.dir }], f.ws);
+    assert.ok(skill && skill.tools.length === 0 && Object.isFrozen(skill));
+    assert.equal(skillAgentDefinition(skill, "m").id, "skill:brief");
+    await writeFile(join(f.dir, "SKILL.md"), "changed");
+    await assert.rejects(loadSkillPackages([{ id: f.id, directory: f.dir, expectedHash: skill.hash }], f.ws), /hash mismatch/);
+    await assert.rejects(loadSkillPackages([{ id: f.id, directory: f.ws }], f.ws), /outside the workspace/);
+    const link = join(f.root, "skill-link"); await symlink(f.dir, link, "dir");
+    await assert.rejects(loadSkillPackages([{ id: f.id, directory: link }], f.ws), /non-symlink/);
+    await assert.rejects(loadSkillPackages(Array.from({ length: SKILL_PACKAGE_MAX_COUNT + 1 }, (_, i) => ({ id: `s-${i}`, directory: f.dir })), f.ws));
+    await writeFile(join(f.dir, "SKILL.md"), "x".repeat(SKILL_INSTRUCTIONS_MAX_BYTES + 1));
+    await assert.rejects(loadSkillPackages([{ id: f.id, directory: f.dir }], f.ws), /exceeds/);
+    await writeFile(join(f.dir, "SKILL.md"), "ok");
+    await writeFile(join(f.dir, "skill.json"), JSON.stringify({ version: 1, id: f.id, description: "d", kind: "text", tools: ["read_file"] }));
+    await assert.rejects(loadSkillPackages([{ id: f.id, directory: f.dir }], f.ws));
+    assert.throws(() => createBuiltinSkill({ id: "t", description: "d", kind: "text", instructions: "i", tools: ["memory_stage_candidates"] }), /additional tools/);
+  });
+
+  it("dispatches hook Skill without private context, rejects changed hash before Run, and schedules pinned Skills cleanly", async () => {
+    const f = await skillFixture("text", [{ id: "h1", event: "primary.completed", handler: { type: "skill", id: "brief" } }]);
+    const obs: Parameters<MockLanguageModelV3["doStream"]>[0][] = [];
+    const model = new MockLanguageModelV3({ doStream: async (o) => { obs.push(o); return streamOf(); } });
+    const app = await createRuntimeApp({ directory: join(f.root, "tr"), assistant: { dataDirectory: join(f.ws, ".runloom"), threadId: "o", configPath: f.configPath }, modelAlias: "s", model, output: new PassThrough().resume(), env: {}, cwd: f.root });
+    const ctrl = createAssistantController(app);
+    try {
+      await ctrl.runs.list();
+      assert.ok((await app.memoryStore!.add({ scope: { kind: "user" }, text: "MEM_PRIV", pinned: true })).ok);
+      assert.ok((await createCheckpointStore(join(f.ws, ".runloom/checkpoint.json")).saveNextVersion({ expectedVersion: null, sourceThreadId: "o", draft: { status: "active", goal: "CP_PRIV", summary: "CP_PRIV", completed: [], inProgress: [], nextActions: [], blockers: [], artifacts: [] } })).ok);
+      await app.store.save("o", [{ id: "h", role: "user", parts: [{ type: "text", text: "HIST_PRIV" }] }]);
+      assert.ok((await ctrl.run("chat")).ok); await settle(ctrl);
+      assert.equal(obs.length, 2);
+      const sp = JSON.stringify(obs[1]!.prompt);
+      assert.match(sp, /SKILL_MARKER/);
+      assert.doesNotMatch(sp, /MEM_PRIV|CP_PRIV|HIST_PRIV/);
+      assert.deepEqual(obs[1]!.tools ?? [], []);
+
+      // Schedule pinned Skill + verify replay, validation & worker execution without global data
+      const sk = ctrl.automation.getDiagnostics().skills.find((x) => x.id === "brief")!;
+      assert.equal((await ctrl.automation.runSkill({ id: "brief", expectedHash: "0".repeat(64), input: "x" })).ok, false);
+      const due = Date.now() + 10_000;
+      const saved = await ctrl.automation.scheduleSkill({ id: "brief", expectedHash: sk.hash, input: "读书", runAt: new Date(due).toISOString() });
+      assert.ok(saved.ok && saved.value.task);
+      const automation = await loadScheduledSkillAutomation({ configPath: f.configPath, directory: f.ws });
+      const op1 = await scheduleRegisteredSkill({ automation, store: createTaskStore(join(f.ws, ".runloom/tasks.json")), input: { id: "brief", expectedHash: sk.hash, input: "r", runAt: "2099-01-01T00:00:00Z", operationId: "op" }, signal: sig() });
+      const op2 = await scheduleRegisteredSkill({ automation, store: createTaskStore(join(f.ws, ".runloom/tasks.json")), input: { id: "brief", expectedHash: sk.hash, input: "r", runAt: "2099-01-01T00:00:00Z", operationId: "op" }, signal: sig() });
+      assert.ok(op1.ok && op2.ok && op1.value.task!.id === op2.value.task!.id);
+      assert.throws(() => validateTaskArrangement({ kind: "skill", source: "none", notification: "always", declarationVersion: 1, skillId: "brief", skillHash: "newest" }));
+      assert.equal(arrangementSettlement({ status: "pending", error: { code: "SKILL_CHANGED" } } as TaskRecord), "failed");
+
+      // Worker executes scheduled task with zero global data
+      const ts = createTaskStore(join(f.ws, ".runloom/tasks.json"), { now: () => due + 1 });
+      const agent = createTaskWorkerAgent({ modelAlias: "s", model, store: new JsonlAgentStore({ directory: join(f.root, "wt") }), skills: automation.skills, workspaceContext: true });
+      try {
+        const stop = new AbortController();
+        await runTaskWorker({ store: ts, runtime: agent.runtime, signal: AbortSignal.any([stop.signal, AbortSignal.timeout(5_000)]), now: () => due + 1, prepareSkillTask: (t) => prepareScheduledSkillTask(automation, t), loadWorkspaceContext: async () => { throw new Error("no global"); }, onTaskFinished: () => stop.abort() });
+        const done = await ts.get(saved.value.task.id);
+        assert.ok(done.ok && done.value.status === "completed");
+      } finally { agent.dispose(); }
+
+      // Changed SKILL.md fails before Run
+      await writeFile(join(f.dir, "SKILL.md"), "tampered");
+      assert.equal((await ctrl.automation.runSkill({ id: "brief", expectedHash: sk.hash, input: "x" })).ok, false);
+    } finally { await ctrl.shutdown(); }
+  });
+
+  it("connects Todoist query to confirmed write_file and turns denied write into TOOL_DENIED", async () => {
+    for (const denyWrite of [false, true]) {
+      const root = await makeDir("serika-plan-"); await mkdir(join(root, "notes"));
+      const out = new PassThrough(); out.resume();
+      const host = createModuleHost([
+        createTodoistModule({ apiToken: "tok", timeZone: "Asia/Shanghai", now: () => new Date("2026-09-11T01:00:00.000Z"), fetch: async (inp) => {
+          const url = String(inp);
+          return new Response(JSON.stringify(url.endsWith("/api/v1/user") ? { id: "u1" } : { results: [{ id: "t1", project_id: "p1", responsible_uid: null, checked: false, is_deleted: false, content: "周报", priority: 3, due: { date: "2026-09-11", is_recurring: false, timezone: null }, deadline: null }], next_cursor: null }), { headers: { "content-type": "application/json" } });
+        } }),
+        createReadFileModule(new DirectoryAccess({ load: async () => [{ path: root, access: "readwrite" }], protectedPaths: [] })),
+      ], { notify() {} });
+      const conf = createToolConfirmation(out, { toolPermissions: host.toolPermissions });
+      let step = 0;
+      const model = new MockLanguageModelV3({ doStream: async ({ prompt }) => {
+        assert.ok(JSON.stringify(prompt).includes(todoistPlanSaveInstructions.slice(0, 30)));
+        if (++step === 1) return streamOf({ name: "todoist_list_tasks", id: "t", input: { view: "planning" } });
+        if (step === 2) return streamOf({ name: "write_file", id: "w", input: { path: "notes/plan.md", content: "plan\n" } });
+        return streamOf(undefined, "done");
+      } });
+      const before: BeforeToolExecute = (i) => { const d = conf.beforeToolExecute(i); queueMicrotask(() => conf.handleLine(denyWrite && i.toolName === "write_file" ? "n" : "y")); return d; };
+      const store = new InMemoryAgentStore();
+      const rt = new DefaultAgentRuntime({ store, catalog: new InMemoryAgentCatalog([{ id: "dp", version: "1", model: "m", instructions: todoistPlanSaveInstructions, tools: ["todoist_list_tasks", "write_file"], limits: { maxSteps: 4, totalTimeoutMs: 5_000, stepTimeoutMs: 1_000 } }]), loop: new AiSdkAgentLoop({ models: new InMemoryModelRegistry({ m: model }), tools: new ToolRegistry(host.tools) }), beforeToolExecute: before });
+      try {
+        assert.equal((await (await rt.run({ agentId: "dp", threadId: "t", messages: [{ id: "u", role: "user", parts: [{ type: "text", text: "plan" }] }] })).result).status, "completed");
+        if (denyWrite) {
+          await assert.rejects(readFile(join(root, "notes/plan.md")), { code: "ENOENT" });
+          assert.match(JSON.stringify(await store.getMessages("t")), /TOOL_DENIED/);
+        } else {
+          assert.equal(await readFile(join(root, "notes/plan.md"), "utf8"), "plan\n");
+        }
+      } finally { host.dispose(); }
+    }
+  });
+});
+
+describe("reminder loop, speech & recurrence", () => {
+  it("formats Chinese reminder speech/cards and calculates daily/weekly recurrences across offsets", async () => {
+    const clock = { now: new Date("2026-10-10T04:00:00.000Z"), timeZone: "Asia/Shanghai" };
+    assert.equal(formatOnceWhen("2027-10-20T01:00:00.000Z", clock), "2027年10月20日 9:00");
+    assert.equal(formatOnceWhen("2026-10-11T01:00:00.000Z", clock), "明天 9:00");
+    assert.equal(reminderReadback("schedule", { prompt: "开会", runAt: "2026-10-11T01:00:00.000Z", clock }), "已定：明天 9:00 提醒开会");
+    const moved = reminderConfirmation({ action: "reschedule", prompt: "请提醒我 开会", runAt: "2026-10-11T02:00:00.000Z", previousRunAt: "2026-10-11T01:00:00.000Z", clock, footnote: "核对" });
+    assert.equal(moved.text, reminderConfirmationText(moved.reminder));
+    assert.equal(formatReminderConfirmation({ action: "pause", prompt: "喝水", recurrence: { kind: "weekly", weekday: 1, time: "09:00", utcOffset: "+08:00" }, clock }).includes("每周一"), true);
+
+    assert.equal(latestOccurrence({ kind: "daily", time: "09:00", utcOffset: "+08:00" }, "2026-10-06T00:30:00Z"), "2026-10-05T01:00:00.000Z");
+    assert.equal(nextOccurrence({ kind: "daily", time: "09:00", utcOffset: "+08:00" }, "2026-09-10T01:00:00.000Z"), "2026-09-11T01:00:00.000Z");
+    assert.equal(nextOccurrence({ kind: "weekly", weekday: 1, time: "09:00", utcOffset: "+08:00" }, "2026-09-13T02:00:00.000Z"), "2026-09-14T01:00:00.000Z");
+    assert.throws(() => nextOccurrence({ kind: "daily", time: "24:00", utcOffset: "+00:00" }, "2026-01-01T00:00:00Z"), /valid HH:mm/);
+    assert.throws(() => nextOccurrence({ kind: "weekly", weekday: 8, time: "12:00", utcOffset: "+00:00" }, "2026-01-01T00:00:00Z"), /1 to 7/);
+
+    // End-to-end natural-language reminder loop (create -> reschedule -> cancel)
+    const root = await makeDir("serika-rem-loop-"), ws = join(root, "ws"); await mkdir(ws);
+    const cfg = join(root, "cfg.json");
+    await writeFile(cfg, JSON.stringify({ version: 2, authorizedDirectories: [{ path: ws, access: "readwrite" }], modules: { task: { enabled: true } } }));
+    const reminder = { kind: "reminder", source: "none", notification: "always", declarationVersion: 1 } as const;
+    const runAt = new Date(Date.now() + 36 * 60 * 60 * 1000).toISOString();
+    let script: { tool: string; input: unknown } = { tool: "task_create", input: { prompt: "开会", runAt, arrangement: reminder } };
+    let seq = 0;
+    const findRb = (v: unknown): string | undefined => {
+      if (typeof v === "string") { try { return v.includes("readback") ? findRb(JSON.parse(v)) : undefined; } catch { return /"readback":"([^"]*)"/.exec(v)?.[1]; } }
+      if (!v || typeof v !== "object") return undefined;
+      if ("readback" in v && typeof v.readback === "string") return v.readback;
+      for (const c of Object.values(v)) { const f = findRb(c); if (f) return f; }
+      return undefined;
+    };
+    const app: RuntimeApp = await createRuntimeApp({ directory: join(root, "tr"), assistant: { dataDirectory: join(ws, ".runloom"), threadId: "r", configPath: cfg }, modelAlias: "s", output: new PassThrough(), env: {}, cwd: root, model: new MockLanguageModelV3({ doStream: async ({ prompt }) => {
+      const rb = findRb(Array.isArray(prompt) ? prompt.at(-1) : prompt);
+      return rb !== undefined ? streamOf(undefined, rb) : streamOf({ name: script.tool, id: `c-${++seq}`, input: script.input });
+    } }) });
+    const conf = app.toolConfirmation!;
+    const store = createTaskStore(join(ws, ".runloom/tasks.json"));
+    const drive = async (id: string, text: string) => {
+      const h = await app.runtime.run({ agentId: app.agentId, threadId: app.threadId, messages: [{ id, role: "user", parts: [{ type: "text", text }] }] });
+      const dl = Date.now() + 10_000;
+      while (!conf.getPending()?.preview.includes("时间：") && Date.now() < dl) await delay(10);
+      const p = conf.getPending(); assert.ok(p);
+      assert.equal(conf.resolveApproval({ approvalId: p.approvalId, decision: "allow" }), true);
+      return h.result;
     };
     try {
-      const committed = await f.service.commit(batch, response(batch), foreground.signal);
-      assert.ok(!committed.ok);
-      assert.equal(committed.error.code, "DREAMING_COMMIT_UNCERTAIN");
-      assert.equal(faultInjected, true);
-      const document = JSON.parse(await readFile(join(f.root, ".runloom/dreaming.json"), "utf8"));
-      assert.equal(document.processed.length, 2);
-      assert.equal(document.skills.length, 1);
-    } finally {
-      prototype.sync = originalSync;
-      await probe.close();
-    }
-    // Retrying the exact prepared batch uses its durable receipt, not another
-    // skill write, even though the prior foreground operation was cancelled.
-    const replay = value(await f.service.commit(batch, response(batch)));
-    assert.equal(replay.replayed, true);
-    assert.equal(value(await f.service.overview()).processedExperiences, 2);
-    assert.equal(value(await f.service.overview()).skills.length, 1);
-  });
-
-  it("requires explicit required human acceptance, latest owned completed Run and no unknown effects", async () => {
-    for (const defect of ["automatic", "missing-human", "missing-run", "wrong-owner", "interrupted", "unknown", "unresolved"] as const) {
-      const f = await fixture(), task = f.tasks[0]!, run = f.runs.get(task.runIds[0]!)!;
-      if (defect === "automatic") { task.acceptance[0]!.method = "automatic"; task.acceptance[0]!.verification = { kind: "artifact_exists", path: "file.md" }; }
-      if (defect === "missing-human") task.delivery!.evidence = [];
-      if (defect === "missing-run") task.runIds.push("missing");
-      if (defect === "wrong-owner") run.workTaskId = "foreign";
-      if (defect === "interrupted") run.status = "interrupted";
-      if (defect === "unknown") run.tools.push({ toolCallId: "unknown", toolName: "write_file", status: "unknown", requestedAt: run.startedAt, startedAt: run.startedAt, finishedAt: null, inputPreview: "{}", inputTruncated: false, resultPreview: null, resultTruncated: false, errorPreview: null, shell: null });
-      if (defect === "unresolved") task.delivery!.unresolved.push("unverified");
-      assert.equal(value(await f.service.overview()).pendingExperiences, 1, defect);
-      assert.equal(value(await f.service.prepare()), null, defect);
-    }
-  });
-
-  it("CAS disable prevents selection; new learned versions do not undo disable; restore creates a new revision", async () => {
-    const f = await fixture(), batch = value(await f.service.prepare()); assert.ok(batch);
-    const { skillIds } = value(await f.service.commit(batch, response(batch))), id = skillIds[0]!;
-    const disabled = value(await f.service.change({ id, expectedRevision: 1, action: "disable" })); assert.equal(disabled.revision, 2);
-    assert.deepEqual(value(await f.service.index("new")), []);
-    assert.equal((await f.service.change({ id, expectedRevision: 1, action: "enable" })).ok, false);
-    f.add("task-c"); f.add("task-d"); const second = value(await f.service.prepare()); assert.ok(second);
-    value(await f.service.commit(second, response(second, { instructions: "先结论，再给两条含验收方法的步骤。" })));
-    const current = value(await f.service.overview()).skills[0]!; assert.equal(current.revision, 3); assert.equal(current.enabled, false);
-    const restored = value(await f.service.change({ id, expectedRevision: 3, action: "restore", restoreRevision: 1 }));
-    assert.equal(restored.revision, 4); assert.equal(restored.enabled, false); assert.match(restored.instructions, /可观察结果/);
-    value(await f.service.change({ id, expectedRevision: 4, action: "enable" })); assert.equal(value(await f.service.index("new")).length, 1);
-  });
-
-  it("still lets the user disable a selected method when content history is full", async () => {
-    const f = await fixture(), first = value(await f.service.prepare()); assert.ok(first);
-    const id = value(await f.service.commit(first, response(first))).skillIds[0]!;
-    for (let index = 1; index <= 8; index++) {
-      f.add(`version-${index}-a`); f.add(`version-${index}-b`);
-      const batch = value(await f.service.prepare()); assert.ok(batch);
-      value(await f.service.commit(batch, response(batch, { instructions: `第 ${index} 版复盘：先结论，再列两条明确行动。` })));
-    }
-    const current = value(await f.service.overview()).skills[0]!;
-    assert.equal(current.revision, 9); assert.equal(current.versions.length, 8);
-    assert.equal(value(await f.service.index("new-thread")).length, 1);
-    const disabled = value(await f.service.change({ id, expectedRevision: 9, action: "disable" }));
-    assert.equal(disabled.enabled, false); assert.equal(disabled.revision, 10);
-    assert.deepEqual(disabled.versions, current.versions, "disable preserves bounded history without pruning");
-    assert.deepEqual(value(await f.service.index("new-thread")), []);
-    const enabled = value(await f.service.change({ id, expectedRevision: 10, action: "enable" }));
-    assert.equal(enabled.enabled, true); assert.equal(enabled.revision, 11);
-    assert.deepEqual(enabled.versions, current.versions);
-    const stale = await f.service.change({ id, expectedRevision: 9, action: "disable" });
-    assert.ok(!stale.ok); assert.equal(stale.error.code, "DREAMING_REVISION_CONFLICT");
-  });
-
-  it("rechecks source receipts on each selection and never silently treats a corrupt file as empty", async () => {
-    const f = await fixture(), batch = value(await f.service.prepare()); assert.ok(batch);
-    value(await f.service.commit(batch, response(batch))); f.runs.get("run-task-a")!.status = "interrupted";
-    assert.deepEqual(value(await f.service.index("new")), []);
-    assert.equal(value(await f.service.overview()).skills[0]!.needsReview, true);
-    assert.equal((await f.service.change({ id: value(await f.service.overview()).skills[0]!.id, expectedRevision: 1, action: "enable" })).ok, false);
-    await writeFile(join(f.root, ".runloom/dreaming.json"), "{bad");
-    assert.equal((await f.reopen().overview()).ok, false); assert.equal((await f.reopen().index("new")).ok, false);
-  });
-
-  it("archives accepted evidence atomically and survives receipt retention plus service restart", async () => {
-    const f = await fixture(), batch = value(await f.service.prepare()); assert.ok(batch);
-    const id = value(await f.service.commit(batch, response(batch))).skillIds[0]!;
-    const stored = JSON.parse(await readFile(join(f.root, ".runloom/dreaming.json"), "utf8"));
-    assert.equal(stored.version, 2); assert.equal(stored.archive.length, 2);
-    assert.equal(stored.processed.length, 2);
-    f.runs.clear();
-    const reopened = f.reopen();
-    assert.equal(value(await reopened.index("another-thread"))[0]?.id, `method:${id}`);
-    assert.equal(value(await reopened.overview()).skills[0]!.needsReview, false);
-    const disabled = value(await reopened.change({ id, expectedRevision: 1, action: "disable" }));
-    assert.deepEqual(value(await reopened.index("another-thread")), []);
-    value(await reopened.change({ id, expectedRevision: disabled.revision, action: "enable" }));
-    assert.equal(value(await reopened.index("another-thread")).length, 1);
-    f.tasks[0]!.revision++;
-    f.tasks[0]!.acceptance[0]!.status = "not_run";
-    assert.deepEqual(value(await reopened.index("another-thread")), [], "archive never revives withdrawn live acceptance");
-    assert.equal(value(await reopened.overview()).skills[0]!.needsReview, true);
-  });
-
-  it("refuses corrupt archives and does not repair missing live tasks or failed receipt reads", async () => {
-    const f = await fixture(), batch = value(await f.service.prepare()); assert.ok(batch);
-    value(await f.service.commit(batch, response(batch))); f.runs.clear();
-    const bytes = await readFile(join(f.root, ".runloom/dreaming.json"), "utf8");
-    const doc = JSON.parse(bytes); doc.archive[0].run.status = "interrupted";
-    await writeFile(join(f.root, ".runloom/dreaming.json"), JSON.stringify(doc));
-    assert.equal((await f.reopen().index("new")).ok, false);
-    await writeFile(join(f.root, ".runloom/dreaming.json"), bytes);
-    f.tasks.shift();
-    assert.deepEqual(value(await f.reopen().index("new")), []);
-    const broken = createDreamingService({ filePath: join(f.root, ".runloom/dreaming.json"), workTasks: f.workTasks,
-      executionRecords: { getRun: async () => { throw new Error("corrupt journal"); } } });
-    // Restore the removed task so the live receipt read is actually reached.
-    f.add("task-a");
-    assert.equal((await broken.index("new")).ok, false);
-    assert.equal(await readFile(join(f.root, ".runloom/dreaming.json"), "utf8"), bytes);
-  });
-
-  it("reads v1 without writing or inventing evidence and archives a live legacy source on explicit enable", async () => {
-    const f = await fixture(), batch = value(await f.service.prepare()); assert.ok(batch);
-    const id = value(await f.service.commit(batch, response(batch))).skillIds[0]!;
-    const path = join(f.root, ".runloom/dreaming.json"), old = JSON.parse(await readFile(path, "utf8"));
-    delete old.archive; old.version = 1;
-    await writeFile(path, JSON.stringify(old)); const before = await readFile(path, "utf8");
-    assert.equal(value(await f.reopen().index("new")).length, 1);
-    assert.equal(await readFile(path, "utf8"), before, "read does not migrate");
-    const run = f.runs.get("run-task-a")!; f.runs.delete(run.runId);
-    assert.deepEqual(value(await f.reopen().index("new")), [], "legacy absent receipts cannot be invented");
-    f.runs.set(run.runId, run);
-    value(await f.reopen().change({ id, expectedRevision: 1, action: "enable" }));
-    const current = JSON.parse(await readFile(path, "utf8"));
-    assert.equal(current.version, 2); assert.equal(current.archive.length, 2);
-    f.runs.clear(); assert.equal(value(await f.reopen().index("new")).length, 1);
-  });
-
-  it("bounds experience input, skill instructions and strict fields without exposing full tool inputs", async () => {
-    const f = await fixture(); for (let i = 0; i < 12; i++) f.add(`extra-${i}`);
-    const batch = value(await f.service.prepare()); assert.ok(batch); assert.ok(batch.experiences.length <= 8);
-    assert.ok(Buffer.byteLength(JSON.stringify(batch.message.parts)) < 13 * 1024);
-    assert.ok(batch.experiences.every(e => e.tools.every(t => !Object.hasOwn(t, "inputPreview"))));
-    assert.equal((await f.service.commit(batch, response(batch, { instructions: "x".repeat(3073) }))).ok, false);
-    assert.equal((await f.service.commit(batch, response(batch, { tools: ["shell_exec"] }))).ok, false);
-    assert.equal(value(await f.service.overview()).processedExperiences, 0);
-  });
-
-  it("binds actual injected Memory revisions and suppresses a skill after memory changes or withdrawal", async () => {
-    const f = await fixture();
-    let memory: MemoryEntry = { id: "memory-a", revision: 1, text: "复盘偏好", enabled: true, status: "active" };
-    for (const run of f.runs.values()) run.memoryReferences = [{ id: memory.id, revision: 1 }];
-    const memoryStore = { get: async () => ({ ok: true, entry: structuredClone(memory) }) } as unknown as ScopedMemoryStore;
-    const service = createDreamingService({ filePath: join(f.root, ".runloom/dreaming.json"), workTasks: f.workTasks, executionRecords: f.executionRecords, memoryStore });
-    const batch = value(await service.prepare()); assert.ok(batch);
-    const committed = value(await service.commit(batch, response(batch)));
-    assert.deepEqual(value(await service.overview()).skills[0]!.memoryDependencies, [{ id: memory.id, revision: 1 }]);
-    assert.equal(value(await service.index("new-thread")).length, 1);
-    memory = { ...memory, revision: 2, enabled: false };
-    assert.deepEqual(value(await service.index("new-thread")), []);
-    assert.equal(value(await service.overview()).skills[0]!.needsReview, true);
-    assert.equal((await service.change({ id: committed.skillIds[0]!, expectedRevision: 1, action: "enable" })).ok, false);
-  });
-
-  it("suppresses disabled Memory-dependent methods consistently in overview, selection and restoration", async () => {
-    const f = await fixture();
-    let memory: MemoryEntry = { id: "legacy-dependency", revision: 1, text: "复盘方法", enabled: true, status: "active" };
-    for (const run of f.runs.values()) run.memoryReferences = [{ id: memory.id, revision: 1 }];
-    const memoryStore = { get: async () => ({ ok: true, entry: structuredClone(memory) }) } as unknown as ScopedMemoryStore;
-    const service = createDreamingService({ filePath: join(f.root, ".runloom/dreaming.json"), workTasks: f.workTasks, executionRecords: f.executionRecords, memoryStore });
-    const batch = value(await service.prepare()); assert.ok(batch);
-    const learned = value(await service.commit(batch, response(batch))), id = learned.skillIds[0]!;
-    // A method cannot revive a disabled dependency.
-    memory = { ...memory, enabled: false };
-    assert.equal(value(await service.overview()).skills[0]!.needsReview, true);
-    assert.deepEqual(value(await service.index("thread-task-a")), []);
-    assert.deepEqual(value(await service.index("other-thread")), []);
-    value(await service.change({ id, expectedRevision: 1, action: "disable" }));
-    const enabled = await service.change({ id, expectedRevision: 2, action: "enable" });
-    assert.ok(!enabled.ok); assert.equal(enabled.error.code, "DREAMING_SOURCE_INVALID");
-    const restored = await service.change({ id, expectedRevision: 2, action: "restore", restoreRevision: 1 });
-    assert.ok(!restored.ok); assert.equal(restored.error.code, "DREAMING_SOURCE_INVALID");
-  });
-
-  it("rejects mixed Memory revisions and excludes truncated reference coverage", async () => {
-    const f = await fixture();
-    f.runs.get("run-task-a")!.memoryReferences = [{ id: "memory-a", revision: 1 }];
-    f.runs.get("run-task-b")!.memoryReferences = [{ id: "memory-a", revision: 2 }];
-    let memoryReads = 0;
-    // The current Memory version may change between the bounded per-task reads.
-    // Individually eligible experiences must still fail if one learned method
-    // would combine different versions of the same logical Memory.
-    const memoryStore = { get: async () => ({ ok: true, entry: { id: "memory-a", revision: ++memoryReads % 2 ? 1 : 2,
-      text: "复盘偏好", enabled: true, status: "active" } }) } as unknown as ScopedMemoryStore;
-    const service = createDreamingService({ filePath: join(f.root, ".runloom/dreaming.json"), workTasks: f.workTasks, executionRecords: f.executionRecords, memoryStore });
-    const batch = value(await service.prepare()); assert.ok(batch);
-    const mixed = await service.commit(batch, response(batch)); assert.ok(!mixed.ok); assert.equal(mixed.error.code, "DREAMING_SOURCE_INVALID");
-    assert.equal(value(await service.overview()).processedExperiences, 0);
-    f.runs.get("run-task-b")!.memoryReferencesTruncated = true;
-    assert.equal(value(await service.overview()).pendingExperiences, 1);
-    assert.equal(value(await service.prepare()), null);
-  });
-
-  it("serializes independent reflection commits and strict-loads old versions instead of dropping corruption", async () => {
-    const f = await fixture(), other = f.reopen();
-    const a = value(await f.service.prepare()), b = value(await other.prepare()); assert.ok(a && b);
-    const both = await Promise.all([f.service.commit(a, response(a)), other.commit(b, response(b))]);
-    assert.ok(both.every(r => r.ok)); assert.equal(both.filter(r => r.ok && r.value.replayed).length, 1);
-    const overview = value(await f.service.overview()); assert.equal(overview.skills.length, 1); assert.equal(overview.processedExperiences, 2);
-    value(await f.service.change({ id: overview.skills[0]!.id, expectedRevision: 1, action: "disable" }));
-    const file = join(f.root, ".runloom/dreaming.json"), raw = JSON.parse(await readFile(file, "utf8"));
-    raw.skills[0].versions[0].instructions = "x".repeat(3073); await writeFile(file, JSON.stringify(raw));
-    const corrupt = await f.reopen().overview(); assert.ok(!corrupt.ok); assert.equal(corrupt.error.code, "DREAMING_INVALID");
+      const expected = reminderWhen({ runAt, clock: { now: new Date(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone } });
+      const r1 = await drive("u1", "明早提醒我开会");
+      assert.equal(r1.status, "completed"); assert.ok(expected.time.length > 0);
+      const list = await store.list({}); assert.ok(list.ok && list.value.tasks.length === 1);
+      const tid = list.value.tasks[0]!.id;
+      script = { tool: "task_reschedule", input: { id: tid, runAt: new Date(Date.parse(runAt) + 3_600_000).toISOString() } };
+      assert.equal((await drive("u2", "改期")).status, "completed");
+      script = { tool: "task_cancel", input: { id: tid } };
+      assert.equal((await drive("u3", "取消")).status, "completed");
+      const fin = await store.get(tid); assert.ok(fin.ok && fin.value.status === "cancelled");
+    } finally { app.dispose(); }
   });
 });

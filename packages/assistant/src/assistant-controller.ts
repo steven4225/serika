@@ -5,15 +5,15 @@ import { createAutomationControls, type AssistantAutomationControls } from "./co
 import { createDreamingControls, type AssistantDreamingControls } from "./controller-dreaming.js";
 import { createRssControls, type AssistantRssControls } from "./controller-rss.js";
 import { createRecipeControls, type AssistantRecipeControls } from "./controller-recipes.js";
-import { validateChatAttachments, chatAttachmentParts, type ChatAttachment } from "./chat-attachments.js";
+import { chatAttachmentParts, validateChatAttachments, type ChatAttachment } from "./chat-attachments.js";
 import { createHash, randomUUID } from "node:crypto";
 import { MODEL_TIME_ZONE } from "./task-instructions.js";
 import { userMessageClock } from "./memory-observation-policy.js";
 import type { UIMessage } from "ai";
 import type { AgentEvent, RunHandle, RunResult } from "@serika/core";
 import { waitForConsolidationHandoff } from "./consolidation-lifecycle.js";
-import { createRuntimeAutomation, type AutomationExecution, type SkillRunInput, type SkillResult } from "./automation-execution.js";
-import { DREAMING_AGENT_ID, type DreamingOverview, type DreamingResult } from "./dreaming.js";
+import { createRuntimeAutomation, type AutomationExecution, type SkillResult, type SkillRunInput } from "./automation-execution.js";
+import type { DreamingOverview } from "./dreaming.js";
 import type { HookRequest } from "./automation-hooks.js";
 import type { RuntimeApp } from "./app.js";
 import type { ContextDiagnostics, ContextResult } from "./context-diagnostics.js";
@@ -27,12 +27,12 @@ import { userWaitLabel } from "./task-trust.js";
 import type { PendingToolApproval } from "./tool-confirmation.js";
 import type { PendingHerdrSelection, SelectHerdrTargetInput } from "./foreground-herdr.js";
 import { memoryControlFailure } from "./memory-controls.js";
+import type { ModelUsagePage } from "./model-usage.js";
 
 const MAX_RECENT_OUTPUT_CHARS = 16 * 1024;
 const MAX_TOOL_ACTIVITY = 30;
 const MAX_TOOL_SUMMARY_CHARS = 1_000;
 
-/** Application admission errors and persisted TaskStore errors share one honest result. */
 export type AutomationResult<T> = { ok: true; value: T } | { ok: false; error: { code: string; message: string } };
 
 export type DreamingControllerOverview = DreamingOverview & {
@@ -44,9 +44,7 @@ export interface ToolActivity {
   toolCallId: string;
   toolName: string;
   status: "completed" | "failed";
-  /** Invocation failed, but the external effect is not known to have failed. */
   outcomeUnknown?: boolean;
-  /** From the complete error, never recovered by parsing a truncated preview. */
   errorCode?: string;
   summary: string;
   truncated: boolean;
@@ -61,13 +59,11 @@ export type AssistantState =
 
 export interface AssistantSnapshot {
   state: AssistantState;
-  /** Ordinary chat can interrupt automatic consolidation; edits/commands still require idle. */
   canSubmit: boolean;
   canSteer: boolean;
   steers: readonly AssistantSteerRecord[];
   pendingApproval: PendingToolApproval | null;
   pendingHerdrSelection?: PendingHerdrSelection | null;
-  /** Set while the Run is blocked on the user. Null during model time and after a model timeout. */
   userWait: string | null;
   recentOutput: string;
   outputTruncated: boolean;
@@ -92,19 +88,13 @@ export type AssistantEvent =
   | { type: "output"; text: string }
   | { type: "error"; message: string };
 
-export type StartRunResponse =
-  | { ok: true; runId: string }
-  | { ok: false; reason: "busy" | "empty" | "starting" };
+export type StartRunResponse = { ok: true; runId: string } | { ok: false; reason: "busy" | "empty" | "starting" };
 
 export interface AssistantRunOptions {
   attachments?: ChatAttachment[];
-  /** Exclude this ordinary user message from present and future memory consolidation. */
   memoryConsolidation?: "exclude";
-  /** Trusted bridge only; renderer options are sanitized before reaching here. */
   desktopEntry?: true;
-  /** Trusted channel receipt clock; never accepted from renderer run options. */
   receivedAt?: string;
-  /** Trusted embedding channel; renderer options cannot set it. */
   source?: "telegram";
 }
 
@@ -117,43 +107,22 @@ export type ControllerCommandResponse =
   | { ok: false; reason: "busy" | "unknown" | "empty" | "cancelled" }
   | { ok: false; reason: "failed"; message: string };
 
-/** Local execution receipts for this Thread. */
 export interface AssistantRunRecords {
-  /** Newest-first local receipts for this Thread. They never authorize replay. */
   list(limit?: number): Promise<ExecutionRunRecord[]>;
   get(runId: string): Promise<ExecutionRunRecord | null>;
-  listModelUsage(): Promise<import("./model-usage.js").ModelUsagePage>;
+  listModelUsage(): Promise<ModelUsagePage>;
 }
 
-/**
- * One Thread's assistant. The top level is the conversation itself (state,
- * history, Runs, steering, approvals, commands, events); everything else is
- * grouped by domain. All groups share the core's single idle / running /
- * command state machine, so a group operation is still refused while busy.
- */
 export interface AssistantController {
   getSnapshot(): AssistantSnapshot;
   getHistory(): Promise<UIMessage[]>;
   getContextDiagnostics(): Promise<ContextResult<ContextDiagnostics>>;
   run(text: string, options?: AssistantRunOptions): Promise<StartRunResponse>;
-  /** Supplement the active primary Run; this is not a queued or new Run. */
   steer(input: { expectedRunId: string; id: string; text: string }): Promise<AssistantSteerResponse>;
   cancel(): Promise<void>;
-  /** `remember: true` keeps the approval's offered conversation grant (see `PendingToolApproval.remember`). */
   confirm(input: { approvalId: string; decision: "allow" | "deny"; remember?: boolean }): boolean;
   selectHerdrTarget(input: SelectHerdrTargetInput): boolean;
-  /**
-   * Resolves after the command settles. A command that threw or was cancelled
-   * returns `ok: false` here as well as emitting an `error` event; callers
-   * that only await the Promise must not treat those as success.
-   */
   command(line: string): Promise<ControllerCommandResponse>;
-  /**
-   * Forward text emitted by the app's output stream to the bounded activity
-   * snapshot. Embedders must tee the `Writable` they pass to
-   * `createRuntimeApp` as `output` into this method; command output, module
-   * notifications, and Home text only reach reload snapshots through it.
-   */
   recordOutput(text: string): void;
   subscribe(listener: (event: AssistantEvent) => void): () => void;
   shutdown(): Promise<void>;
@@ -169,15 +138,9 @@ export interface AssistantController {
 function commandParts(line: string): { name: string; args: string } {
   const trimmed = line.trim().replace(/^\//, "");
   const space = trimmed.search(/\s/);
-  return space < 0
-    ? { name: trimmed, args: "" }
-    : { name: trimmed.slice(0, space), args: trimmed.slice(space + 1) };
+  return space < 0 ? { name: trimmed, args: "" } : { name: trimmed.slice(0, space), args: trimmed.slice(space + 1) };
 }
 
-/**
- * The dreaming Run's Thread: `dreaming-` + the first 24 hex of sha256(workspace root, else the app's Thread).
- * It is persisted (Thread ID → transcript file name, owner locks); exported only for its golden sample.
- */
 export function dreamingThreadIdFor(workspaceRoot: string | undefined, threadId: string): string {
   return `dreaming-${createHash("sha256").update(workspaceRoot ?? threadId).digest("hex").slice(0, 24)}`;
 }
@@ -195,11 +158,7 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
       threadLease = await app.executionRecords.claimThread(app.threadId);
       await app.executionRecords.recoverInterrupted(app.threadId);
       if (app.workTasks !== undefined) {
-        await recoverRunningWorkTasks({
-          threadId: app.threadId,
-          workTasks: app.workTasks,
-          executionRecords: app.executionRecords,
-        });
+        await recoverRunningWorkTasks({ threadId: app.threadId, workTasks: app.workTasks, executionRecords: app.executionRecords });
       }
       const latest = (await app.executionRecords.listRuns(app.threadId, 50)).find(run => run.phase === "primary");
       steers = structuredClone(latest?.steers ?? []);
@@ -210,14 +169,12 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
       workTaskLease = undefined;
       throw error;
     }
-  })().catch((error: unknown) => {
-    recoveryError = error;
-  });
+  })().catch((error: unknown) => { recoveryError = error; });
   const ensureRecovered = async (): Promise<void> => {
     await recovery;
     if (recoveryError !== undefined) throw recoveryError;
-    lifecycleReady = true;
   };
+
   let state: AssistantState = { kind: "idle" };
   let activeHandle: RunHandle | undefined;
   let startupController: AbortController | undefined;
@@ -225,8 +182,6 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
   let activeTask: Promise<void> | undefined;
   let backgroundTask: Promise<void> | undefined;
   let backgroundController: AbortController | undefined;
-  let lifecycleReady = false;
-
   let nextWorkTask: WorkTask | undefined;
   let activeWorkTask: WorkTask | undefined;
   let workTaskCompletionCheck = true;
@@ -241,8 +196,6 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
   const steerRequests = new Map<string, { text: string; response: Promise<AssistantSteerResponse> }>();
   let primaryMemoryReferences = new Map<string, { id: string; revision: number }>();
   let primaryMemoryReferencesTruncated = false;
-
-  const dreamingThreadId = dreamingThreadIdFor(app.workspaceRoot, app.threadId);
   let resultTextTruncated = false;
   const toolActivity: ToolActivity[] = [];
   const toolNames = new Map<string, string>();
@@ -252,21 +205,17 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
 
   const emit = (event: AssistantEvent): void => {
     for (const listener of listeners) {
-      try { listener(event); } catch { /* A disconnected view cannot fail a Run. */ }
+      try { listener(event); } catch { /* Disconnected view cannot fail a Run. */ }
     }
   };
-  const setState = (next: AssistantState): void => {
-    state = next;
-    emit({ type: "state", state: next });
-  };
+  const setState = (next: AssistantState): void => { state = next; emit({ type: "state", state: next }); };
+
   const unsubscribeMemoryUpdates = app.memoryExtraction?.subscribe(() => emit({ type: "memory-updated", reason: "write" }));
   let approvalTracePending: Promise<void> = Promise.resolve();
-  const unsubscribeApproval = app.toolConfirmation?.subscribePending((next) => {
+  const unsubscribeApproval = app.toolConfirmation?.subscribePending(next => {
     const previous = pendingApproval;
     pendingApproval = next ?? null;
     if (next !== undefined && previous?.approvalId !== next.approvalId) {
-      // The local approval hook does not emit Core's approval_required event.
-      // Observe real pending creation; never infer human waiting for auto-approved calls.
       const write = app.executionRecords.recordApprovalRequested?.(app.threadId, next.toolCallId, next.toolName) ?? Promise.resolve();
       approvalTracePending = Promise.all([approvalTracePending, write]).then(() => undefined).catch(() => undefined);
     }
@@ -275,9 +224,8 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
     }
     if (next !== undefined) emit({ type: "approval", approval: next });
   });
-  const unsubscribeShellProgress = app.subscribeShellProgress?.((progress) => {
-    if (state.kind !== "running" || state.runId === null) return;
-    emit({ type: "shell-progress", phase: state.phase, runId: state.runId, progress });
+  const unsubscribeShellProgress = app.subscribeShellProgress?.(progress => {
+    if (state.kind === "running" && state.runId !== null) emit({ type: "shell-progress", phase: state.phase, runId: state.runId, progress });
   });
   const unsubscribeHerdr = app.foregroundHerdr?.subscribe(next => {
     const previous = pendingHerdrSelection;
@@ -308,16 +256,21 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
     executionThreadId = app.threadId,
     source?: "telegram",
     desktopEntry = false,
-  ): Promise<{ result: RunResult; requestedMemoryTool: boolean; finalizationFailed: boolean }> => {
+  ): Promise<{ result: RunResult; requestedMemoryTool: boolean }> => {
     let outputTiming = phase === "primary" ? app.beginOutputTiming?.(message) : undefined;
-    const autonomous = phase === "primary" && app.beginForegroundExecution?.(source === "telegram" ? "telegram" : desktopEntry ? "desktop" : undefined, message,
-      activeWorkTask ? { workTaskId: activeWorkTask.id } : undefined) === true;
+    const autonomous = phase === "primary" && app.beginForegroundExecution?.(
+      source === "telegram" ? "telegram" : desktopEntry ? "desktop" : undefined,
+      message,
+      activeWorkTask ? { workTaskId: activeWorkTask.id } : undefined,
+    ) === true;
     app.toolConfirmation?.beginRun(autonomous, source);
     if (phase === "primary") {
       primaryRunId = undefined;
       primaryContextMessageIds = new Set([message.id]);
-      steers = []; steerRequests.clear();
-      primaryMemoryReferences = new Map(); primaryMemoryReferencesTruncated = false;
+      steers = [];
+      steerRequests.clear();
+      primaryMemoryReferences = new Map();
+      primaryMemoryReferencesTruncated = false;
     }
     try {
       const handle = await app.runtime.run({
@@ -336,12 +289,15 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
           activeWorkTask = running.value;
           emit({ type: "work-task-updated", task: running.value });
         } else {
-          emit({ type: "error", message: running.ok
-            ? "WorkTask Run ownership could not be reread after start"
-            : `${running.error.code}: ${running.error.message}` });
+          emit({
+            type: "error",
+            message: running.ok ? "WorkTask Run ownership could not be reread after start" : `${running.error.code}: ${running.error.message}`,
+          });
         }
       }
-      if (!background || !signal?.aborted) setState({ kind: "running", runId: handle.runId, phase, ...(phase === "primary" && source ? { source } : {}), ...(background ? { background: true as const } : {}) });
+      if (!background || !signal?.aborted) {
+        setState({ kind: "running", runId: handle.runId, phase, ...(phase === "primary" && source ? { source } : {}), ...(background ? { background: true as const } : {}) });
+      }
       started?.(handle);
       if (cancelRequested || signal?.aborted) await handle.cancel("Cancelled before Run started");
       let requestedMemoryTool = false;
@@ -351,12 +307,20 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
           if (phase === "primary" && (event.type === "run.steer.accepted" || event.type === "run.steer.applied" || event.type === "run.steer.not_applied")) {
             let record = steers.find(item => item.id === event.data.id);
             if (event.type === "run.steer.accepted") {
-              if (!record) { record = { id: event.data.id, runId: event.runId, text: event.data.text, status: "accepted", receivedAt: event.occurredAt }; steers.push(record); }
+              if (!record) {
+                record = { id: event.data.id, runId: event.runId, text: event.data.text, status: "accepted", receivedAt: event.occurredAt };
+                steers.push(record);
+              }
             } else if (record) {
               if (event.type === "run.steer.applied") {
-                record.status = "applied"; record.messageId = event.data.messageId; record.appliedAt = event.occurredAt;
+                record.status = "applied";
+                record.messageId = event.data.messageId;
+                record.appliedAt = event.occurredAt;
                 primaryContextMessageIds.add(event.data.messageId);
-              } else { record.status = "not_applied"; record.reason = event.data.reason; }
+              } else {
+                record.status = "not_applied";
+                record.reason = event.data.reason;
+              }
             }
             if (record) emit({ type: "steer", steer: structuredClone(record) });
           }
@@ -367,38 +331,37 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
           if (event.type === "tool.call.requested") {
             toolNames.set(event.data.toolCallId, event.data.toolName);
             if (event.data.toolName.startsWith("memory_")) requestedMemoryTool = true;
-
           }
           if (event.type === "tool.call.completed" || event.type === "tool.call.failed") {
-            // A completed invocation may return an explicit failure. Classify
-            // before bounding the display preview; Run completion is unrelated.
             const output = event.type === "tool.call.completed" ? event.data.output : undefined;
             const saved = event.type === "tool.call.completed" ? savedWorkTaskCreate(output) : undefined;
             const returnedFailure = typeof output === "object" && output !== null && "ok" in output && output.ok === false;
             const returnedError = returnedFailure && "error" in output && typeof output.error === "object" && output.error !== null ? output.error : undefined;
-            const errorCode = event.type === "tool.call.failed" ? event.data.error.code
+            const errorCode = event.type === "tool.call.failed"
+              ? event.data.error.code
               : returnedError && "code" in returnedError && typeof returnedError.code === "string" ? returnedError.code : undefined;
-            const failureMessage = event.type === "tool.call.failed" ? event.data.error.message
+            const failureMessage = event.type === "tool.call.failed"
+              ? event.data.error.message
               : returnedError && "message" in returnedError && typeof returnedError.message === "string" ? returnedError.message : undefined;
             const failed = event.type === "tool.call.failed" || returnedFailure;
-            const raw = saved ? saved.readback : failed ? [errorCode, failureMessage].filter(Boolean).join(": ") || "工具返回失败，详情见执行追踪"
-              : JSON.stringify(output) ?? "";
+            const raw = saved
+              ? saved.readback
+              : failed
+                ? [errorCode, failureMessage].filter(Boolean).join(": ") || "工具返回失败，详情见执行追踪"
+                : (JSON.stringify(output) ?? "");
             const item: ToolActivity = {
               toolCallId: event.data.toolCallId,
               toolName: event.data.toolName ?? toolNames.get(event.data.toolCallId) ?? "unknown",
               status: failed ? "failed" : "completed",
               ...(errorCode ? { errorCode: errorCode.slice(0, 128) } : {}),
-              ...(errorCode === "TOOL_OUTCOME_UNKNOWN"
-                ? { outcomeUnknown: true } : {}),
+              ...(errorCode === "TOOL_OUTCOME_UNKNOWN" ? { outcomeUnknown: true } : {}),
               summary: raw.slice(0, MAX_TOOL_SUMMARY_CHARS),
               truncated: raw.length > MAX_TOOL_SUMMARY_CHARS,
             };
             toolActivity.push(item);
             if (toolActivity.length > MAX_TOOL_ACTIVITY) toolActivity.shift();
-            if (event.type === "tool.call.completed" &&
-                item.toolName === "memory_write" &&
-                typeof event.data.output === "object" && event.data.output !== null &&
-                "ok" in event.data.output && event.data.output.ok === true) {
+            if (event.type === "tool.call.completed" && item.toolName === "memory_write" &&
+                typeof event.data.output === "object" && event.data.output !== null && "ok" in event.data.output && event.data.output.ok === true) {
               emit({ type: "memory-updated", reason: "write" });
             }
             if (saved) emit({ type: "work-task-updated", task: saved.task });
@@ -412,28 +375,35 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
       if (phase === "primary" && activeWorkTask !== undefined && workTaskCompletionCheck && result.completion === undefined) {
         const receipt = await app.executionRecords.getRun(app.threadId, handle.runId).catch(() => null);
         const uncertain = receipt === null || receipt.tools.some(tool => tool.status === "unknown" || tool.status === "started");
-        const reason = uncertain || result.error?.code === "TOOL_OUTCOME_UNKNOWN" ? "needs_review" :
-          result.status === "timed_out" || result.error?.code === "RUN_LIMIT_EXCEEDED" ? "budget_exhausted" : "needs_information";
+        const reason = uncertain || result.error?.code === "TOOL_OUTCOME_UNKNOWN"
+          ? "needs_review"
+          : result.status === "timed_out" || result.error?.code === "RUN_LIMIT_EXCEEDED" ? "budget_exhausted" : "needs_information";
         result = { ...result, completion: { reason, corrections: completionCorrections } };
       }
       if (phase === "primary" && result.completion !== undefined) {
-        const labels = { delivered: "结束检查通过，交付仍会再次核验；人工质量不自动通过", needs_confirmation: "需要你的确认，不会自动重复被拒绝的操作",
-          needs_information: "缺少信息或可用能力，请补充后再执行", budget_exhausted: "本轮预算耗尽，任务未完成", needs_review: "效果待核对，不会自动重放" };
+        const labels = {
+          delivered: "结束检查通过，交付仍会再次核验；人工质量不自动通过",
+          needs_confirmation: "需要你的确认，不会自动重复被拒绝的操作",
+          needs_information: "缺少信息或可用能力，请补充后再执行",
+          budget_exhausted: "本轮预算耗尽，任务未完成",
+          needs_review: "效果待核对，不会自动重放",
+        };
         controller.recordOutput(`\n任务停止原因：${result.status === "cancelled" ? "已取消" : labels[result.completion.reason]}。\n`);
       }
-      const finalizationFailed = false;
       let executionFinalized = true;
       try {
         await approvalTracePending;
-        await app.executionRecords.finishRun(handle.runId, result, phase === "primary"
-          ? { references: [...primaryMemoryReferences.values()], truncated: primaryMemoryReferencesTruncated } : undefined);
+        await app.executionRecords.finishRun(
+          handle.runId,
+          result,
+          phase === "primary" ? { references: [...primaryMemoryReferences.values()], truncated: primaryMemoryReferencesTruncated } : undefined,
+        );
         if (phase === "primary") {
           const persisted = await app.executionRecords.getRun(app.threadId, handle.runId);
           if (persisted?.steers) steers = structuredClone(persisted.steers);
         }
       } catch (error) {
         executionFinalized = false;
-        // The Run result is a fact even if its local audit receipt failed.
         emit({ type: "error", message: `Execution record could not be finalized: ${String(error)}` });
       }
       if (result.text.length > MAX_RECENT_OUTPUT_CHARS) resultTextTruncated = true;
@@ -442,10 +412,8 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
         : result;
       if (phase === "primary") lastPrimaryResult = retainedResult;
       if (phase === "primary" && activeWorkTask !== undefined && app.workTasks !== undefined) {
-        const record = executionFinalized
-          ? await app.executionRecords.getRun(app.threadId, handle.runId).catch(() => null)
-          : null;
-        const needsReview = !executionFinalized || record === null || record.tools.some((tool) => tool.status === "unknown");
+        const record = executionFinalized ? await app.executionRecords.getRun(app.threadId, handle.runId).catch(() => null) : null;
+        const needsReview = !executionFinalized || record === null || record.tools.some(tool => tool.status === "unknown");
         const current = await app.workTasks.get(activeWorkTask.id);
         const settled = !current.ok
           ? current
@@ -457,24 +425,22 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
           emit({ type: "work-task-updated", task: settled.value });
           if (!needsReview && result.status === "completed" && result.completion?.reason === "delivered") {
             const submitted = await controller.workTasks.submitDelivery({
-              id: settled.value.id, expectedRevision: settled.value.revision,
+              id: settled.value.id,
+              expectedRevision: settled.value.revision,
               summary: result.text.trim().slice(0, 2000) || "Program conditions verified; human quality remains pending.",
               artifactRefs: settled.value.acceptance.flatMap(criterion => criterion.verification.kind === "artifact_exists" ? [criterion.verification.path] : []),
             });
             if (submitted.ok) activeWorkTask = submitted.value;
             else emit({ type: "error", message: `WorkTask delivery could not be submitted: ${submitted.error.code}: ${submitted.error.message}` });
           }
+        } else {
+          emit({ type: "error", message: `WorkTask could not settle: ${settled.error.code}: ${settled.error.message}` });
         }
-        else emit({ type: "error", message: `WorkTask could not settle: ${settled.error.code}: ${settled.error.message}` });
       }
-      // A primary result is published after its task settlement/delivery attempt;
-      // consumers must still use the WorkTask criteria for business acceptance.
       await outputTiming?.finish();
       outputTiming = undefined;
       emit({ type: "run-result", phase, result });
-      return { result, requestedMemoryTool, finalizationFailed };
-    } catch (error) {
-      throw error;
+      return { result, requestedMemoryTool };
     } finally {
       await outputTiming?.finish();
       if (phase === "primary" && activeWorkTask !== undefined) {
@@ -510,18 +476,19 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
       signal.throwIfAborted();
       if (skill.kind === "memory-consolidate") return memoryControlFailure("SKILL_UNAVAILABLE", "旧候选整理 Skill 已停用；使用现有记忆整理入口");
       controller.recordOutput(`\n[automation] ${origin.source === "hook" ? `规则 ${origin.ruleId}` : "手动调用"} → ${skill.id} · ${skill.hash.slice(0, 12)}${background ? "（新对话优先）" : ""}\n`);
-      const execution = await executeRun(skill.agentId, prepared.value.message,
-        "skill", signal, handle => {
-          runId = handle.runId;
-          automation.record({ ...base, id, runId, status: "running" });
-          started?.(runId);
-        }, background);
-      const failed = execution.result.status !== "completed" || execution.finalizationFailed;
-      automation.record({ ...base, id, ...(runId ? { runId } : {}),
+      const execution = await executeRun(skill.agentId, prepared.value.message, "skill", signal, handle => {
+        runId = handle.runId;
+        automation.record({ ...base, id, runId, status: "running" });
+        started?.(runId);
+      }, background);
+      const failed = execution.result.status !== "completed";
+      automation.record({
+        ...base, id, ...(runId ? { runId } : {}),
         status: signal.aborted || execution.result.status === "cancelled" ? "cancelled" : failed ? "failed" : "completed",
         ...(failed ? { message: execution.result.error?.message ?? `Run ${execution.result.status}` } : {}),
       });
-      return failed ? { ok: false, error: { code: "SKILL_EXECUTION_FAILED", message: execution.result.error?.message ?? `Run ${execution.result.status}` } }
+      return failed
+        ? { ok: false, error: { code: "SKILL_EXECUTION_FAILED", message: execution.result.error?.message ?? `Run ${execution.result.status}` } }
         : { ok: true, value: { runId: execution.result.runId } };
     } catch (error) {
       const message = String(error);
@@ -536,20 +503,28 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
     backgroundController = background;
     const task = Promise.resolve().then(async () => {
       try {
-        // One ephemeral matched batch, not an event queue. Abort abandons later handlers.
         const seen = new Set<string>();
         for (const request of requests) {
           if (closed || background.signal.aborted) break;
           const skill = automation.getSkill(request.skillId)!;
           if (seen.has(skill.id)) {
-            automation.record({ skillId: skill.id, hash: skill.hash, source: "hook", ruleId: request.ruleId,
-              event: request.event.event, status: "skipped", message: "同一事件的相同 Skill 已合并" });
+            automation.record({
+              skillId: skill.id, hash: skill.hash, source: "hook", ruleId: request.ruleId,
+              event: request.event.event, status: "skipped", message: "同一事件的相同 Skill 已合并",
+            });
             continue;
           }
           seen.add(skill.id);
-          const result = await invokeSkill({ id: skill.id, expectedHash: skill.hash,
-            ...(skill.kind === "text" ? { input: `Lifecycle event (host metadata only): ${JSON.stringify(request.event)}` } : {}) },
-            { source: "hook", ruleId: request.ruleId, event: request.event.event }, background.signal, true);
+          const result = await invokeSkill(
+            {
+              id: skill.id,
+              expectedHash: skill.hash,
+              ...(skill.kind === "text" ? { input: `Lifecycle event (host metadata only): ${JSON.stringify(request.event)}` } : {}),
+            },
+            { source: "hook", ruleId: request.ruleId, event: request.event.event },
+            background.signal,
+            true,
+          );
           if (!result.ok && result.error.code !== "SKILL_NO_MATERIAL" && !background.signal.aborted) {
             emit({ type: "error", message: `Automatic Skill failed: ${result.error.code}: ${result.error.message}` });
           }
@@ -563,17 +538,13 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
       }
     });
     backgroundTask = task;
-    void task.finally(() => {
-      if (backgroundTask === task) backgroundTask = undefined;
-    });
-    const first = automation.getSkill(requests[0]!.skillId)!;
+    void task.finally(() => { if (backgroundTask === task) backgroundTask = undefined; });
     setState({ kind: "running", runId: null, phase: "skill", background: true });
   };
 
   const startManualSkill = async (input: SkillRunInput): Promise<SkillResult<{ runId: string }>> => {
     if (closed || state.kind !== "idle") return memoryControlFailure("BUSY", "Wait for the current operation to finish");
-    const skill = automation.getSkill(input?.id);
-    if (!skill) return memoryControlFailure("SKILL_UNAVAILABLE", "Skill is not registered");
+    if (!automation.getSkill(input?.id)) return memoryControlFailure("SKILL_UNAVAILABLE", "Skill is not registered");
     const startup = new AbortController();
     startupController = startup;
     cancelRequested = false;
@@ -583,8 +554,7 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
     activeTask = (async () => {
       try {
         await ensureRecovered();
-        const result = await invokeSkill(input, { source: "manual" }, startup.signal, false,
-          runId => resolveStarted({ ok: true, value: { runId } }));
+        const result = await invokeSkill(input, { source: "manual" }, startup.signal, false, runId => resolveStarted({ ok: true, value: { runId } }));
         resolveStarted(result);
         if (!result.ok && !startup.signal.aborted) emit({ type: "error", message: `${result.error.code}: ${result.error.message}` });
       } catch (error) {
@@ -618,38 +588,28 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
       return task.then(() => result);
     },
     primaryReference: reference => reference && primaryContextMessageIds.has(reference.messageId) && primaryRunId
-      ? { ...reference, runId: primaryRunId } : null,
+      ? { ...reference, runId: primaryRunId }
+      : null,
   };
-  const memory = createMemoryControls(kernel);
-  const workTasks = createWorkTaskControls(kernel, {
-    slot: {
-      busy: () => nextWorkTask !== undefined || activeWorkTask !== undefined,
-      reserve: (task, completionCheck) => { workTaskCompletionCheck = completionCheck; nextWorkTask = task; },
-      release: () => { nextWorkTask = undefined; },
-    },
-    run: (text, options) => controller.run(text, options),
-  });
-  const automationControls = createAutomationControls(kernel, { automation, startSkill: input => startManualSkill(input) });
-  const dreaming = createDreamingControls(kernel);
 
   const controller: AssistantController = {
-    memory,
-    workTasks,
-    automation: automationControls,
-    dreaming,
+    memory: createMemoryControls(kernel),
+    workTasks: createWorkTaskControls(kernel, {
+      slot: {
+        busy: () => nextWorkTask !== undefined || activeWorkTask !== undefined,
+        reserve: (task, completionCheck) => { workTaskCompletionCheck = completionCheck; nextWorkTask = task; },
+        release: () => { nextWorkTask = undefined; },
+      },
+      run: (text, options) => controller.run(text, options),
+    }),
+    automation: createAutomationControls(kernel, { automation, startSkill: input => startManualSkill(input) }),
+    dreaming: createDreamingControls(kernel),
     rss: createRssControls(kernel),
     recipes: createRecipeControls(kernel),
     runs: {
-      list: async (limit) => {
-        await ensureRecovered();
-        const runs = await app.executionRecords.listRuns(app.threadId, limit);
-        return app.projectExecutionRuns(runs);
-      },
-      listModelUsage: async () => {
-        await ensureRecovered();
-        return app.executionRecords.listModelUsage(app.threadId);
-      },
-      get: async (runId) => {
+      list: async limit => { await ensureRecovered(); return app.projectExecutionRuns(await app.executionRecords.listRuns(app.threadId, limit)); },
+      listModelUsage: async () => { await ensureRecovered(); return app.executionRecords.listModelUsage(app.threadId); },
+      get: async runId => {
         await ensureRecovered();
         const run = await app.executionRecords.getRun(app.threadId, runId);
         return run ? (await app.projectExecutionRuns([run]))[0] ?? null : null;
@@ -658,7 +618,8 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
     getSnapshot: () => ({
       state,
       canSubmit: !closed && (state.kind === "idle" || (state.kind === "running" && state.background === true)),
-      canSteer: !closed && !cancelRequested && state.kind === "running" && state.phase === "primary" && state.runId !== null && activeHandle?.runId === state.runId && activeHandle.steer !== undefined,
+      canSteer: !closed && !cancelRequested && state.kind === "running" && state.phase === "primary" && state.runId !== null &&
+        activeHandle?.runId === state.runId && activeHandle.steer !== undefined,
       steers: structuredClone(steers),
       pendingApproval,
       pendingHerdrSelection,
@@ -673,9 +634,7 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
     getContextDiagnostics: async () => {
       const diagnostics = await app.getContextDiagnostics();
       const source = diagnostics.ok ? diagnostics.value.lastPreparationSource : null;
-      if (source && primaryContextMessageIds.has(source.messageId) && primaryRunId) {
-        source.runId = primaryRunId;
-      }
+      if (source && primaryContextMessageIds.has(source.messageId) && primaryRunId) source.runId = primaryRunId;
       return diagnostics;
     },
     run: async (text, options) => {
@@ -699,12 +658,19 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
         void activeHandle?.cancel("Foreground chat has priority").catch(error => emit({ type: "error", message: String(error) }));
       }
       let resolveStarted!: (response: StartRunResponse) => void;
-      const started = new Promise<StartRunResponse>((resolve) => { resolveStarted = resolve; });
+      const started = new Promise<StartRunResponse>(resolve => { resolveStarted = resolve; });
       const userMessage: UIMessage = {
-        id: randomUUID(), role: "user", parts: [{ type: "text", text: text.trim() || "请查看附件。" }, ...chatAttachmentParts(attachments)],
-        metadata: { ...userMessageClock(), memoryProjectId: app.project?.id ?? null, receivedAt, ...(options?.receivedAt ? { sentAt: options.receivedAt, timeZone: MODEL_TIME_ZONE } : {}),
+        id: randomUUID(),
+        role: "user",
+        parts: [{ type: "text", text: text.trim() || "请查看附件。" }, ...chatAttachmentParts(attachments)],
+        metadata: {
+          ...userMessageClock(),
+          memoryProjectId: app.project?.id ?? null,
+          receivedAt,
+          ...(options?.receivedAt ? { sentAt: options.receivedAt, timeZone: MODEL_TIME_ZONE } : {}),
           ...(excludeFromConsolidation ? { memoryConsolidation: "exclude" } : {}),
-          ...(attachments.length ? { attachments: attachments.map(({ name, mediaType }) => ({ name, mediaType })) } : {}) },
+          ...(attachments.length ? { attachments: attachments.map(({ name, mediaType }) => ({ name, mediaType })) } : {}),
+        },
       };
       activeWorkTask = nextWorkTask;
       nextWorkTask = undefined;
@@ -725,17 +691,20 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
           app.resume?.beginRun();
           let primary: { result: RunResult; requestedMemoryTool: boolean };
           try {
-            primary = await executeRun(app.agentId, userMessage, "primary", startup.signal, (handle) => {
-              settleStart({ ok: true, runId: handle.runId });
-            }, false, app.threadId, options?.source, options?.desktopEntry === true);
+            primary = await executeRun(
+              app.agentId, userMessage, "primary", startup.signal,
+              handle => settleStart({ ok: true, runId: handle.runId }),
+              false, app.threadId, options?.source, options?.desktopEntry === true,
+            );
           } finally {
             app.resume?.endRun();
           }
           if (primary.result.status === "completed" && !cancelRequested && !startup.signal.aborted) {
-            const matched = automation.select({ event: "primary.completed", threadId: app.threadId,
-              runId: primary.result.runId, agentId: app.agentId, phase: "primary", status: "completed" });
+            const matched = automation.select({
+              event: "primary.completed", threadId: app.threadId, runId: primary.result.runId,
+              agentId: app.agentId, phase: "primary", status: "completed",
+            });
             pendingHooks = matched.filter(request => automation.getSkill(request.skillId)?.kind !== "memory-consolidate");
-
           }
         } catch (error) {
           settleStart({ ok: false, reason: "starting" });
@@ -757,16 +726,17 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
       })();
       return started;
     },
-    steer: async (input) => {
+    steer: async input => {
       if (!input || typeof input.expectedRunId !== "string" || typeof input.id !== "string" ||
           !/^[A-Za-z0-9._:-]{1,128}$/.test(input.id) || typeof input.text !== "string" || !input.text.trim() || Buffer.byteLength(input.text, "utf8") > 4096) {
         return { ok: false, reason: "invalid" };
       }
       const persisted = steers.find(item => item.id === input.id && item.runId === input.expectedRunId);
-      if (persisted) return persisted.text === input.text
-        ? { ok: true, steer: structuredClone(persisted) } : { ok: false, reason: "conflict" };
+      if (persisted) return persisted.text === input.text ? { ok: true, steer: structuredClone(persisted) } : { ok: false, reason: "conflict" };
       if (closed || cancelRequested) return { ok: false, reason: "closed" };
-      if (state.kind !== "running" || state.phase !== "primary" || state.background || state.runId === null || !activeHandle?.steer) return { ok: false, reason: "busy" };
+      if (state.kind !== "running" || state.phase !== "primary" || state.background || state.runId === null || !activeHandle?.steer) {
+        return { ok: false, reason: "busy" };
+      }
       if (activeHandle.runId !== input.expectedRunId || state.runId !== input.expectedRunId) return { ok: false, reason: "stale" };
       const key = `${input.expectedRunId}:${input.id}`;
       const existing = steerRequests.get(key);
@@ -778,8 +748,9 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
           if (accepted.status !== "accepted") return { ok: false, reason: accepted.reason ?? "closed" };
           const receipt = await app.executionRecords.getRun(app.threadId, handle.runId);
           const record = receipt?.steers?.find(item => item.id === input.id);
-          if (!record) return { ok: false, reason: "failed", message: "Steering acknowledgement is uncertain; inspect this Run before retrying." };
-          return { ok: true, steer: structuredClone(record) };
+          return record
+            ? { ok: true, steer: structuredClone(record) }
+            : { ok: false, reason: "failed", message: "Steering acknowledgement is uncertain; inspect this Run before retrying." };
         } catch (error) {
           return { ok: false, reason: "failed", message: `Steering acknowledgement is uncertain: ${String(error)}` };
         }
@@ -794,9 +765,9 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
       operationController?.abort(new DOMException("Operation cancelled", "AbortError"));
       if (activeHandle !== undefined) await activeHandle.cancel("Cancelled from application");
     },
-    confirm: (input) => app.toolConfirmation?.resolveApproval(input) ?? false,
+    confirm: input => app.toolConfirmation?.resolveApproval(input) ?? false,
     selectHerdrTarget: input => app.foregroundHerdr?.select(input) ?? false,
-    command: async (line) => {
+    command: async line => {
       const { name, args } = commandParts(line);
       if (name.length === 0) return { ok: false, reason: "empty" };
       if (closed || state.kind !== "idle") return { ok: false, reason: "busy" };
@@ -809,8 +780,9 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
         } else {
           controller.recordOutput(`\n[hooks] ${diagnostics.hooks.length ? diagnostics.hooks.map(rule =>
             `${rule.id}: ${rule.event} → ${rule.handler.id} (${rule.enabled === false ? "disabled" : "enabled"})`).join("\n") : "当前配置未启用任何 Hook"}\n`);
-          for (const item of diagnostics.recent.slice(0, 10)) controller.recordOutput(
-            `${item.skillId}: ${item.status}${item.ruleId ? ` (${item.ruleId})` : " (manual)"}${item.runId ? ` Run ${item.runId}` : ""}${item.message ? `: ${item.message}` : ""}\n`);
+          for (const item of diagnostics.recent.slice(0, 10)) {
+            controller.recordOutput(`${item.skillId}: ${item.status}${item.ruleId ? ` (${item.ruleId})` : " (manual)"}${item.runId ? ` Run ${item.runId}` : ""}${item.message ? `: ${item.message}` : ""}\n`);
+          }
         }
         return { ok: true };
       }
@@ -825,16 +797,18 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
         if (!started.ok) return { ok: false, reason: "failed", message: `${started.error.code}: ${started.error.message}` };
         await activeTask;
         const execution = automation.diagnostics().recent.find(item => item.runId === started.value.runId);
-        return execution?.status === "completed" ? { ok: true } : execution?.status === "cancelled"
-          ? { ok: false, reason: "cancelled" } : { ok: false, reason: "failed", message: execution?.message ?? "Skill did not complete" };
+        return execution?.status === "completed"
+          ? { ok: true }
+          : execution?.status === "cancelled"
+            ? { ok: false, reason: "cancelled" }
+            : { ok: false, reason: "failed", message: execution?.message ?? "Skill did not complete" };
       }
       const special = name === "resume" ? app.resume : undefined;
       const registered = app.commands?.get(name);
       if (special === undefined && registered === undefined) return { ok: false, reason: "unknown" };
       const operation = new AbortController();
       operationController = operation;
-      setState(name === "resume"
-        ? { kind: "resuming" } : { kind: "command", name });
+      setState(name === "resume" ? { kind: "resuming" } : { kind: "command", name });
       let failure: Extract<ControllerCommandResponse, { ok: false }> | undefined;
       activeTask = (async () => {
         try {
@@ -853,9 +827,7 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
           }
         } catch (error) {
           if (name === "resume") app.resume?.clear();
-          failure = operation.signal.aborted
-            ? { ok: false, reason: "cancelled" }
-            : { ok: false, reason: "failed", message: String(error) };
+          failure = operation.signal.aborted ? { ok: false, reason: "cancelled" } : { ok: false, reason: "failed", message: String(error) };
           emit({ type: "error", message: operation.signal.aborted ? `${name} cancelled` : String(error) });
         } finally {
           operationController = undefined;
@@ -865,7 +837,7 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
       await activeTask;
       return failure ?? { ok: true };
     },
-    recordOutput: (text) => {
+    recordOutput: text => {
       if (text.length === 0) return;
       recentOutput += text;
       if (recentOutput.length > MAX_RECENT_OUTPUT_CHARS) {
@@ -874,10 +846,7 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
       }
       emit({ type: "output", text });
     },
-    subscribe: (listener) => {
-      listeners.add(listener);
-      return () => { listeners.delete(listener); };
-    },
+    subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     shutdown: async () => {
       if (disposed) return;
       closed = true;
@@ -900,9 +869,7 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
       app.resume?.clear();
       app.dispose();
       disposed = true;
-      const releaseErrors = leaseReleases
-        .filter((result): result is PromiseRejectedResult => result.status === "rejected")
-        .map((result) => result.reason);
+      const releaseErrors = leaseReleases.filter((item): item is PromiseRejectedResult => item.status === "rejected").map(item => item.reason);
       if (releaseErrors.length > 0) throw new AggregateError(releaseErrors, "Unable to release controller leases");
     },
   };
@@ -911,11 +878,11 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
     try {
       await ensureRecovered();
       const matched = automation.select({ event: "thread.ready", threadId: app.threadId, agentId: app.agentId });
-      const requests = matched.filter(request => automation.getSkill(request.skillId)?.kind !== "memory-consolidate");
-      startAutomaticSkills(requests);
-      lifecycleReady = true;
+      startAutomaticSkills(matched.filter(request => automation.getSkill(request.skillId)?.kind !== "memory-consolidate"));
       if (state.kind === "idle") app.background?.idle();
-    } catch (error) { emit({ type: "error", message: String(error) }); }
+    } catch (error) {
+      emit({ type: "error", message: String(error) });
+    }
   });
   return controller;
 }
