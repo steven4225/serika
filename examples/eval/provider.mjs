@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -80,7 +80,7 @@ export default class SerikaProvider {
     if (!['chat', 'deny', 'budget'].includes(vars.scenario)) throw new Error('未知评测场景');
     if (mode === 'live' && vars.offlineOnly) throw new Error('故障注入案例只能离线运行');
     // No user-controlled workspace/config path; every case owns its temporary data.
-    const root = await mkdtemp(join(tmpdir(), 'serika-promptfoo-'));
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'serika-promptfoo-')));
     let controller;
     try {
       if (vars.scenario === 'budget') return { output: await budgetCase(root), metadata: { mode, layer: 'context-budget', modelCalled: false } };

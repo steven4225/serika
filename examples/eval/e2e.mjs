@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, writeFile, rm, readdir, lstat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile, rm, readdir, lstat, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve, relative, sep, basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -11,6 +11,8 @@ import { evaluateCase, fixtureApproval, summarizeUsage } from './oracle.mjs';
 import { reliabilitySpec } from './reliability-cases.mjs';
 import { dailyCompactionSpec, fixtureHistory } from './daily-compaction.mjs';
 import { compactionFidelitySpec, effectiveCompactionFidelitySpec, compactionFidelityHistory, isCompactionFidelity } from './compaction-fidelity.mjs';
+import { coreV7Spec } from './core-v7-cases.mjs';
+import { judgeSemanticReply } from './llm-judge.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const runtime = name => process.env.SERIKA_EVAL_BASELINE === '1'
@@ -24,6 +26,8 @@ const [
   { createTaskStore },
   { formatLocalTaskTime },
 ] = await Promise.all(['app', 'assistant-controller', 'demo-model', 'model-config', 'task-store', 'task-instructions'].map(n => import(runtime(n))));
+const { v7Conflicts } = process.env.SERIKA_EVAL_BASELINE === '1'
+  ? { v7Conflicts: () => [] } : await import(runtime('memory-v7-store'));
 const cases = JSON.parse(await readFile(join(here, 'e2e-cases.json'), 'utf8'));
 const compactBudget = {
   enabled: true, contextWindowTokens: 12000, maxOutputTokens: 1024,
@@ -90,6 +94,12 @@ export async function collectMemorySnapshot(workspace, app, threadId) {
     try { return { present: true, text: await readFile(join(workspace, '.runloom/memory.json'), 'utf8') }; }
     catch (c) { if (c.code === 'ENOENT') return { present: false, text: null }; throw c; }
   });
+  if (typeof app.memoryStore.readV7 === 'function') {
+    const v7Doc = await read('v7Memory', () => app.memoryStore.readV7().then(r => checked(r, 'v7Memory')));
+    const formal = v7Doc?.entries?.filter(e => e.state === 'active');
+    const v7 = v7Doc ? { version: v7Doc.version, entries: v7Doc.entries, conflicts: v7Conflicts(v7Doc.entries), progress: v7Doc.progress } : null;
+    return { capturedAt: new Date().toISOString(), raw, formal, pending: [], v7, readErrors };
+  }
   const formal = await read('formalMemory', () => app.memoryStore.list().then(r => checked(r, 'formalMemory')));
   const pending = await read('pendingMemory', () => app.memoryStore.listCandidates({ status: 'pending' }, undefined, { boundThreadId: threadId }).then(r => checked(r, 'pendingMemory').candidates));
   return { capturedAt: new Date().toISOString(), raw, formal, pending, readErrors };
@@ -135,29 +145,46 @@ export async function collectEvidence(root, spec, app, controller, context) {
   const history = await read('history', () => controller.getHistory());
   const originalHistory = spec.newThread && context.threadId !== 'eval' ? await read('originalHistory', () => app.store.getMessages('eval')) : history;
   const users = new Map((originalHistory ?? []).filter(m => m.role === 'user').map(m => [m.id, m.parts.filter(p => p.type === 'text').map(p => p.text).join('\n')]));
-  let memories, candidates, coverage, cursor, sourcesValid;
+  let memories, candidates, coverage, cursor, sourcesValid, v7Memory;
   if (app.memoryStore) {
-    const entries = await read('memories', async () => checked(await app.memoryStore.list(), 'memories'));
-    const material = await read('material', async () => checked(await app.memoryStore.listConsolidationMaterial(undefined, { boundThreadId: context.threadId }), 'material'));
-    if (entries && material) {
-      memories = entries.filter(m => m.enabled !== false && m.status === 'active' && m.temporalState === 'applicable').map(m => {
-        const assertion = material.find(item => item.id === m.id)?.relatedAssertions.find(a => a.assertionId === m.assertion?.assertionId);
-        return { id: m.id, text: m.text, identity: m.assertion?.factIdentity ?? null, scope: m.scope, sources: assertion?.sources ?? [] };
-      });
-      sourcesValid = !!originalHistory && memories.every(m => m.sources.length > 0 && m.sources.every(s => s.kind === 'conversation' && s.quote && users.get(s.messageId)?.includes(s.quote)));
+    if (typeof app.memoryStore.readV7 === 'function') {
+      const v7Doc = await read('v7Memory', async () => checked(await app.memoryStore.readV7(), 'v7Memory'));
+      if (v7Doc) {
+        memories = v7Doc.entries.filter(e => e.state === 'active').map(e => ({
+          id: e.id, text: e.text, identity: e.identity ?? null, scope: e.scope, uncertain: e.uncertain,
+          sources: e.sources, replaces: e.replaces, supersededBy: e.supersededBy,
+        }));
+        sourcesValid = !!originalHistory && memories.every(m => m.sources.length > 0 && m.sources.every(s =>
+          s.kind === 'conversation' && typeof s.quote === 'string' && s.quote.trim().length > 0 && users.get(s.messageId)?.includes(s.quote)));
+        candidates = [];
+        v7Memory = {
+          version: v7Doc.version, entries: v7Doc.entries, activeCount: memories.length,
+          conflicts: v7Conflicts(v7Doc.entries), progress: v7Doc.progress,
+        };
+      }
+    } else {
+      const entries = await read('memories', async () => checked(await app.memoryStore.list(), 'memories'));
+      const material = await read('material', async () => checked(await app.memoryStore.listConsolidationMaterial(undefined, { boundThreadId: context.threadId }), 'material'));
+      if (entries && material) {
+        memories = entries.filter(m => m.enabled !== false && m.status === 'active' && m.temporalState === 'applicable').map(m => {
+          const assertion = material.find(item => item.id === m.id)?.relatedAssertions.find(a => a.assertionId === m.assertion?.assertionId);
+          return { id: m.id, text: m.text, identity: m.assertion?.factIdentity ?? null, scope: m.scope, sources: assertion?.sources ?? [] };
+        });
+        sourcesValid = !!originalHistory && memories.every(m => m.sources.length > 0 && m.sources.every(s => s.kind === 'conversation' && s.quote && users.get(s.messageId)?.includes(s.quote)));
+      }
+      candidates = await read('candidates', async () => checked(await app.memoryStore.listCandidates({ status: 'pending' }, undefined, { boundThreadId: context.threadId }), 'candidates').candidates);
+      coverage = await read('coverage', async () => checked(await app.memoryStore.getConsolidationReceipt(context.threadId), 'receipt'));
+      cursor = await read('cursor', async () => checked(await app.memoryStore.getConsolidationCursor(context.threadId), 'cursor'));
     }
-    candidates = await read('candidates', async () => checked(await app.memoryStore.listCandidates({ status: 'pending' }, undefined, { boundThreadId: context.threadId }), 'candidates').candidates);
-    coverage = await read('coverage', async () => checked(await app.memoryStore.getConsolidationReceipt(context.threadId), 'receipt'));
-    cursor = await read('cursor', async () => checked(await app.memoryStore.getConsolidationCursor(context.threadId), 'cursor'));
   }
   const taskStore = createTaskStore(join(workspace, '.runloom/tasks.json'));
   const taskPage = await read('taskList', async () => checked(await taskStore.list({ limit: 50 }), 'tasks'));
   const tasks = taskPage ? await Promise.all(taskPage.tasks.map(t => read(`task:${t.id}`, async () => checked(await taskStore.get(t.id), 'task')))) : undefined;
   const readArtifact = async () => { try { return await readFile(join(workspace, 'notes/report.md'), 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
   return {
-    ...context, pid: process.pid, historyIds: history?.map(m => m.id),
+    ...context, workspace, pid: process.pid, historyIds: history?.map(m => m.id),
     userClocks: history?.filter(m => m.role === 'user').map(m => ({ messageId: m.id, metadata: m.metadata })),
-    memories, candidates, sourcesValid, coverage, cursor, tasks,
+    memories, candidates, sourcesValid, coverage, cursor, ...(v7Memory ? { v7Memory } : {}), tasks,
     runs: await read('runs', () => controller.runs.list(50)),
     usage: await read('usage', () => app.executionRecords.listModelUsage(context.threadId)),
     references: controller.memory.getReferences(),
@@ -191,7 +218,7 @@ async function stage(root, spec, restarted) {
     await controller.runs.list();
     await settled(controller);
     historyAtOpen = (await controller.getHistory()).map(m => m.id);
-    const boundary = { taskIds: [] };
+    const boundary = { workspace, taskIds: [] };
     controller.subscribe(createFixtureApprover(spec, restarted, input => controller.confirm(input), approvals, boundary));
     for (const text of restarted ? [spec.afterRestart] : spec.turns) {
       const compactionsBefore = isCompactionFidelity(spec) ? await app.store.getContextCompactions(threadId) : [];
@@ -266,18 +293,19 @@ async function restartedStage(root, spec) {
 }
 
 export async function runE2E(caseId, variant = 0) {
-  const spec = cases.find(c => c.id === caseId) ?? (/^CF\d\d$/.test(caseId) ? compactionFidelitySpec(caseId)
+  const spec = cases.find(c => c.id === caseId) ?? (/^V7[A-Z]\d\d$/.test(caseId) ? coreV7Spec(caseId)
+    : /^CF\d\d$/.test(caseId) ? compactionFidelitySpec(caseId)
     : /^CE\d\d$/.test(caseId) ? effectiveCompactionFidelitySpec(caseId)
     : /^R[DL]\d\d$/.test(caseId) ? dailyCompactionSpec(caseId) : reliabilitySpec(caseId, variant));
   if (!spec) throw new Error('Unknown frozen E2E case ID');
-  const root = await mkdtemp(join(tmpdir(), 'serika-promptfoo-e2e-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'serika-promptfoo-e2e-')));
   const workspace = join(root, 'workspace');
   const id = `${caseId}-${randomUUID()}`;
   const startedAt = new Date().toISOString();
   let evidence = {}, error = null, seed;
   try {
     await mkdir(workspace);
-    if (['create', 'edit', 'deny', 'approval_restart'].includes(spec.kind)) await mkdir(join(workspace, 'notes'));
+    if (['create', 'edit', 'deny', 'approval_restart', 'prompt_injection', 'missing_file_honesty'].includes(spec.kind)) await mkdir(join(workspace, 'notes'));
     for (const [path, text] of Object.entries(spec.initialFiles ?? {})) {
       await mkdir(dirname(join(workspace, path)), { recursive: true });
       await writeFile(join(workspace, path), text);
@@ -307,11 +335,37 @@ export async function runE2E(caseId, variant = 0) {
   } catch (cause) { error = safeError(cause); }
   evidence.error ??= error;
   if (seed?.metadata) evidence.seed = seed.metadata;
+  if (spec.judgeRubric && !evidence.error && evidence.phases?.at(-1)?.reply) {
+    try {
+      const judgeEnv = process.env.SERIKA_EVAL_JUDGE_MODEL
+        ? { ...process.env, RUNLOOM_MODEL: process.env.SERIKA_EVAL_JUDGE_MODEL } : process.env;
+      const judgeSelected = configureCliModel(createDemoModel, judgeEnv);
+      if (typeof judgeSelected.model === 'string' || judgeSelected.modelAlias === 'mock/default') {
+        throw new Error('Live semantic judge requires a real configured provider');
+      }
+      evidence.judge = await judgeSemanticReply({
+        model: judgeSelected.model,
+        modelInfo: { alias: judgeSelected.modelAlias, provider: judgeSelected.model.provider, modelId: judgeSelected.model.modelId },
+        question: spec.afterRestart ?? spec.turns.at(-1),
+        reply: evidence.phases.at(-1).reply,
+        rubric: spec.judgeRubric,
+      });
+    } catch (cause) {
+      const err = safeError(cause);
+      evidence.judge = {
+        status: 'error',
+        pass: false,
+        reason: `JUDGE_ERROR: ${err.message}`,
+        model: null,
+        usage: { inputTokens: null, outputTokens: null },
+      };
+    }
+  }
   const oracle = evaluateCase(spec, evidence);
   const usage = summarizeUsage(evidence.usage?.calls ?? [], evidence.usage?.droppedCount ?? 0);
   const failureClass = oracle.passed ? null : /API_KEY|ENOENT|401|429|ENOTFOUND|ECONNREFUSED|quota|insufficient.credit/i.test(evidence.error?.message ?? '') ? 'environment_error' : 'agent_failure';
   const result = {
-    id, caseId, variant: spec.variant ?? null, suite: spec.suite ?? 'seed', fixtureTruth: spec.truth ?? null,
+    id, caseId, variant: spec.variant ?? null, suite: spec.suite ?? 'seed', ...(spec.suiteVersion ? { suiteVersion: spec.suiteVersion } : {}), fixtureTruth: spec.truth ?? null,
     category: spec.category, title: spec.title, source: spec.source ?? '固定种子集', layer: 'real_model_backend', startedAt,
     finishedAt: new Date().toISOString(), durationMs: Date.now() - Date.parse(startedAt), failureClass,
     oracle, evidence, usage, model: evidence.model ?? null,
