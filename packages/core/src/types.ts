@@ -1,5 +1,7 @@
 import type { UIMessage } from "ai";
 import type { z } from "zod";
+import type { AgentErrorData } from "./errors.js";
+import type { AgentEvent, EmitAgentEvent } from "./events.js";
 
 export type RunStatus =
   | "created"
@@ -10,10 +12,7 @@ export type RunStatus =
   | "cancelled"
   | "timed_out";
 
-export type TerminalRunStatus = Extract<
-  RunStatus,
-  "completed" | "failed" | "cancelled" | "timed_out"
->;
+export type TerminalRunStatus = Extract<RunStatus, "completed" | "failed" | "cancelled" | "timed_out">;
 
 export interface AgentLimits {
   maxSteps: number;
@@ -52,6 +51,7 @@ export interface SteerResponse {
   status: "accepted" | "not_applied";
   reason?: "closed" | "invalid" | "limit" | "conflict";
 }
+
 /** Runtime-owned safe-boundary mailbox. Never aborts an executing tool. */
 export interface RunSteering {
   readonly signal: AbortSignal;
@@ -71,6 +71,15 @@ export interface TokenUsage {
   cacheWriteTokens?: number;
 }
 
+export type CompletionReason =
+  | "delivered"
+  | "needs_confirmation"
+  | "needs_information"
+  | "budget_exhausted"
+  | "needs_review";
+
+export interface CompletionReport { reason: CompletionReason; corrections: number }
+
 export interface RunResult {
   runId: string;
   threadId: string;
@@ -78,30 +87,9 @@ export interface RunResult {
   text: string;
   steps: number;
   usage: TokenUsage;
-  error?: import("./errors.js").AgentErrorData;
+  error?: AgentErrorData;
   /** Optional host-owned completion check; absent for ordinary chat. Not a human quality acceptance. */
   completion?: CompletionReport;
-}
-
-export type CompletionReason = "delivered" | "needs_confirmation" | "needs_information" | "budget_exhausted" | "needs_review";
-export interface CompletionReport { reason: CompletionReason; corrections: number }
-export interface BeforeRunFinishInput extends PrepareModelContextInput {
-  runId: string;
-  threadId: string;
-  text: string;
-  steps: number;
-  remainingSteps: number;
-  corrections: number;
-}
-export type RunFinishDecision = { kind: "continue"; feedback: string } | { kind: "stop"; reason: CompletionReason };
-export type BeforeRunFinish = (input: BeforeRunFinishInput) => RunFinishDecision | undefined | Promise<RunFinishDecision | undefined>;
-
-export interface RunHandle {
-  runId: string;
-  events: AsyncIterable<import("./events.js").AgentEvent>;
-  result: Promise<RunResult>;
-  cancel(reason?: string): Promise<void>;
-  steer?: (request: SteerRequest) => Promise<SteerResponse>;
 }
 
 export interface PrepareModelContextInput {
@@ -112,9 +100,32 @@ export interface PrepareModelContextInput {
   signal: AbortSignal;
 }
 
-export type PrepareModelContext = (
-  input: PrepareModelContextInput,
-) => UIMessage[] | Promise<UIMessage[]>;
+export type PrepareModelContext = (input: PrepareModelContextInput) => UIMessage[] | Promise<UIMessage[]>;
+
+export interface BeforeRunFinishInput extends PrepareModelContextInput {
+  runId: string;
+  threadId: string;
+  text: string;
+  steps: number;
+  remainingSteps: number;
+  corrections: number;
+}
+
+export type RunFinishDecision =
+  | { kind: "continue"; feedback: string }
+  | { kind: "stop"; reason: CompletionReason };
+
+export type BeforeRunFinish = (
+  input: BeforeRunFinishInput,
+) => RunFinishDecision | undefined | Promise<RunFinishDecision | undefined>;
+
+export interface RunHandle {
+  runId: string;
+  events: AsyncIterable<AgentEvent>;
+  result: Promise<RunResult>;
+  cancel(reason?: string): Promise<void>;
+  steer?: (request: SteerRequest) => Promise<SteerResponse>;
+}
 
 export interface BeforeToolExecuteInput {
   toolName: string;
@@ -149,14 +160,7 @@ export interface AfterToolCallInput {
   signal: AbortSignal;
 }
 
-/**
- * Hooks return decisions instead of throwing. `feedback` is appended to the next
- * model request's instructions only (never the transcript or events); `stop`
- * ends the Run with RUN_LIMIT_EXCEEDED after this already completed call.
- */
 export type AfterToolCallDecision = { kind: "feedback"; text: string } | { kind: "stop"; message: string };
-
-/** Called once after each successfully completed tool call. */
 export type AfterToolCall = (
   input: AfterToolCallInput,
 ) => AfterToolCallDecision | undefined | Promise<AfterToolCallDecision | undefined>;
@@ -166,14 +170,10 @@ export type LoopOutcome = {
   messages: UIMessage[];
   steps: number;
   usage: TokenUsage;
-} & ({
-  stopReason: "completed" | "approval_required";
-  completion?: CompletionReport;
-} | {
-  stopReason: "failed";
-  completion?: never;
-  error: import("./errors.js").AgentErrorData;
-});
+} & (
+  | { stopReason: "completed" | "approval_required"; completion?: CompletionReport }
+  | { stopReason: "failed"; completion?: never; error: AgentErrorData }
+);
 
 export interface AgentLoopInput<TContext = unknown> {
   definition: AgentDefinition<TContext>;
@@ -186,7 +186,7 @@ export interface AgentLoopInput<TContext = unknown> {
   afterToolCall?: AfterToolCall;
   beforeRunFinish?: (input: Omit<BeforeRunFinishInput, "runId" | "threadId">) => ReturnType<BeforeRunFinish>;
   generateId(): string;
-  emit: import("./events.js").EmitAgentEvent;
+  emit: EmitAgentEvent;
 }
 
 export interface AgentLoop {

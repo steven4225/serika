@@ -1,10 +1,10 @@
-export const RENDERER_URL_ARG_PREFIX = "--serika-renderer-url=";
+const RENDERER_URL_ARG_PREFIX = "--serika-renderer-url=";
 
 export function rendererUrlArgument(allowedRendererUrl: string): string {
   return `${RENDERER_URL_ARG_PREFIX}${allowedRendererUrl}`;
 }
 
-export function rendererUrlFromArgv(argv: readonly string[]): string | null {
+function rendererUrlFromArgv(argv: readonly string[]): string | null {
   const matches: string[] = [];
   for (const entry of argv) {
     if (typeof entry === "string" && entry.startsWith(RENDERER_URL_ARG_PREFIX)) {

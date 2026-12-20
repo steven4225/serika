@@ -62,7 +62,7 @@
 | 统一内部 `pnpm --filter @serika/desktop smoke` | 0 |
 | 统一内部 `node examples/eval/cm-step6-offline-audit.mjs` | 0 |
 
-本轮 [audit.json](evidence/v2-round1/audit/audit.json)、[统一验证](evidence/v2-round1/unified/docs/v2-pilot/evidence/cm-step6/verification.json)、[manifest.json](evidence/v2-round1/manifest.json) 包含运行随机 ID、源码/脚本/输出 SHA。b0 SHA `a5f3059a18ea43c1ff14efb48f09933ef110da00c0e070d31f3870333911852f`；冻结 Electron 冒烟 SHA `03a3c7e6d174842edda61770f8f17b7480e6545ee52ffbda2f63a288d07a6c34`；冻结 live checker SHA `6a5572c3a0a37bb0979e2badcbc3cdbd16cda0849683c716f096a43815de1546`。
+本轮 audit.json (`evidence/v2-round1/audit/audit.json`)、统一验证 (`evidence/v2-round1/unified/docs/v2-pilot/evidence/cm-step6/verification.json`)、manifest.json (`evidence/v2-round1/manifest.json`) 包含运行随机 ID、源码/脚本/输出 SHA。b0 SHA `a5f3059a18ea43c1ff14efb48f09933ef110da00c0e070d31f3870333911852f`；冻结 Electron 冒烟 SHA `03a3c7e6d174842edda61770f8f17b7480e6545ee52ffbda2f63a288d07a6c34`；冻结 live checker SHA `6a5572c3a0a37bb0979e2badcbc3cdbd16cda0849683c716f096a43815de1546`。
 
 ## 5. 偏差、出错与限制
 

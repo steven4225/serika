@@ -1,5 +1,4 @@
-import type { ThreadSummary } from "./ui-contract.js";
-import { humanFacingTitle } from "./human-title.js";
+import { humanFacingTitle, type ThreadSummary } from "./ui-contract.js";
 
 export const RECENT_THREAD_LIMIT = 5;
 

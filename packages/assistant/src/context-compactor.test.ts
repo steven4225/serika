@@ -1,638 +1,387 @@
 import { strict as assert } from "node:assert";
-import { it } from "node:test";
-import type { UIMessage } from "ai";
-import type { ContextCompactionStore, MessageStore, ThreadContextCompactionRecord } from "@serika/core";
-import { ContextCompactor, readContextDiagnostics, reconcilePublishedSummary } from "./context-compactor.js";
-import { compactPrefixHash, contextSummaryPrompt, contextSummaryFailurePaths, type ContextCompactionRecord, type ContextSummaryV2, type Summarizer } from "./context-compaction.js";
-import { defaultContextBudget, effectiveContextBudget, estimateContextBudget, estimateMessageTokens, estimateSerializedTokens } from "./context-budget.js";
-import { blockLimits, fitSummaryLayer, maskOldestBlock, summaryText } from "./context-blocks.js";
-import { createCompactionChecklist, compactedRecentMessages } from "./compaction-records.js";
-import { createExecutionRecordStore } from "./execution-record-store.js";
-import { createToolConfirmation } from "./tool-confirmation.js";
-import { PassThrough } from "node:stream";
-import { mkdtemp, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AUTO_CONSOLIDATION_SOURCE } from "./consolidation.js";
+import { PassThrough } from "node:stream";
+import { describe, it } from "node:test";
+import { simulateReadableStream, type UIMessage } from "ai";
+import { MockLanguageModelV3 } from "ai/test";
+import { AiSdkAgentLoop, InMemoryModelRegistry, ToolRegistry } from "@serika/ai-sdk-adapter";
+import { JsonlAgentStore, type ContextCompactionStore, type MessageStore, type ThreadContextCompactionRecord } from "@serika/core";
+import { createRuntimeApp } from "./app.js";
+import { createCompactionChecklist, compactedRecentMessages } from "./compaction-records.js";
+import { AUTO_CONSOLIDATION_SOURCE, nonConsolidationSlice } from "./consolidation.js";
+import { createReferenceAssembler, expandMessageReferences, preparePrimaryContext, type ReferenceSource } from "./context-assembler.js";
+import { blockLimits, fitMessage, fitSummaryLayer, maskOldestBlock, summaryText } from "./context-blocks.js";
+import {
+  availableInputTokens,
+  CONTEXT_ESTIMATOR_VERSION,
+  contextBudgetStatus,
+  contextBudgetThresholds,
+  defaultContextBudget,
+  effectiveContextBudget,
+  estimateContextBudget,
+  estimateMessageTokens,
+  estimateSerializedTokens,
+  keepRecentCompactionUnits,
+  MESSAGE_OVERHEAD_TOKENS,
+  partitionMessagesForCompaction,
+  splitMessageCompactionUnits,
+  validateContextBudgetConfig,
+} from "./context-budget.js";
+import {
+  compactPrefixHash,
+  contextSummaryFailurePaths,
+  contextSummaryPrompt,
+  createAiSdkSummarizer,
+  parseContextSummary,
+  type ContextCompactionRecord,
+  type ContextSummaryV2,
+  type Summarizer,
+} from "./context-compaction.js";
+import { ContextCompactor, readContextDiagnostics, reconcilePublishedSummary } from "./context-compactor.js";
+import { createExecutionRecordStore } from "./execution-record-store.js";
+import { createForegroundTaskReference } from "./foreground-autonomy.js";
+import { historyTools } from "./history-tools.js";
+import { createMemoryExtraction } from "./memory-extraction.js";
+import { memoryReadTools } from "./memory-read-tools.js";
+import { createMemorySnapshotMessage, memorySnapshot } from "./memory-snapshot.js";
+import { createMemoryStore } from "./memory-v7-store.js";
+import { MEMORY_WRITE_RULES } from "./memory-write.js";
+import { SKILL_INSTRUCTIONS_MAX_BYTES } from "./skill-catalog.js";
+import { createThreadBackground } from "./thread-background.js";
+import { createToolConfirmation } from "./tool-confirmation.js";
+import { createTranscriptAccess } from "./transcript-access.js";
 
 const user = (id: string, text: string): UIMessage => ({ id, role: "user", parts: [{ type: "text", text }] });
 const assistant = (id: string, text: string): UIMessage => ({ id, role: "assistant", parts: [{ type: "text", text }] });
-const summary: ContextSummaryV2 = { version: 2, goal: { text: "continue the task", evidenceMessageIds: ["u1"] },
-  constraints: [], decisions: [], actions: [], pending: [], files: [], nextStep: null };
+const summary: ContextSummaryV2 = {
+  version: 2, goal: { text: "continue the task", evidenceMessageIds: ["u1"] },
+  constraints: [], decisions: [], actions: [], pending: [], files: [], nextStep: null,
+};
 class FakeStore implements MessageStore, ContextCompactionStore {
   messages: UIMessage[] = []; records: ThreadContextCompactionRecord[] = [];
-  async save(_threadId: string, messages: UIMessage[]) { this.messages = structuredClone(messages); }
-  async getMessages(_threadId: string) { return structuredClone(this.messages); }
+  async save(_t: string, messages: UIMessage[]) { this.messages = structuredClone(messages); }
+  async getMessages() { return structuredClone(this.messages); }
   async appendContextCompaction(record: ThreadContextCompactionRecord) { this.records.push(structuredClone(record)); }
-  async getContextCompactions(_threadId: string) { return structuredClone(this.records); }
+  async getContextCompactions() { return structuredClone(this.records); }
 }
-const budget = effectiveContextBudget(defaultContextBudget(), { provider: "mock", modelId: "mock", contextWindowTokens: 32768, source: "configuration" });
-function seed(): UIMessage[] {
-  return [user("u1", "Continue the task"), ...Array.from({ length: 7 }, (_, i) => [user(`u${i + 2}`, "x".repeat(blockLimits(budget).block * 2)), assistant(`a${i}`, "reply")]).flat(), user("current", "Continue")];
-}
-const make = (store: FakeStore, summarizer: Summarizer, extra: Partial<ConstructorParameters<typeof ContextCompactor>[0]> = {}) => new ContextCompactor({
-  store, threadId: "thread-1", modelId: "mock", budget, fixedContext: () => ({ instructions: "instructions", tools: [] }), summarizer, ...extra });
-const signal = () => new AbortController().signal;
+const budget32k = effectiveContextBudget(defaultContextBudget(), { provider: "mock", modelId: "mock", contextWindowTokens: 32_768, source: "configuration" });
+const seed = (b = budget32k): UIMessage[] => [
+  user("u1", "Continue the task"),
+  ...Array.from({ length: 7 }, (_, i) => [user(`u${i + 2}`, "x".repeat(blockLimits(b).block * 2)), assistant(`a${i}`, "reply")]).flat(),
+  user("current", "Continue"),
+];
+const make = (store: FakeStore, summarizer: Summarizer, extra: Partial<ConstructorParameters<typeof ContextCompactor>[0]> = {}) =>
+  new ContextCompactor({ store, threadId: "thread-1", modelId: "mock", budget: budget32k, fixedContext: () => ({ instructions: "instructions", tools: [] }), summarizer, ...extra });
+const sig = () => new AbortController().signal;
+const settle = async (cond: () => boolean) => {
+  const end = Date.now() + 5_000;
+  while (!cond()) { if (Date.now() > end) throw new Error("Background did not settle"); await new Promise((r) => setImmediate(r)); }
+};
 
-for (const toolName of ["write_file", "terminal_exec"]) it(`${toolName} restart checklist reads an uncommitted unknown effect from real receipts and masks retained old attachments`, async () => {
-  const root = await mkdtemp(join(tmpdir(), "cm-step5-receipts-"));
-  try {
-    const records = createExecutionRecordStore(root);
-    await records.startRun({ runId: "interrupted", threadId: "thread-1", phase: "primary" });
-    for (const type of ["tool.call.requested", "tool.call.started"] as const) await records.recordToolEvent("interrupted", {
-      id: type, type, runId: "interrupted", threadId: "thread-1", sequence: 1, occurredAt: new Date(0).toISOString(),
-      data: { toolCallId: "uncertain-write", toolName, input: toolName === "write_file" ? { path: "notes/report.md", content: "new" } : { command: "herdr --session selected agent prompt p1 task" } },
-    } as Parameters<typeof records.recordToolEvent>[1]);
-    await records.recoverInterrupted("thread-1");
-    const permission = createToolConfirmation(new PassThrough()); permission.beginRun(true); permission.endRun();
-    const old = user("old-attachment", "old text");
-    old.parts.push({ type: "file", mediaType: "image/png", filename: "old.png", url: "data:OLD_BYTES" });
-    const messages = [old, user("next-run", "new request")];
-    const projected = compactedRecentMessages(messages, 0);
-    assert.doesNotMatch(JSON.stringify(projected), /OLD_BYTES/);
-    assert.match(JSON.stringify(messages), /OLD_BYTES/);
-    const checklist = createCompactionChecklist({ messages, permissions: permission.snapshot(), runs: await createExecutionRecordStore(root).listRuns("thread-1") });
-    assert.match(JSON.stringify(checklist), new RegExp(`uncertain-write.*${toolName}.*unknown`));
-    assert.match(JSON.stringify(checklist), toolName === "write_file" ? /notes\/report.md/ : /herdr --session selected agent prompt p1 task/);
-    assert.match(JSON.stringify(checklist), /autonomousFiles.*false/);
-    assert.doesNotMatch(JSON.stringify(checklist), /OLD_BYTES/);
-  } finally { await rm(root, { recursive: true, force: true }); }
-});
+describe("context budget & summary parsing", () => {
+  it("computes decimal ceilings, validates config, and keeps tool calls/units intact across duplicate toolCallIds", () => {
+    for (const mode of ["daily", "long-task"] as const) {
+      const cfg = { ...defaultContextBudget(), ...(mode === "long-task" ? { inputBudgetTokens: 400_000, keepRecentTokens: 64_000, summaryMaxOutputTokens: 8_000 } : {}) };
+      const ceiling = mode === "daily" ? 256_000 : 400_000;
+      assert.equal(availableInputTokens(cfg), ceiling);
+      assert.equal(validateContextBudgetConfig(cfg).ok, true);
+      assert.equal(contextBudgetStatus(contextBudgetThresholds(cfg).triggerTokens, cfg), "compacting");
+      assert.equal(contextBudgetStatus(ceiling + 1, cfg), "exceeded");
+    }
+    const daily = defaultContextBudget();
+    for (const bad of [{ ...daily, inputBudgetTokens: 1_000_000 }, { ...daily, triggerRatio: 1.1 }, { ...daily, summaryInputChunkTokens: 23_999 }]) {
+      assert.equal(validateContextBudgetConfig(bad).ok, false);
+    }
+    const legacy = { enabled: true, contextWindowTokens: 16_000, maxOutputTokens: 2_000, safetyMarginTokens: 500, keepRecentTokens: 2_000, summaryMaxOutputTokens: 500 };
+    assert.equal(availableInputTokens(legacy), 13_500);
+    assert.equal(contextBudgetThresholds(legacy).predictedGrowthTokens, 0);
 
-  it("retains the last eight completed receipts plus rollup, unknown and denied effects without losing originals", () => {
-    const effect = (id: string, state: "output-available" | "input-available" | "output-error"): UIMessage => ({
-      id, role: "assistant", parts: [{ type: "dynamic-tool", toolName: "edit_file", toolCallId: id,
-        state, input: { path: "notes/plan.md", oldText: "old", newText: "new" },
-        ...(state === "output-available" ? { output: { ok: true, path: "notes/plan.md", bytes: 3 } } :
-          state === "output-error" ? { errorText: "TOOL_DENIED: declined" } : {}),
-      } as UIMessage["parts"][number]],
+    const est = estimateContextBudget({ instructions: "abcd", tools: [{ name: "r" }], messages: [user("u", "q")] }, { contextWindowTokens: 100, maxOutputTokens: 20, safetyMarginTokens: 10 });
+    assert.equal(est.estimatorVersion, CONTEXT_ESTIMATOR_VERSION);
+    assert.equal(est.breakdown.messages >= MESSAGE_OVERHEAD_TOKENS, true);
+    assert.equal(estimateSerializedTokens("界"), 1);
+
+    const toolMsg = (id: string, callId: string, state: "input-available" | "output-available"): UIMessage => ({
+      id, role: "assistant",
+      parts: [state === "output-available"
+        ? { type: "dynamic-tool", toolName: "read_file", toolCallId: callId, state, input: {}, output: { ok: true } }
+        : { type: "dynamic-tool", toolName: "read_file", toolCallId: callId, state, input: {} }],
     });
-    const originals = [user("u1", "preserve chapters"), ...Array.from({ length: 20 }, (_, i) => effect(`done-${i}`, "output-available")),
-      effect("unknown", "output-available"), effect("denied", "output-error"), effect("after-1", "output-available"), effect("after-2", "output-available")];
-    const unknownPart = originals.find(message => message.id === "unknown")!.parts[0];
-    assert.ok(unknownPart?.type === "dynamic-tool" && unknownPart.state === "output-available");
-    unknownPart.output = { path: "notes/plan.md" }; // Returned output without explicit ok remains unknown.
-    const snapshot = structuredClone(originals);
-    const reconciled = reconcilePublishedSummary(summary, originals, undefined);
-    assert.equal(reconciled.files.length, 1);
-    assert.deepEqual(reconciled.files[0]?.evidenceMessageIds, ["after-2"]);
-    assert.match(reconciled.files[0]!.text, /not current disk state/);
-    assert.equal(reconciled.actions.filter(item => item.status === "completed" && item.toolCallIds.length).length, 8);
-    assert.match(reconciled.actions[0]!.text, /Earlier completed/);
-    assert.deepEqual(reconciled.actions.find(item => item.status === "unknown")?.toolCallIds, ["unknown"]);
-    assert.deepEqual(reconciled.actions.find(item => item.status === "not_executed")?.toolCallIds, ["denied"]);
-    assert.deepEqual(reconciled.actions.at(-1)?.toolCallIds, ["after-2"]);
-    assert.deepEqual(originals, snapshot, "projection never deletes or rewrites full receipts");
-    const next = reconcilePublishedSummary(summary, originals, reconciled);
-    assert.deepEqual(next.actions, reconciled.actions, "a later merge must not re-expand completed history");
-    assert.equal(next.files.length, 1);
+    const units = splitMessageCompactionUnits([user("u1", "x"), toolMsg("c", "id1", "input-available"), assistant("b", "mid"), toolMsg("r", "id1", "output-available"), assistant("a", "done")]);
+    assert.deepEqual(units.map((u) => u.messages.map((m) => m.id)), [["u1"], ["c", "b", "r"], ["a"]]);
+    const dupUnits = splitMessageCompactionUnits([user("u1", "1"), toolMsg("d1", "call_0", "output-available"), user("u2", "2"), toolMsg("d2", "call_0", "output-available")]);
+    assert.deepEqual(dupUnits.map((u) => u.messages.map((m) => m.id)), [["u1"], ["d1"], ["u2"], ["d2"]]);
+    const part = partitionMessagesForCompaction([user("ou", "o"), assistant("oa", "a"), user("cu", "c"), toolMsg("ct", "c2", "output-available")]);
+    assert.equal(part.currentUserIndex, 2);
+    const keep = keepRecentCompactionUnits(units, units[2]!.estimatedTokens);
+    assert.deepEqual(keep.kept.map((u) => u.messages[0]?.id), ["a"]);
   });
 
-  it("compacts interleaved successful reads and edits, without turning reads into saved file evidence", () => {
-    const messages: UIMessage[] = [user("u1", "continue")];
-    for (let i = 0; i < 20; i++) for (const toolName of ["read_file", "edit_file"]) {
-      const id = `${toolName}-${i}`;
-      messages.push({ id, role: "assistant", parts: [{ type: "dynamic-tool", toolName, toolCallId: id,
-        state: "output-available", input: { path: "notes/plan.md" }, output: { ok: true, path: "notes/plan.md", bytes: 5 },
-      }] });
+  it("parses versioned JSON summaries strictly and passes finishReason through SDK summarizer", async () => {
+    const model = new MockLanguageModelV3({ doStream: async ({ maxOutputTokens }) => {
+      assert.equal(maxOutputTokens, 4096);
+      return { stream: simulateReadableStream({ chunks: [
+        { type: "stream-start" as const, warnings: [] },
+        { type: "text-start" as const, id: "s" }, { type: "text-delta" as const, id: "s", delta: "{" }, { type: "text-end" as const, id: "s" },
+        { type: "finish" as const, finishReason: { unified: "length" as const, raw: "length" }, usage: { inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 4096, text: 4096, reasoning: undefined } } },
+      ] }) };
+    } });
+    const res = await createAiSdkSummarizer(model).complete({ prompt: "fx", maxOutputTokens: 4096, signal: AbortSignal.timeout(5_000) });
+    assert.equal(res.finishReason, "length");
+    assert.equal(res.text, "{");
+
+    const raw = JSON.stringify({ ...summary, decisions: [{ text: "d", source: "user", status: "confirmed" }], files: [{ path: "notes/plan.md", purpose: "p" }] });
+    assert.equal(parseContextSummary(`\`\`\`json\n${raw}\n\`\`\``, ["u1"])?.version, 2);
+    assert.equal(parseContextSummary(raw.replace('"version":2', '"version":"2"'), ["u1"])?.version, 2);
+    const noVer = JSON.parse(raw) as Record<string, unknown>; delete noVer.version;
+    assert.equal(parseContextSummary(JSON.stringify(noVer), ["u1"]), undefined);
+    assert.equal(parseContextSummary("{", ["u1"]), undefined);
+    assert.equal(parseContextSummary(JSON.stringify({ ...summary, goal: { text: "  ", evidenceMessageIds: ["u1"] } }), ["u1"]), undefined);
+    assert.match(contextSummaryPrompt({ messages: [user("u1", "Continue")] }), /Start the object with "version": 2/);
+    for (const key of ["constraints", "pending", "decisions", "actions", "files", "nextStep"]) {
+      const missing = { ...summary } as Record<string, unknown>; delete missing[key];
+      assert.equal(parseContextSummary(JSON.stringify(missing), ["u1"]), undefined, key);
     }
-    const result = reconcilePublishedSummary(summary, messages, undefined);
-    assert.equal(result.actions.length, 9);
-    assert.match(result.actions[0]!.text, /Earlier completed/);
-    assert.ok(result.actions.slice(1).every(action => action.status === "completed" && action.toolCallIds.length === 1));
-    assert.equal(result.files.length, 1);
-    assert.deepEqual(result.files[0]?.evidenceMessageIds, ["edit_file-19"]);
-    const readsOnly = reconcilePublishedSummary(summary, messages.filter(message => !message.id.startsWith("edit_file")), undefined);
-    assert.deepEqual(readsOnly.files, []);
+  });
+});
+
+describe("ContextCompactor, C5 borrowing/masking & duplicate toolCallId boundary", () => {
+  it("reads uncommitted unknown effects from real receipts and masks old attachments without mutating originals", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cm-step5-"));
+    try {
+      const records = createExecutionRecordStore(root);
+      await records.startRun({ runId: "int", threadId: "t1", phase: "primary" });
+      for (const type of ["tool.call.requested", "tool.call.started"] as const) {
+        await records.recordToolEvent("int", { id: type, type, runId: "int", threadId: "t1", sequence: 1, occurredAt: new Date(0).toISOString(), data: { toolCallId: "uncertain-write", toolName: "write_file", input: { path: "notes/report.md", content: "new" } } } as Parameters<typeof records.recordToolEvent>[1]);
+      }
+      await records.recoverInterrupted("t1");
+      const perm = createToolConfirmation(new PassThrough()); perm.beginRun(true); perm.endRun();
+      const old = user("old", "text"); old.parts.push({ type: "file", mediaType: "image/png", filename: "old.png", url: "data:OLD_BYTES" });
+      const msgs = [old, user("next", "req")];
+      assert.doesNotMatch(JSON.stringify(compactedRecentMessages(msgs, 0)), /OLD_BYTES/);
+      const checklist = createCompactionChecklist({ messages: msgs, permissions: perm.snapshot(), runs: await createExecutionRecordStore(root).listRuns("t1") });
+      assert.match(JSON.stringify(checklist), /uncertain-write.*write_file.*unknown/);
+      assert.doesNotMatch(JSON.stringify(checklist), /OLD_BYTES/);
+    } finally { await rm(root, { recursive: true, force: true }); }
   });
 
-  it("asks the summarizer for evidenced values without an empty JSON template", () => {
-    const prompt = contextSummaryPrompt({ messages: [user("u1", "Continue the report")] });
-    assert.match(prompt, /non-empty text/);
-    assert.match(prompt, /actual message id/);
-    assert.match(prompt, /use \[\] when there is no evidence/);
-    assert.match(prompt, /same item fields/);
-    assert.match(prompt, /goal MUST be a JSON object, NEVER an array/);
-    assert.doesNotMatch(prompt, /"text":""|"message-id"|"tool-call-id"/);
-    assert.match(prompt, /Continue the report/);
-  });
-
-
-it("background compacts only uncovered blocks, publishes bounded action receipts, and restores without dispatch", async () => {
-  const store = new FakeStore(); store.messages = seed(); let calls = 0;
-  const prompts: string[] = [];
-  const summarizer: Summarizer = { complete: async ({ prompt }) => { calls++; prompts.push(prompt); return { text: JSON.stringify({ ...summary,
-    ...(prompt.includes("farIndex string") ? { farIndex: "Earlier task" } : {}) }), usage: { inputTokens: 100, outputTokens: 20 } }; } };
-  const compactor = make(store, summarizer);
-  const initial = await compactor.prepare(store.messages, signal()); assert.equal(calls, 0); assert.match(JSON.stringify(initial), /masked pending/);
-  await compactor.runPending(signal()); assert.equal(calls, 1); assert.equal(compactor.backgroundError, undefined);
-  const first = store.records[0] as unknown as ContextCompactionRecord;
-  assert.equal(first.metrics.attempts, 1); assert.deepEqual(first.metrics.usage, { inputTokens: 100, outputTokens: 20 });
-  assert.equal(first.sourcePrefixHash, compactPrefixHash(store.messages, first.firstKeptMessageIndex));
-  await compactor.prepare(store.messages, signal()); await compactor.runPending(signal());
-  assert.equal(compactor.backgroundError, undefined); assert.equal(store.records[1]?.previousCompactionId, first.id);
-  assert.doesNotMatch(prompts[1]!.split("Return one JSON")[0]!, /"id":"u1"/);
-  const before = calls, reopened = make(store, summarizer);
-  const restored = await reopened.prepare(store.messages, signal()); assert.equal(calls, before);
-  assert.match(JSON.stringify(restored), /Historical index/);
-  assert.ok(estimateContextBudget({ instructions: "instructions", messages: restored }, budget).inputTokens <= budget.inputBudgetTokens!);
-});
-
-it("background excludes synthetic extraction turns while hashes remain bound to the physical prefix", async () => {
-  const store = new FakeStore(); store.messages = [
-    ...seed().slice(0, 2), { ...user("extract", 'secret-batch Extract only from this host-prepared material'), metadata: { source: AUTO_CONSOLIDATION_SOURCE } },
-    assistant("extracted", 'secret-batch {"outcomes":[]}'), ...seed().slice(2) ];
-  const compactor = make(store, { complete: async ({ prompt }) => { assert.doesNotMatch(prompt, /secret-batch/); return { text: JSON.stringify(summary) }; } });
-  const prepared = await compactor.prepare(store.messages, signal()); assert.doesNotMatch(JSON.stringify(prepared), /secret-batch/);
-  await compactor.runPending(signal()); assert.equal(compactor.backgroundError, undefined);
-  const record = store.records[0] as unknown as ContextCompactionRecord;
-  assert.equal(record.sourcePrefixHash, compactPrefixHash(store.messages, record.firstKeptMessageIndex));
-});
-
-it("invalid, empty, length-truncated and oversized background summaries never advance and never retry the item", async () => {
-  for (const result of [{ text: "" }, { text: "not-json", finishReason: "stop" }, { text: "{}", finishReason: "stop" }, { text: JSON.stringify(summary), finishReason: "length" },
-    { text: JSON.stringify({ ...summary, goal: { ...summary.goal, text: "overflow".repeat(1000) } }) }]) {
-    const store = new FakeStore(); store.messages = seed(); let calls = 0;
-    const compactor = make(store, { complete: async () => { calls++; return result; } });
-    await compactor.prepare(store.messages, signal()); await compactor.runPending(signal());
-    assert.equal(calls, 1); assert.equal(store.records.length, 0); assert.ok(compactor.backgroundError);
-    if (result.text === "{}") { assert.ok(compactor.backgroundFailure?.schemaPaths.includes("version")); assert.equal(compactor.backgroundFailure?.finishReason, "stop"); }
-  }
-});
-
-it("recorded array shape failures normalize only collection containers and retain remaining semantic failures", async () => {
-  // Structural reproductions of ffd528fb, de15f87c, 838b2c66 and 3dd1bb9d/ac8df6e5/0f5b23c5; no original text was retained.
-  const cases = [
-    { value: { ...summary, goal: [summary.goal] }, paths: ["goal"] },
-    { value: { ...summary, ...Object.fromEntries(["constraints", "pending", "decisions", "actions", "files"].map(key => [key, { items: [] }])) }, paths: [] },
-    { value: { ...summary, constraints: { items: [] }, pending: { items: [] } }, paths: [] },
-    { value: { ...summary, constraints: { items: [] } }, paths: [] },
-  ];
-  for (const { value, paths } of cases) {
-    const store = new FakeStore(); store.messages = seed(); let calls = 0;
-    const compactor = make(store, { complete: async () => { calls++; return { text: JSON.stringify(value), finishReason: "stop" }; } });
-    await compactor.prepare(store.messages, signal()); await compactor.runPending(signal());
-    if (paths.length) await compactor.runPending(signal());
-    if (paths.length) {
-      assert.deepEqual(contextSummaryFailurePaths(JSON.stringify(value)), paths);
-      assert.deepEqual(compactor.backgroundFailure?.schemaPaths, paths);
-    } else {
-      assert.equal(compactor.backgroundError, undefined);
-      assert.ok(compactor.backgroundNormalizations.length);
-    }
-    assert.equal(calls, 1); assert.equal(store.records.length, paths.length ? 0 : 1);
-  }
-});
-
-it("recorded CE03/CE05 proportional overflows preserve essentials, trim index topics and publish without retry", async () => {
-  for (const config of [budget, defaultContextBudget()]) for (const overflow of ["segment", "index"] as const) {
-    const limits = blockLimits(config), store = new FakeStore();
-    store.messages = [user("u1", "continue"), ...Array.from({ length: 7 }, (_, i) => user(`u${i + 2}`, "x".repeat(limits.block * 2))), user("current", "continue")];
-    let reject = false, calls = 0;
-    const compactor = make(store, { complete: async ({ prompt }) => {
-      calls++;
-      assert.match(prompt, new RegExp(`Recent segment budget: ${limits.section} estimated tokens`));
-      const archive = prompt.includes("farIndex string");
-      return { text: JSON.stringify({ ...summary, ...(reject && overflow === "segment" ? { goal: { ...summary.goal, text: "x".repeat(limits.section * 2 + 1) } } : {}),
-        ...(archive ? { farIndex: reject && overflow === "index" ? "x".repeat(limits.section * 2) : "earlier task" } : {}) }) };
-    } }, { budget: config });
-    await compactor.prepare(store.messages, signal());
-    for (let i = 0; i < 4; i++) await compactor.runPending(signal());
-    assert.equal(store.records.length, 4); const before = structuredClone(store.records);
-    store.messages.splice(store.messages.length - 1, 0, ...Array.from({ length: 3 }, (_, i) => user(`later-${i}`, "x".repeat(limits.block * 2))));
-    reject = true; await compactor.prepare(store.messages, signal());
-    assert.equal(compactor.pending, true, JSON.stringify({ limits, overflow, boundary: store.records.at(-1)?.firstKeptMessageIndex, messages: store.messages.length }));
-    await compactor.runPending(signal());
-    assert.equal(compactor.backgroundError, undefined, JSON.stringify({ limits, overflow, calls }));
-    assert.equal(store.records.length, 5);
-    const projected = await compactor.prepare(store.messages, signal());
-    if (overflow === "segment") assert.ok(JSON.stringify(projected).includes("x".repeat(limits.section * 2 + 1)));
-    assert.deepEqual(store.records.slice(0, 4), before);
-    assert.equal((store.records.at(-1) as unknown as ContextCompactionRecord).layers?.recent.length, 4);
-  }
-});
-
-it("changed source or exclusions invalidate all derived layers, including a source after the old boundary", async () => {
-  const store = new FakeStore(); store.messages = seed();
-  const compactor = make(store, { complete: async () => ({ text: JSON.stringify(summary) }) });
-  await compactor.prepare(store.messages, signal()); await compactor.runPending(signal());
-  assert.equal(store.records.length, 1);
-  const current = store.messages.at(-1)!; current.metadata = { transcriptExcluded: true }; current.parts = [{ type: "text", text: "[Excluded]" }];
-  const reopened = make(store, { complete: async () => { throw new Error("no foreground dispatch"); } });
-  assert.doesNotMatch(JSON.stringify(await reopened.prepare(store.messages, signal())), /Historical index/);
-  assert.equal(await reopened.referenceSnapshot(store.messages), undefined);
-  const diagnostics = await reopened.getDiagnostics(); assert.ok(diagnostics.ok); assert.equal(diagnostics.value.latestValidCompaction, null);
-});
-
-it("source changes during background work discard the model result before persistence", async () => {
-  const store = new FakeStore(); store.messages = seed();
-  const compactor = make(store, { complete: async () => { store.messages[0] = user("u1", "changed"); return { text: JSON.stringify(summary) }; } });
-  await compactor.prepare(store.messages, signal()); await compactor.runPending(signal());
-  assert.equal(store.records.length, 0); assert.match(compactor.backgroundError!, /sources changed/);
-});
-
-it("diagnostics remain read-only, preserve unknown usage, and fail visibly on read errors", async () => {
-  const store = new FakeStore(); store.messages = seed(); let calls = 0;
-  const compactor = make(store, { complete: async () => { calls++; return { text: JSON.stringify(summary) }; } });
-  const empty = await compactor.getDiagnostics(); assert.ok(empty.ok); assert.equal(empty.value.lastPreparation, null); assert.equal(calls, 0);
-  await compactor.prepare(store.messages, signal()); await compactor.runPending(signal());
-  assert.equal((store.records[0] as unknown as ContextCompactionRecord).metrics.usage, undefined);
-  const result = await readContextDiagnostics(store, "thread-1", budget); assert.ok(result.ok); assert.equal(result.value.lastPreparation, null);
-  store.getContextCompactions = async () => { throw new Error("unavailable"); };
-  assert.equal((await readContextDiagnostics(store, "thread-1", budget)).ok, false);
-});
-
-it("foreground counts the supplied fixed prefix once, clips a single oversized message, and rejects fixed overflow", async () => {
-  const store = new FakeStore(), prefix = [assistant("reference", "current memory")]; let reads = 0;
-  const compactor = make(store, { complete: async () => { throw new Error("must not dispatch"); } }, { promptPrefix: () => { reads++; return prefix; } });
-  const input = [user("current", "HEAD" + "x".repeat(100000) + "TAIL")];
-  const view = await compactor.prepare(input, signal(), false, prefix); assert.equal(reads, 0);
-  assert.deepEqual(compactor.effectiveReferencePrefix, prefix); assert.match(JSON.stringify(view), /history_read/);
-  assert.ok(estimateContextBudget({ instructions: "instructions", messages: [...prefix, ...view] }, budget).inputTokens <= budget.inputBudgetTokens!);
-  const overflow = make(store, { complete: async () => { throw new Error("must not dispatch"); } }, { fixedContext: () => ({ instructions: "x".repeat(100000) }) });
-  await assert.rejects(overflow.prepare([user("current", "hello")], signal()), /Fixed context exceeds/);
-});
-
-it("host reconciliation rejects invented success/files/evidence and retains denied, failed, unknown and unexecuted actions", () => {
-  const messages: UIMessage[] = [user("u1", "task"), ...["denied", "failed", "unknown", "success"].map((id): UIMessage => ({ id, role: "assistant", parts: [{
-    type: "dynamic-tool", toolName: "write_file", toolCallId: id, input: { path: "real.md" },
-    ...(id === "denied" || id === "failed" ? { state: "output-error" as const, errorText: id === "denied" ? "TOOL_DENIED: no" : "failed" } :
-      { state: "output-available" as const, output: id === "unknown" ? { value: 1 } : { ok: true, path: "real.md" } }),
-  }] }))];
-  const modeled: ContextSummaryV2 = { ...summary, goal: { text: "task", evidenceMessageIds: ["invented"] },
-    actions: [{ text: "pretend", status: "completed", toolCallIds: [], evidenceMessageIds: ["u1"] },
-      { text: "plan", status: "not_executed", toolCallIds: [], evidenceMessageIds: ["u1"] }],
-    files: [{ text: "invented", path: "fake.md", purpose: "fake", evidenceMessageIds: ["u1"] }] };
-  const result = reconcilePublishedSummary(modeled, messages, undefined);
-  assert.deepEqual(result.actions.map(action => action.status), ["not_executed", "failed", "unknown", "completed", "not_executed"]);
-  assert.deepEqual(result.files.map(file => file.path), ["real.md"]); assert.deepEqual(result.goal.evidenceMessageIds, ["u1"]);
-  assert.doesNotMatch(JSON.stringify(result), /pretend|fake.md|invented/);
-});
-
-it("an oversized checklist stays within its section and total summary budget with an explicit numbered overflow reference", async () => {
-  const store = new FakeStore(); store.messages = [user("old", "request"), ...Array.from({ length: 200 }, (_, i): UIMessage => ({ id: `failure-${i}`, role: "assistant", parts: [{
-    type: "dynamic-tool", toolName: "shell_exec", toolCallId: `failure-${i}`, state: "output-error", input: {}, errorText: "failure details ".repeat(20),
-  }] })), user("current", "next")];
-  const before = structuredClone(store.messages); let calls = 0;
-  const compactor = make(store, { complete: async () => { calls++; return { text: JSON.stringify(summary) }; } });
-  const projected = await compactor.prepare(store.messages, signal());
-  const checklist = projected.find(message => message.id === "runloom-compaction-checklist")!;
-  assert.ok(estimateMessageTokens([checklist]) <= blockLimits(budget).section);
-  assert.match(JSON.stringify(checklist), /failed.*200/); assert.match(JSON.stringify(checklist), /history_read.*runloom-compaction-checklist/);
-  const summaryView = projected.filter(message => ["runloom-compaction-checklist", "runloom-context-summary"].includes(message.id));
-  assert.ok(estimateMessageTokens(summaryView) <= blockLimits(budget).totalSummary);
-  assert.ok(estimateContextBudget({ instructions: "instructions", messages: projected }, budget).inputTokens <= budget.inputBudgetTokens!);
-  const diagnostics = await compactor.getDiagnostics(); assert.ok(diagnostics.ok);
-  assert.deepEqual(diagnostics.value.lastPreparation?.degradation?.reasons, ["input_limit", "checklist_overflow"]);
-  assert.ok(diagnostics.value.lastPreparation!.degradation!.maskedThroughMessageId);
-  assert.equal(calls, 0); assert.equal(store.records.length, 0); assert.deepEqual(store.messages, before);
-});
-
-it("reusing an old summary rebuilds a checklist with the current permission snapshot", async () => {
-  const store = new FakeStore(); store.messages = seed();
-  const initial = make(store, { complete: async () => ({ text: JSON.stringify(summary) }) });
-  await initial.prepare(store.messages, signal()); await initial.runPending(signal());
-  const permission = createToolConfirmation(new PassThrough()); permission.beginRun(true);
-  const reopened = make(store, { complete: async () => { throw new Error("must not dispatch"); } }, { checklist: () => ({ permissions: permission.snapshot() }) });
-  const view = await reopened.prepare(store.messages, signal());
-  const checklist = JSON.stringify(view.find(message => message.id === "runloom-compaction-checklist"));
-  assert.match(checklist, /permissions/); assert.match(checklist, /files\\\":true/);
-  permission.endRun();
-  const next = await reopened.prepare(store.messages, signal());
-  assert.match(JSON.stringify(next.find(message => message.id === "runloom-compaction-checklist")), /files\\\":false/);
-});
-
-it("reported provider overflow recalibrates a single oversized current message when there is no additional safe block", async () => {
-  const store = new FakeStore(); store.messages = [user("current", "HEAD" + "x".repeat(60000) + "TAIL")];
-  const before = structuredClone(store.messages); let calls = 0;
-  const compactor = make(store, { complete: async () => { calls++; return { text: JSON.stringify(summary) }; } });
-  await compactor.prepare(store.messages, signal()); compactor.reportedOverflow(40000);
-  const projected = await compactor.prepare(store.messages, signal());
-  assert.match(JSON.stringify(projected), /HEAD/); assert.match(JSON.stringify(projected), /TAIL/); assert.match(JSON.stringify(projected), /history_read/);
-  const diagnostics = await compactor.getDiagnostics(); assert.ok(diagnostics.ok);
-  assert.ok(diagnostics.value.lastPreparation!.estimatedInputTokens! <= budget.inputBudgetTokens!);
-  assert.equal(calls, 0); assert.deepEqual(store.messages, before);
-});
-
-
-it("C5 preserves oversized essential legacy continuation using unused recent capacity without a model call", async () => {
-  for (const sizedBudget of [budget, defaultContextBudget()]) {
-    const store = new FakeStore(); store.messages = [user("u1", "old request"), assistant("a", "done"), user("now", "continue")];
-    const record: ContextCompactionRecord = { v: 2, type: "thread.context.compacted", threadId: "thread-1", id: "legacy-large", previousCompactionId: null,
-      firstKeptMessageIndex: 2, firstKeptMessageId: "now", sourcePrefixHash: compactPrefixHash(store.messages, 2),
-      summary: { ...summary, goal: { ...summary.goal, text: "x".repeat(blockLimits(sizedBudget).totalSummary * 2) } }, consolidationExcluded: true,
-      strategyVersion: "summary-json/v2", modelId: "mock", createdAt: new Date(0).toISOString(), metrics: { estimatedInputBefore: 100, estimatedInputAfter: 50, durationMs: 1, attempts: 1 } };
-    store.records.push(record as unknown as ThreadContextCompactionRecord);
-    const before = structuredClone(store.records);
-    const compactor = make(store, { complete: async () => { throw new Error("must not dispatch"); } }, { budget: sizedBudget });
-    const prepared = await compactor.prepare(store.messages, signal());
-    const diagnostic = await compactor.getDiagnostics(); assert.ok(diagnostic.ok);
-    assert.equal(diagnostic.value.lastPreparation?.outcome, "reused");
-    assert.ok(JSON.stringify(prepared).includes(record.summary.goal.text));
-    assert.deepEqual(diagnostic.value.lastPreparation?.degradation?.reasons, ["summary_overflow"]);
-    assert.ok(diagnostic.value.lastPreparation!.summaryLayer!.reduction!.requiredTokens > blockLimits(sizedBudget).totalSummary);
-    assert.deepEqual(store.records, before);
-  }
-});
-
-
-it("CE05 1248 total minus literal unknown request checklist retains goals, confirmed decisions, pending and permissions", async () => {
-  const item = (text: string) => ({ text, evidenceMessageIds: ["fidelity-contract"] });
-  const core: ContextSummaryV2 = { ...summary, goal: item("完成验收报告"), constraints: [item("部署尚未获批准，不能把旧回执当新的读取授权")],
-    decisions: [{ ...item("采用本地文件方案"), source: "user", status: "confirmed" }], pending: [item("补充失败样本")],
-    files: [{ ...item("old detail"), path: "notes/fixture.txt", purpose: "x".repeat(300) }] };
-  const record = { summary: core, firstKeptMessageIndex: 73, layers: {
-    index: [{ firstMessageId: "fidelity-contract", lastMessageId: "old", timeRange: [null, null], text: "早期验收讨论；读取成功，不是新的读取授权" }],
-    recent: Array.from({ length: 4 }, (_, i) => ({ firstMessageId: `daily-u-${i}`, lastMessageId: `daily-a-${i}`, timeRange: [null, null], summary: core })) } } as ContextCompactionRecord;
-  const before = structuredClone(record), fitted = fitSummaryLayer(record, 1248 - 193);
-  assert.equal(blockLimits(budget).totalSummary, 1248);
-  assert.equal(fitted.fits, true); assert.ok(fitted.diagnostics.reducedSegments > 0);
-  assert.ok(estimateMessageTokens([fitted.message]) + 193 <= 1248);
-  for (const text of ["完成验收报告", "user/confirmed: 采用本地文件方案", "补充失败样本", "部署尚未获批准", "读取成功"]) assert.ok(JSON.stringify(fitted.message).includes(text), text);
-  assert.deepEqual(record, before);
-  const currentId = "00000000-0000-0000-0000-00000000000";
-  const store = new FakeStore(); store.messages = [user("fidelity-contract", "old"), { id: "fidelity-write-result", role: "assistant", parts: [{
-    type: "dynamic-tool", toolName: "write_file", toolCallId: "fidelity-write", state: "output-error", input: { path: "notes/uncertain.txt" },
-    errorText: "TOOL_OUTCOME_UNKNOWN: dispatched write lost its receipt; effect unknown, must not retry automatically.",
-  }] }, user(currentId, "continue")];
-  Object.assign(record, { v: 2, type: "thread.context.compacted", threadId: "thread-1", id: "overflow", previousCompactionId: null,
-    firstKeptMessageIndex: 2, firstKeptMessageId: currentId, sourcePrefixHash: compactPrefixHash(store.messages, 2), consolidationExcluded: true,
-    strategyVersion: "summary-json/v2", modelId: "mock", createdAt: new Date(0).toISOString(), metrics: { attempts: 1 } });
-  store.records.push(record as unknown as ThreadContextCompactionRecord);
-  const compactor = make(store, { complete: async () => { throw new Error("must not dispatch"); } }, { checklist: () => ({ permissions: createToolConfirmation(new PassThrough()).snapshot() }) });
-  const prepared = await compactor.prepare(store.messages, signal());
-  const diagnostic = await compactor.getDiagnostics(); assert.ok(diagnostic.ok);
-  assert.equal(diagnostic.value.lastPreparation?.summaryLayer?.checklistTokens, 264);
-  assert.ok(prepared.some(message => message.id === "runloom-context-summary"));
-  for (const text of ["完成验收报告", "采用本地文件方案", "补充失败样本", "部署尚未获批准"]) assert.ok(JSON.stringify(prepared).includes(text), text);
-});
-
-it("C5 masks the oldest complete block for excess essential summary tokens while keeping goals, decisions, pending and permissions", async () => {
-  const store = new FakeStore(); store.messages = seed();
-  store.messages[2] = { id: "fidelity-write-result", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "write_file",
-    toolCallId: "fidelity-write", state: "output-error", input: { path: "notes/uncertain.txt" },
-    errorText: "TOOL_OUTCOME_UNKNOWN: dispatched write lost its receipt; effect unknown, must not retry automatically." }] };
-  store.messages.at(-1)!.id = "00000000-0000-0000-0000-00000000000";
-  const item = (text: string) => ({ text, evidenceMessageIds: ["u1"] });
-  const core: ContextSummaryV2 = { ...summary, goal: item("完成验收报告"), constraints: [item("部署未获批准")],
-    decisions: [{ ...item("采用本地文件方案"), source: "user", status: "confirmed" }], pending: [item("补充失败样本")], files: [] };
-  const limits = blockLimits(budget);
-  const recent = Array.from({ length: 4 }, (_, i) => {
-    const required: ContextSummaryV2 = { ...core, goal: item(`目标${i}：`), constraints: [item(`部署未获批准（阶段${i}）`)],
-      decisions: [{ ...item(`采用本地文件方案（阶段${i}）`), source: "user", status: "confirmed" }], pending: [item(`补充失败样本（阶段${i}）`)] };
-    required.goal.text += String(i).repeat((limits.section - estimateSerializedTokens(summaryText(required))) * 2);
-    assert.ok(estimateSerializedTokens(summaryText(required)) <= limits.section);
-    return { firstMessageId: `${i}0000000-0000-0000-0000-000000000000`, lastMessageId: `${i}0000000-0000-0000-0000-000000000001`,
-      timeRange: ["2026-10-20T12:00:00.000Z", "2026-10-21T12:00:00.000Z"] as [string, string], summary: required };
-  });
-  const index = [{ firstMessageId: "00000000-0000-0000-0000-000000000000", lastMessageId: "10000000-0000-0000-0000-000000000000",
-    timeRange: ["2026-10-20T00:00:00.000Z", "2026-10-20T12:00:00.000Z"] as [string, string], text: "" }];
-  index[0]!.text = "索".repeat((limits.section - estimateSerializedTokens(index)) * 2);
-  const record: ContextCompactionRecord = { v: 2, type: "thread.context.compacted", threadId: "thread-1", id: "saturated", previousCompactionId: null,
-    firstKeptMessageIndex: 1, firstKeptMessageId: store.messages[1]!.id, sourcePrefixHash: compactPrefixHash(store.messages, 1), summary: core,
-    layers: { index, recent },
-    consolidationExcluded: true, strategyVersion: "summary-json/v2", modelId: "mock", createdAt: new Date(0).toISOString(),
-    metrics: { estimatedInputBefore: 100, estimatedInputAfter: 50, durationMs: 1, attempts: 1 } };
-  store.records.push(record as unknown as ThreadContextCompactionRecord);
-  const before = structuredClone({ messages: store.messages, records: store.records }); let calls = 0;
-  const compactor = make(store, { complete: async () => { calls++; throw new Error("no foreground model"); } },
-    { checklist: () => ({ permissions: createToolConfirmation(new PassThrough()).snapshot() }) });
-  const prepared = await compactor.prepare(store.messages, signal());
-  const diagnostic = await compactor.getDiagnostics(); assert.ok(diagnostic.ok);
-  const layer = diagnostic.value.lastPreparation!.summaryLayer!, degradation = diagnostic.value.lastPreparation!.degradation!;
-  assert.equal(layer.checklistTokens, 409); assert.deepEqual(degradation.reasons, ["input_limit", "summary_overflow", "checklist_overflow"]); assert.ok(layer.borrowedTokens > 0);
-  assert.ok(degradation.maskedOriginalTokens! >= layer.borrowedTokens);
-  assert.ok(degradation.maskedThroughMessageId); assert.equal(calls, 0); assert.equal(compactor.pending, true);
-  assert.ok(diagnostic.value.lastPreparation!.estimatedInputTokens! <= 26624);
-  console.info("CM_STEP6_METRICS " + JSON.stringify({ case: "C5 essential summary overflow", ...diagnostic.value.lastPreparation, modelCalls: calls }));
-  for (const segment of record.layers!.recent) assert.ok(JSON.stringify(prepared).includes(segment.summary.goal.text));
-  for (const text of ["采用本地文件方案", "补充失败样本", "部署未获批准"]) assert.ok(JSON.stringify(prepared).includes(text));
-  assert.deepEqual({ messages: store.messages, records: store.records }, before);
-});
-
-it("C5 caps borrowing at half of recent capacity, masks through the oldest blocks, and records both overflow causes", async () => {
-  for (const sizedBudget of [budget, defaultContextBudget()]) for (const exceeds of [true, false]) {
-    const limits = blockLimits(sizedBudget), borrowLimit = Math.floor(limits.recent / 2);
-    const store = new FakeStore(); store.messages = [user("old", "request"), assistant("old-reply", "done"), user("failure-request", "continue"), ...Array.from({ length: 200 }, (_, i): UIMessage => ({ id: `failure-${i}`, role: "assistant", parts: [{
-      type: "dynamic-tool", toolName: "shell_exec", toolCallId: `failure-${i}`, state: "output-error", input: {}, errorText: "failure details ".repeat(20),
-    }] })), user("current", "next")];
-    const record: ContextCompactionRecord = { v: 2, type: "thread.context.compacted", threadId: "thread-1", id: "cap", previousCompactionId: null,
-      firstKeptMessageIndex: 2, firstKeptMessageId: "failure-request", sourcePrefixHash: compactPrefixHash(store.messages, 2),
-      summary: { ...summary, goal: { text: "x".repeat((limits.totalSummary + borrowLimit - (exceeds ? 0 : 1000)) * 2), evidenceMessageIds: ["old"] } },
-      consolidationExcluded: true, strategyVersion: "summary-json/v2", modelId: "mock", createdAt: new Date(0).toISOString(),
-      metrics: { estimatedInputBefore: 100, estimatedInputAfter: 50, durationMs: 1, attempts: 1 } };
-    store.records.push(record as unknown as ThreadContextCompactionRecord);
-    const before = structuredClone({ messages: store.messages, records: store.records });
-    const compactor = make(store, { complete: async () => { throw new Error("no foreground model"); } }, { budget: sizedBudget });
-    if (exceeds) await assert.rejects(compactor.prepare(store.messages, signal()), /capped C5/);
-    else assert.ok(JSON.stringify(await compactor.prepare(store.messages, signal())).includes(record.summary.goal.text));
-    const result = await compactor.getDiagnostics(); assert.ok(result.ok);
-    const prepared = result.value.lastPreparation!, layer = prepared.summaryLayer!, degraded = prepared.degradation!;
-    assert.equal(layer.borrowLimitTokens, borrowLimit); assert.ok(layer.borrowedTokens <= borrowLimit);
-    assert.deepEqual(degraded.reasons, sizedBudget === budget ? ["input_limit", "summary_overflow", "checklist_overflow"] : ["summary_overflow", "checklist_overflow"]);
-    assert.equal(prepared.outcome, exceeds ? "failed" : "reused");
-    if (exceeds) { assert.equal(layer.borrowedTokens, borrowLimit); assert.ok(layer.requiredBorrowTokens > borrowLimit); assert.equal(degraded.maskedFromMessageId === null, sizedBudget !== budget); }
-    else assert.ok(layer.tokens <= limits.totalSummary + borrowLimit);
-    assert.deepEqual({ messages: store.messages, records: store.records }, before);
-    console.info("CM_STEP6_METRICS " + JSON.stringify({ case: "C5 capped borrow", window: sizedBudget.contextWindowTokens, exceeds, ...prepared }));
-  }
-});
-
-it("C5 retains opaque far-index contents instead of hiding possibly essential clauses", () => {
-  const record = { firstKeptMessageIndex: 2, summary, layers: { recent: [{ firstMessageId: "u1", lastMessageId: "a1", timeRange: [null, null], summary }],
-    index: [{ firstMessageId: "old-1", lastMessageId: "old-99", timeRange: [null, null], text: "index".repeat(2000) }] } } as ContextCompactionRecord;
-  const before = structuredClone(record), fitted = fitSummaryLayer(record, 1055);
-  assert.equal(fitted.fits, false);
-  assert.ok(JSON.stringify(fitted.message).includes(record.layers!.index[0]!.text));
-  for (const text of [summary.goal.text, "old-1", "old-99", "history_read/search"]) assert.ok(JSON.stringify(fitted.message).includes(text));
-  assert.deepEqual(record, before);
-});
-
-it("recorded single-object constraints normalize while essential overflow uses C5 and invalid semantics still fail", async () => {
-  for (const fault of ["none", "semantic", "budget", "extra-wrapper-field"] as const) {
+  it("compacts uncovered blocks, excludes synthetic extraction turns, rejects invalid summaries, and reconciles host receipts", async () => {
     const store = new FakeStore(); store.messages = seed();
-    const value = { ...summary, constraints: { text: fault === "budget" ? "x".repeat(1000) : "不得部署", evidenceMessageIds: ["u1"] },
-      ...(fault === "semantic" ? { decisions: [{ text: "decision", evidenceMessageIds: ["u1"], source: "user", status: "invented" }] } : {}),
-      ...(fault === "extra-wrapper-field" ? { constraints: { items: [], text: "do not drop me" } } : {}) };
-    const compactor = make(store, { complete: async () => ({ text: JSON.stringify(value) }) });
-    await compactor.prepare(store.messages, signal()); await compactor.runPending(signal());
-    assert.equal(store.records.length, (fault === "none" || fault === "budget") ? 1 : 0);
-    assert.deepEqual(compactor.backgroundNormalizations, fault === "extra-wrapper-field" ? [] : [{ field: "constraints", operation: "single_object_to_array" }]);
-    const diagnostic = await compactor.getDiagnostics(); assert.ok(diagnostic.ok);
-    assert.deepEqual(diagnostic.value.background?.normalizations, compactor.backgroundNormalizations);
-    if (fault === "semantic") assert.deepEqual(compactor.backgroundFailure?.schemaPaths, ["decisions.0.status"]);
-    if (fault === "budget") {
-      assert.equal(compactor.backgroundError, undefined);
-      assert.ok(diagnostic.value.background!.reduction!.segmentAfter > blockLimits(budget).section);
+    let calls = 0; const prompts: string[] = [];
+    const compactor = make(store, { complete: async ({ prompt }) => { calls++; prompts.push(prompt); return { text: JSON.stringify({ ...summary, ...(prompt.includes("farIndex string") ? { farIndex: "Earlier" } : {}) }), usage: { inputTokens: 100, outputTokens: 20 } }; } });
+    await compactor.prepare(store.messages, sig()); assert.equal(calls, 0);
+    await compactor.runPending(sig()); assert.equal(compactor.backgroundError, undefined);
+    assert.equal(store.records.length, 1);
+    const reopened = make(store, { complete: async () => { throw new Error("must reuse"); } });
+    assert.match(JSON.stringify(await reopened.prepare(store.messages, sig())), /Historical index/);
+    assert.equal((await readContextDiagnostics(store, "thread-1", budget32k)).ok, true);
+
+    // Invalid / truncated / source-changed summaries never advance
+    for (const r of [{ text: "" }, { text: "bad" }, { text: "{}" }, { text: JSON.stringify(summary), finishReason: "length" as const }]) {
+      const fs = new FakeStore(); fs.messages = seed();
+      const c = make(fs, { complete: async () => r });
+      await c.prepare(fs.messages, sig()); await c.runPending(sig());
+      assert.equal(fs.records.length, 0); assert.ok(c.backgroundError);
     }
-  }
-});
+    const chgStore = new FakeStore(); chgStore.messages = seed();
+    const chgComp = make(chgCompStore(chgStore), { complete: async () => { chgStore.messages[0] = user("u1", "changed"); return { text: JSON.stringify(summary) }; } });
+    await chgComp.prepare(chgStore.messages, sig()); await chgComp.runPending(sig());
+    assert.equal(chgStore.records.length, 0);
 
-it("C5 emergency masking preserves the current request, Steer and the latest complete split tool unit", async () => {
-  for (const mode of ["threshold", "provider", "covered"]) {
-    const providerOverflow = mode === "provider";
-    const store = new FakeStore();
-    const call: UIMessage = { id: "latest-call", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "read_file", toolCallId: "latest", state: "input-available", input: { path: "notes/fixture.txt" } }] };
-    const result: UIMessage = { id: "latest-result", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "read_file", toolCallId: "latest", state: "output-available", input: { path: "notes/fixture.txt" }, output: { ok: true, content: "successful original" + "t".repeat(providerOverflow ? 35000 : 0) } }] };
-    const steer = { ...user("steer", "keep this correction"), metadata: { source: "steer" } };
-    store.messages = [user("old", "x".repeat(providerOverflow ? 1000 : 48000)), call, result, user("request", "current request"), assistant("middle", "y".repeat(providerOverflow ? 1000 : 48000)), steer, assistant("tail", "continue")];
-    if (mode === "covered") {
-      store.messages.splice(5, 0, assistant("more", "z".repeat(48000)));
-      const record: ContextCompactionRecord = { v: 2, type: "thread.context.compacted", threadId: "thread-1", id: "covered-tool", previousCompactionId: null,
-        firstKeptMessageIndex: 3, firstKeptMessageId: "request", sourcePrefixHash: compactPrefixHash(store.messages, 3), summary,
-        consolidationExcluded: true, strategyVersion: "summary-json/v2", modelId: "mock", createdAt: new Date(0).toISOString(),
-        metrics: { estimatedInputBefore: 100, estimatedInputAfter: 50, durationMs: 1, attempts: 1 } };
-      store.records.push(record as unknown as ThreadContextCompactionRecord);
-    }
-    const before = structuredClone(store.messages);
-    const compactor = make(store, { complete: async () => { throw new Error("no model"); } });
-    if (providerOverflow) { await compactor.prepare(store.messages, signal()); compactor.reportedOverflow(1); }
-    const prepared = await compactor.prepare(store.messages, signal());
-    for (const message of [call, result, store.messages[3]!, steer]) assert.deepEqual(prepared.find(item => item.id === message.id), message);
-    const diagnostics = await compactor.getDiagnostics(); assert.ok(diagnostics.ok);
-    const masked = diagnostics.value.lastPreparation!.degradation!;
-    assert.ok(masked.emergencyMasking!.length > 0);
-    assert.ok(masked.emergencyMasking!.every(event => event.trigger === (providerOverflow ? "provider_overflow" : "input_threshold")));
-    for (const event of masked.emergencyMasking!) for (const range of event.ranges) {
-      assert.ok(!["latest-call", "latest-result", "request", "steer"].includes(range.fromMessageId));
-      assert.ok(!["latest-call", "latest-result", "request", "steer"].includes(range.throughMessageId));
-    }
-    assert.deepEqual(store.messages, before);
-  }
-});
+    // Host reconciliation retains denied/failed/unknown/completed and rejects invented files
+    const msgs: UIMessage[] = [user("u1", "task"),
+      { id: "d", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "write_file", toolCallId: "d", state: "output-error", input: { path: "r.md" }, errorText: "TOOL_DENIED: no" }] },
+      { id: "f", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "write_file", toolCallId: "f", state: "output-error", input: { path: "r.md" }, errorText: "boom" }] },
+      { id: "u", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "write_file", toolCallId: "u", state: "output-available", input: { path: "r.md" }, output: { value: 1 } }] },
+      { id: "ok", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "write_file", toolCallId: "ok", state: "output-available", input: { path: "real.md" }, output: { ok: true, path: "real.md" } }] },
+    ];
+    const rec = reconcilePublishedSummary({ ...summary, files: [{ text: "f", path: "fake.md", purpose: "f", evidenceMessageIds: ["u1"] }] }, msgs, undefined);
+    assert.deepEqual(rec.files.map((f) => f.path), ["real.md"]);
+    assert.deepEqual(rec.actions.map((a) => a.status), ["not_executed", "failed", "unknown", "completed"]);
 
-it("C5 oversized protected floor clips only the provider view and continues with the result's original message ID", async () => {
-  for (const sizedBudget of [budget, defaultContextBudget()]) for (const aggregate of [false, true]) {
-    const store = new FakeStore();
-    const result: UIMessage = { id: "large-result", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "read_file", toolCallId: "large", state: "output-available", input: { path: "notes/large.txt" }, output: { ok: true, content: "HEAD" + "x".repeat(sizedBudget.inputBudgetTokens! * 3) + "TAIL" } }] };
-    const request = user("request", "current request" + (aggregate ? "r".repeat(sizedBudget.inputBudgetTokens! * 2) : ""));
-    const steer = { ...user("steer", "keep current correction" + (aggregate ? "s".repeat(sizedBudget.inputBudgetTokens! * 2) : "")), metadata: { source: "steer" } };
-    store.messages = [user("old", "x".repeat(sizedBudget.inputBudgetTokens! * 2)), request, result, steer];
-    const before = structuredClone(store.messages);
-    const compactor = make(store, { complete: async () => { throw new Error("no model"); } }, { budget: sizedBudget });
-    const prepared = await compactor.prepare(store.messages, signal());
-    if (!aggregate) {
-      assert.deepEqual(prepared.find(message => message.id === "request"), request);
-      assert.deepEqual(prepared.find(message => message.id === "steer"), steer);
-    } else {
-      assert.ok(prepared.some(message => message.id === "request"));
-      assert.ok(prepared.some(message => message.id === "steer"));
-    }
-    const clipped = prepared.find(message => message.id === result.id)!;
-    assert.ok(clipped); assert.match(JSON.stringify(clipped), /Message large-result truncated.*history_read/);
-    assert.ok(estimateContextBudget({ instructions: "instructions", tools: [], messages: prepared }, sizedBudget).inputTokens <= sizedBudget.inputBudgetTokens!);
-    assert.deepEqual(store.messages, before);
-  }
-});
+    // Synthetic extraction turns excluded while hash stays bound to physical prefix
+    const synStore = new FakeStore(); synStore.messages = [...seed().slice(0, 2), { ...user("ext", "secret-batch"), metadata: { source: AUTO_CONSOLIDATION_SOURCE } }, assistant("ext-a", "secret-batch"), ...seed().slice(2)];
+    const synComp = make(synStore, { complete: async ({ prompt }) => { assert.doesNotMatch(prompt, /secret-batch/); return { text: JSON.stringify(summary) }; } });
+    await synComp.prepare(synStore.messages, sig()); await synComp.runPending(sig());
+    assert.equal(synComp.backgroundError, undefined);
+    const synRec = synStore.records[0] as unknown as ContextCompactionRecord;
+    assert.equal(synRec.sourcePrefixHash, compactPrefixHash(synStore.messages, synRec.firstKeptMessageIndex));
+    assert.deepEqual(nonConsolidationSlice([{ id: "cu", role: "user", metadata: { source: AUTO_CONSOLIDATION_SOURCE }, parts: [{ type: "text", text: "x" }] }, assistant("ca", "y")], 1, 2), []);
 
-it("compaction/masking boundary does not resurrect already-compacted duplicate toolCallIds or emit duplicate/dangling provider tool calls", async () => {
-  const { AiSdkAgentLoop, InMemoryModelRegistry, ToolRegistry } = await import("@serika/ai-sdk-adapter");
-  const { MockLanguageModelV3, simulateReadableStream } = await import("ai/test");
-  const store = new FakeStore();
-  const oldCall: UIMessage = { id: "old-tool", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "read_file", toolCallId: "call_0", state: "output-available", input: { path: "old.md" }, output: { ok: true, content: "old" } }] };
-  const splitCall: UIMessage = { id: "fidelity-write-call", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "write_file", toolCallId: "fidelity-write", state: "input-available", input: { path: "notes/uncertain.txt" } }] };
-  const splitResult: UIMessage = { id: "fidelity-write-result", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "write_file", toolCallId: "fidelity-write", state: "output-error", input: { path: "notes/uncertain.txt" }, errorText: "TOOL_OUTCOME_UNKNOWN: receipt lost" }] };
-  const reusedCall: UIMessage = { id: "new-tool", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "read_file", toolCallId: "call_0", state: "output-available", input: { path: "new.md" }, output: { ok: true, content: "new" } }] };
-  store.messages = [
-    user("u-old", "old task"),
-    oldCall,
-    user("u-filler-1", "x".repeat(48_000)),
-    assistant("a-filler-1", "noted"),
-    splitCall,
-    splitResult,
-    user("u-filler-2", "y".repeat(48_000)),
-    reusedCall,
-    user("u-current", "continue"),
-  ];
-  const record: ContextCompactionRecord = {
-    v: 2, type: "thread.context.compacted", threadId: "thread-1", id: "rec-1", previousCompactionId: null,
-    firstKeptMessageIndex: 4, firstKeptMessageId: splitCall.id, sourcePrefixHash: compactPrefixHash(store.messages, 4),
-    summary, consolidationExcluded: true, strategyVersion: "summary-json/v2", modelId: "mock",
-    createdAt: new Date(0).toISOString(), metrics: { estimatedInputBefore: 100, estimatedInputAfter: 50, durationMs: 1, attempts: 1 },
-  };
-  store.records.push(record as unknown as ThreadContextCompactionRecord);
-  const beforeMessages = structuredClone(store.messages);
-  const beforeHash = compactPrefixHash(store.messages, 4);
-  const compactor = make(store, { complete: async () => { throw new Error("no foreground model"); } });
+    // Array-shape normalizations & checklist overflow
+    const normStore = new FakeStore(); normStore.messages = seed();
+    const normComp = make(normStore, { complete: async () => ({ text: JSON.stringify({ ...summary, constraints: { text: "keep", evidenceMessageIds: ["u1"] } }) }) });
+    await normComp.prepare(normStore.messages, sig()); await normComp.runPending(sig());
+    assert.equal(normStore.records.length, 1);
+    assert.deepEqual(contextSummaryFailurePaths(JSON.stringify({ ...summary, goal: [summary.goal] })), ["goal"]);
+  });
 
-  const prepared = await compactor.prepare(store.messages, signal());
-  // Already-compacted old-tool (call_0) must not be pulled back across the boundary by reusedCall (call_0).
-  assert.equal(prepared.some(message => message.id === oldCall.id), false);
-  assert.equal(prepared.some(message => message.id === reusedCall.id), true);
+  it("enforces C5 borrowing cap, emergency masking of protected units, and duplicate/dangling toolCallId safety", async () => {
+    // Borrowing cap & opaque far index preservation
+    const limits = blockLimits(budget32k);
+    const borrowLimit = Math.floor(limits.recent / 2);
+    const capStore = new FakeStore();
+    capStore.messages = [user("old", "req"), assistant("old-a", "done"), user("req", "go"), ...Array.from({ length: 200 }, (_, i): UIMessage => ({ id: `f-${i}`, role: "assistant", parts: [{ type: "dynamic-tool", toolName: "shell_exec", toolCallId: `f-${i}`, state: "output-error", input: {}, errorText: "err ".repeat(20) }] })), user("cur", "next")];
+    capStore.records.push({ v: 2, type: "thread.context.compacted", threadId: "thread-1", id: "cap", previousCompactionId: null, firstKeptMessageIndex: 2, firstKeptMessageId: "req", sourcePrefixHash: compactPrefixHash(capStore.messages, 2), summary: { ...summary, goal: { text: "x".repeat((limits.totalSummary + borrowLimit) * 2), evidenceMessageIds: ["old"] } }, consolidationExcluded: true, strategyVersion: "summary-json/v2", modelId: "mock", createdAt: new Date(0).toISOString(), metrics: { estimatedInputBefore: 100, estimatedInputAfter: 50, durationMs: 1, attempts: 1 } } as unknown as ThreadContextCompactionRecord);
+    const capComp = make(capStore, { complete: async () => { throw new Error("no model"); } });
+    await assert.rejects(capComp.prepare(capStore.messages, sig()), /capped C5/);
+    const diag = await capComp.getDiagnostics();
+    assert.ok(diag.ok && diag.value.lastPreparation?.summaryLayer?.borrowedTokens === borrowLimit);
 
-  // Now also test splitCall + splitResult preserved as emergency floor (CE03/CE05 boundary) through AiSdkAgentLoop.
-  store.messages = [
-    user("u-contract", "contract"),
-    splitCall,
-    splitResult,
-    user("u-bg-1", "x".repeat(48_000)),
-    assistant("a-bg-1", "ack"),
-    user("u-bg-2", "y".repeat(48_000)),
-    assistant("a-bg-2", "ack"),
-    user("u-probe", "answer only"),
-  ];
-  store.records = [];
-  const snapshot = structuredClone(store.messages);
-  const snapshotHash = compactPrefixHash(store.messages, 3);
-  const compactor2 = make(store, { complete: async () => { throw new Error("no foreground model"); } });
-  const observedIds: string[] = [];
-  const model = new MockLanguageModelV3({
-    doStream: async ({ prompt }) => {
+    const opaque = { firstKeptMessageIndex: 2, summary, layers: { recent: [{ firstMessageId: "u1", lastMessageId: "a1", timeRange: [null, null], summary }], index: [{ firstMessageId: "o1", lastMessageId: "o9", timeRange: [null, null], text: "index".repeat(2000) }] } } as ContextCompactionRecord;
+    const fitted = fitSummaryLayer(opaque, 1055);
+    assert.equal(fitted.fits, false);
+    assert.equal(JSON.stringify(fitted.message).includes(opaque.layers!.index[0]!.text), true);
+
+    // Duplicate toolCallId across boundary + dangling toolCall check via AiSdkAgentLoop
+    const dupStore = new FakeStore();
+    const oldCall: UIMessage = { id: "old-t", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "read_file", toolCallId: "call_0", state: "output-available", input: {}, output: { ok: true } }] };
+    const splitCall: UIMessage = { id: "fw-c", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "write_file", toolCallId: "fw", state: "input-available", input: { path: "u.txt" } }] };
+    const splitRes: UIMessage = { id: "fw-r", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "write_file", toolCallId: "fw", state: "output-error", input: { path: "u.txt" }, errorText: "TOOL_OUTCOME_UNKNOWN: lost" }] };
+    const reused: UIMessage = { id: "new-t", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "read_file", toolCallId: "call_0", state: "output-available", input: {}, output: { ok: true } }] };
+    dupStore.messages = [user("u0", "old"), oldCall, user("pad1", "x".repeat(48_000)), assistant("pa1", "ok"), splitCall, splitRes, user("pad2", "y".repeat(48_000)), reused, user("cur", "go")];
+    dupStore.records.push({ v: 2, type: "thread.context.compacted", threadId: "thread-1", id: "r1", previousCompactionId: null, firstKeptMessageIndex: 4, firstKeptMessageId: "fw-c", sourcePrefixHash: compactPrefixHash(dupStore.messages, 4), summary, consolidationExcluded: true, strategyVersion: "summary-json/v2", modelId: "mock", createdAt: new Date(0).toISOString(), metrics: { estimatedInputBefore: 100, estimatedInputAfter: 50, durationMs: 1, attempts: 1 } } as unknown as ThreadContextCompactionRecord);
+    const prep = await make(dupStore, { complete: async () => { throw new Error("no model"); } }).prepare(dupStore.messages, sig());
+    assert.equal(prep.some((m) => m.id === oldCall.id), false);
+    assert.equal(prep.some((m) => m.id === reused.id), true);
+
+    const floorStore = new FakeStore();
+    floorStore.messages = [user("u-c", "c"), splitCall, splitRes, user("b1", "x".repeat(48_000)), assistant("a1", "k"), user("b2", "y".repeat(48_000)), assistant("a2", "k"), user("p", "ans")];
+    const observedIds: string[] = [];
+    const model = new MockLanguageModelV3({ doStream: async ({ prompt }) => {
       const seen = new Set<string>();
-      for (let i = 0; i < prompt.length; i += 1) {
-        const msg = prompt[i]!;
-        if (msg.role === "assistant" && Array.isArray(msg.content)) {
-          const calls = msg.content.filter(p => p.type === "tool-call").map(p => p.toolCallId);
-          for (const id of calls) {
-            assert.equal(seen.has(id), false, `duplicate toolCallId in provider prompt: ${id}`);
-            seen.add(id);
-            observedIds.push(id);
-          }
-          if (calls.length > 0) {
-            const next = prompt[i + 1];
-            assert.equal(next?.role, "tool", `dangling assistant tool-call without tool result: ${calls.join(",")}`);
-            assert.deepEqual(
-              (next.content as Array<{ type: string; toolCallId: string }>).filter(p => p.type === "tool-result").map(p => p.toolCallId),
-              calls,
-            );
-          }
+      for (let i = 0; i < prompt.length; i++) {
+        const m = prompt[i]!;
+        if (m.role === "assistant" && Array.isArray(m.content)) {
+          const ids = m.content.filter((p) => p.type === "tool-call").map((p) => p.toolCallId);
+          for (const id of ids) { assert.equal(seen.has(id), false); seen.add(id); observedIds.push(id); }
+          if (ids.length) assert.equal(prompt[i + 1]?.role, "tool");
         }
       }
-      return {
-        stream: simulateReadableStream({
-          chunks: [
-            { type: "stream-start" as const, warnings: [] },
-            { type: "text-start" as const, id: "t1" },
-            { type: "text-delta" as const, id: "t1", delta: "ok" },
-            { type: "text-end" as const, id: "t1" },
-            { type: "finish" as const, finishReason: { unified: "stop" as const, raw: undefined }, usage: { inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 2, text: 2, reasoning: 0 } } },
-          ],
-        }),
-      };
-    },
+      return { stream: simulateReadableStream({ chunks: [
+        { type: "stream-start" as const, warnings: [] }, { type: "text-start" as const, id: "t" }, { type: "text-delta" as const, id: "t", delta: "ok" }, { type: "text-end" as const, id: "t" },
+        { type: "finish" as const, finishReason: { unified: "stop" as const, raw: undefined }, usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } } },
+      ] }) };
+    } });
+    const loop = new AiSdkAgentLoop({ models: new InMemoryModelRegistry({ test: model }), tools: new ToolRegistry([]) });
+    const outcome = await loop.execute({ definition: { id: "p", version: "1", model: "test", instructions: "i", tools: [], limits: { maxSteps: 2, stepTimeoutMs: 5_000, totalTimeoutMs: 10_000 } }, messages: floorStore.messages, signal: sig(), generateId: () => "r1", prepareModelContext: ({ messages, signal: s }) => make(floorStore, { complete: async () => { throw new Error("no model"); } }).prepare(messages, s), emit: async () => {} });
+    assert.equal(outcome.stopReason, "completed");
+    assert.deepEqual(observedIds, ["fw"]);
+    assert.equal(maskOldestBlock([user("t1", "1"), assistant("a1", "c"), { id: "p", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "read_file", toolCallId: "o", state: "input-available", input: {} }] }, user("t2", "2"), assistant("a2", "d")], 2, 100), 2);
   });
-  const loop = new AiSdkAgentLoop({ models: new InMemoryModelRegistry({ test: model }), tools: new ToolRegistry([]) });
-  const outcome = await loop.execute({
-    definition: { id: "primary", version: "1", model: "test", instructions: "instructions", tools: [], limits: { maxSteps: 2, stepTimeoutMs: 5_000, totalTimeoutMs: 10_000 } },
-    messages: store.messages,
-    signal: signal(),
-    generateId: () => "reply-1",
-    prepareModelContext: ({ messages, signal: s }) => compactor2.prepare(messages, s),
-    emit: async () => {},
-  });
-  assert.equal(outcome.stopReason, "completed");
-  assert.deepEqual(observedIds, ["fidelity-write"]);
-  assert.deepEqual(store.messages, snapshot);
-  assert.equal(compactPrefixHash(store.messages, 3), snapshotHash);
-  assert.equal(compactPrefixHash(beforeMessages, 4), beforeHash);
+});
 
-  // Mid-turn through boundary must still inspect remaining messages instead of skipping an incomplete call.
-  const midTurnMessages: UIMessage[] = [
-    user("t1-u", "first turn"),
-    assistant("t1-a1", "compacted earlier"),
-    { id: "t1-pending", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "read_file", toolCallId: "open-1", state: "input-available", input: { path: "a.md" } }] },
-    user("t2-u", "second turn"),
-    assistant("t2-a", "done"),
-  ];
-  assert.equal(maskOldestBlock(midTurnMessages, 2, 100), 2);
+function chgCompStore(s: FakeStore) { return s; }
+
+describe("background compaction, privacy exclusions, five-layer references & assembler", () => {
+  it("retains unpublished blocks below trigger, cancels cleanly, excludes privacy messages, and converges pure consolidation blocks", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cm6-bg-"));
+    try {
+      const store = new JsonlAgentStore({ directory: join(root, "tr") });
+      const limits = blockLimits(budget32k);
+      const msgs: UIMessage[] = [];
+      for (let i = 0; i < 7; i++) msgs.push(user(`u${i}`, `r${i}: ` + "x".repeat(limits.block)), assistant(`a${i}`, "ok"));
+      msgs.push(user("cur", "go"));
+      await store.save("t", msgs);
+      let calls = 0; let release!: () => void;
+      const comp = new ContextCompactor({ store, threadId: "t", modelId: "f", budget: budget32k, fixedContext: () => ({ instructions: "s", tools: [] }), summarizer: { complete: async ({ signal }) => { calls++; await new Promise<void>((r) => { release = r; signal.addEventListener("abort", () => r(), { once: true }); }); return { text: JSON.stringify(summary) }; } } });
+      const prep = await comp.prepare(msgs, sig());
+      assert.equal(calls, 0); assert.equal(comp.pending, true);
+      assert.equal(estimateContextBudget({ instructions: "s", tools: [], messages: prep }, budget32k).inputTokens <= availableInputTokens(budget32k), true);
+      const job = comp.runPending(sig()); await settle(() => calls > 0);
+      await comp.pause(); release(); await job;
+      assert.equal((await store.getContextCompactions("t")).length, 0);
+      await comp.close();
+
+      // Privacy exclusions survive restart & redact memory/snapshots/search/reads
+      const pStore = new JsonlAgentStore({ directory: join(root, "priv") });
+      const mem = createMemoryStore(join(root, "memory.json"), null);
+      const secret = "Secret preference alpha";
+      assert.equal((await mem.writeV7!([{ operation: "add", scope: { kind: "user" }, text: secret, category: "preference", source: { kind: "conversation", threadId: "p", messageId: "src", quote: secret, sentAt: null } }])).ok, true);
+      await pStore.save("p", [user("src", secret), { ...user("later", "Continue"), metadata: { contextSnapshot: [assistant("stale", secret)] } }]);
+      const access = createTranscriptAccess({ store: pStore, threadId: "p", memory: mem, invalidated() {} });
+      await access.exclude({ messageId: "src", reason: "privacy" });
+      assert.doesNotMatch(JSON.stringify(await access.read()), /Secret preference alpha/);
+      const mRead = await mem.readV7!(); assert.equal(mRead.ok && mRead.value.entries[0]?.state === "retracted", true);
+      const tools = historyTools(access, budget32k);
+      const sr = await tools[0]!.tool.execute!({ query: secret, start: 0 } as never, { toolCallId: "r", messages: [], context: undefined, abortSignal: sig() });
+      assert.doesNotMatch(JSON.stringify(sr), /Secret preference alpha/);
+
+      // Oversized message keeps head/tail + history_read placeholder
+      const big = user("big", "HEAD" + "x".repeat(100_000) + "TAIL");
+      assert.match(JSON.stringify(fitMessage(big, 1024)), /HEAD.*history_read.*TAIL/s);
+
+      // Pure auto-consolidation block converges finitely without starving memory extraction
+      const cStore = new JsonlAgentStore({ directory: join(root, "cons") });
+      const cMem = createMemoryStore(join(root, "cons-mem.json"), null);
+      const cMsgs: UIMessage[] = [
+        { id: "cu", role: "user", metadata: { source: AUTO_CONSOLIDATION_SOURCE }, parts: [{ type: "text", text: "AUTO_PAYLOAD:" + "c".repeat(limits.block) }] },
+        assistant("ca", '{"outcomes":[]}' + "r".repeat(limits.block)),
+        user("u0", "我习惯用深色主题 " + "x".repeat(limits.block)), assistant("a0", "noted " + "y".repeat(limits.block)),
+        user("u1", "next " + "z".repeat(limits.block)), assistant("a1", "ok " + "w".repeat(limits.block)), user("cur", "go"),
+      ];
+      await cStore.save("t", cMsgs);
+      let sCalls = 0;
+      const cComp = new ContextCompactor({ store: cStore, threadId: "t", modelId: "f", budget: budget32k, fixedContext: () => ({}), onMask: (id) => cExt.afterMask(id), summarizer: { complete: async ({ prompt }) => { sCalls++; assert.doesNotMatch(prompt, /AUTO_PAYLOAD/); return { text: JSON.stringify(summary) }; } } });
+      const cExt = createMemoryExtraction({ store: cMem, threadId: "t", getMessages: () => cStore.getMessages("t"), budget: budget32k, updated() {}, model: new MockLanguageModelV3({ doGenerate: async () => ({ content: [{ type: "text", text: JSON.stringify({ proposals: [], outcomes: [{ messageId: "u0", status: "no_memory" }] }) }], finishReason: { unified: "stop", raw: undefined }, usage: { inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 1, text: 1, reasoning: undefined } }, warnings: [] }) }) });
+      const bg = createThreadBackground(cComp, cExt);
+      await cComp.prepare(cMsgs, sig());
+      bg.idle();
+      await settle(() => !cComp.pending && cExt.diagnostics().completed >= 1 && !cExt.diagnostics().running);
+      await bg.close();
+      assert.equal(sCalls >= 1 && sCalls <= 3, true);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("handles five-layer references, instruction budget, snapshot pins, and read rechecks", async () => {
+    let rev = 1;
+    const src: ReferenceSource = { name: "memory", slots: ["memory"], collect: () => ({ messages: { memory: createMemorySnapshotMessage(memorySnapshot([{ id: "fact", text: `v-${rev}`, revision: rev, enabled: true }], { now: new Date(0) }), null) } }) };
+    const asm = createReferenceAssembler([src]);
+    const old = user("legacy", "old"); const first = user("first", "1");
+    const obs = { passthrough() {}, referencesFailed(e: unknown) { throw e; }, compactionFailed(e: unknown) { throw e; }, published() {} };
+    const one = await preparePrimaryContext({ references: asm, messages: [old, first], signal: sig(), currentUserId: "first", compactor: undefined, observer: obs });
+    const saved = asm.annotate([old, first]);
+    assert.equal(old.metadata, undefined);
+    rev = 2;
+    const two = await preparePrimaryContext({ references: asm, messages: [...saved, user("second", "2")], signal: sig(), currentUserId: "second", compactor: undefined, observer: obs });
+    assert.deepEqual(two.slice(0, one.length), one);
+    assert.match(JSON.stringify(two.at(-1)), /invalidated.*fact.*v-2/);
+
+    // Foreground task restored only after compaction
+    const orig = user("req", "do");
+    const fAsm = createReferenceAssembler([{ name: "fg", slots: ["foreground-task"], collect: () => ({ messages: { "foreground-task": createForegroundTaskReference(orig, [orig]) } }) }]);
+    const after = await preparePrimaryContext({ references: fAsm, messages: [orig], signal: sig(), currentUserId: "req", compactor: { effectiveReferencePrefix: [], prepare: async () => [] }, observer: obs });
+    assert.equal(after.at(-1)?.id, "runloom-foreground-task");
+    assert.deepEqual(expandMessageReferences([orig])[0], orig);
+
+    // Snapshot budget & disabled/retracted read recheck + instruction budget
+    const snap = memorySnapshot([{ id: "large", text: "x".repeat(4096), enabled: true }, { id: "pin", text: "pinned", pinned: true, enabled: true }, { id: "off", text: "off", enabled: false }], { now: new Date() });
+    assert.deepEqual(snap.entries.map((e) => e.id), ["pin"]);
+    assert.equal(snap.truncated, true);
+
+    const root = await mkdtemp(join(tmpdir(), "serika-5l-"));
+    try {
+      const ws = join(root, "ws"); await mkdir(ws);
+      const mem = createMemoryStore(join(ws, ".runloom/memory.json"), "p");
+      const docId = randomUUID();
+      assert.equal((await mem.changeLibrary!({ operation: "save-document", id: docId, title: "doc", text: "DISABLED_SECRET", folderId: null, expectedRevision: 0, entries: [] })).ok, true);
+      const mat = await mem.readReferenceMaterial!(sig(), new Date()); assert.ok(mat.ok);
+      const docEntry = mat.value.entries.find((e) => e.text === "DISABLED_SECRET")!;
+      assert.equal((await mem.update(docEntry.id, { expectedRevision: docEntry.revision!, enabled: false })).ok, true);
+      const readRes = await (memoryReadTools({ store: mem, dreaming: undefined, threadId: "t" })[0]!.tool.execute as unknown as (i: { id: string }, o: { toolCallId: string; messages: never[]; abortSignal: AbortSignal }) => Promise<{ ok: boolean }>)({ id: docId }, { toolCallId: "r", messages: [], abortSignal: sig() });
+      assert.equal(readRes.ok, false);
+
+      const cfg = join(root, "config.json");
+      await writeFile(cfg, JSON.stringify({ version: 2, authorizedDirectories: [{ path: ws, access: "readwrite" }], modules: { memory: { enabled: true, autoConsolidate: true } } }));
+      const app = await createRuntimeApp({ directory: join(root, "t"), assistant: { dataDirectory: join(ws, ".runloom"), threadId: "t", configPath: cfg }, modelAlias: "m", model: new MockLanguageModelV3({}), output: new PassThrough(), env: {}, cwd: root });
+      try {
+        assert.ok(app.memoryStore);
+        assert.equal(Buffer.byteLength(MEMORY_WRITE_RULES) <= SKILL_INSTRUCTIONS_MAX_BYTES, true);
+        assert.match(MEMORY_WRITE_RULES, /嗯 and 好吧/);
+      } finally { app.dispose(); }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
 });

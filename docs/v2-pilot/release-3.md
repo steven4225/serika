@@ -117,4 +117,4 @@ apply 在 home 外完整备份、核对清单，写 prepared 回执后依次替�
 - 演练脚本修正路径尾斜杠、使用 app.quit 正常退出、将默认 5 秒等待改为既有 120 秒后台/Run 上限。失败现场全部保留。发布目录首次演练因隔离 HOME 缺 Electron 二进制而尝试下载；正常停止本次安装子进程后，显式指向已有缓存完成校验安装，再用新副本重跑通过。
 - 实现与隔离演练未调用真实模型或启用日用 TG/服务。本次日用验收由用户自行发“你好”确认；随后按用户明确授权恢复服务与 TG，助手只读取状态，不发送测试消息。服务按保存安排正常运行，未手工触发任务。
 
-证据：[项目隔离 10 项](evidence/architecture-v2-c1c2/b2b1206d-e551-4a32-afdc-36371db57ce0/electron/result.json)；[实际发布副本演练](evidence/release3/ad9b77fb-d32f-407e-a993-fd23d623ba08/result.json)。失败记录折叠/展开均已查看截图，无裁切；尺寸 1104×52 → 1104×246，214325 个像素变化，变化区域对应展开的安全错误、时间与诊断入口，详见同目录 pixel-comparison.json。公开证据只导出运行字段和裁剪面板，不包含日用记忆正文及原 Thread ID。
+证据：项目隔离 10 项 (`evidence/architecture-v2-c1c2/b2b1206d-e551-4a32-afdc-36371db57ce0/electron/result.json`)；实际发布副本演练 (`evidence/release3/ad9b77fb-d32f-407e-a993-fd23d623ba08/result.json`)。失败记录折叠/展开均已查看截图，无裁切；尺寸 1104×52 → 1104×246，214325 个像素变化，变化区域对应展开的安全错误、时间与诊断入口，详见同目录 pixel-comparison.json。公开证据只导出运行字段和裁剪面板，不包含日用记忆正文及原 Thread ID。

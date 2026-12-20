@@ -9,9 +9,8 @@ import { MockLanguageModelV3 } from "ai/test";
 import type { MainToRenderer } from "../shared/ui-contract.js";
 import { recentThreads, threadTitle } from "../shared/thread-list.js";
 import { DesktopRuntime } from "./desktop-runtime.js";
-import { TelegramGateway } from "./telegram-gateway.js";
+import { TelegramApiError, TelegramGateway, type TelegramApi, type TelegramUpdate } from "./telegram-gateway.js";
 import { TelegramStore, type TelegramData } from "./telegram-store.js";
-import { TelegramApiError, type TelegramApi, type TelegramUpdate } from "./telegram-api.js";
 
 function response(tool?: { name: string; input: unknown }, text = "已完成请求。", callId = "call-1") {
   return {

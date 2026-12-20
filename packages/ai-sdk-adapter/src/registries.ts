@@ -31,11 +31,7 @@ export class InMemoryModelRegistry implements ModelRegistry {
   }
 }
 
-export type ToolRisk =
-  | "read"
-  | "write"
-  | "external_side_effect"
-  | "destructive";
+export type ToolRisk = "read" | "write" | "external_side_effect" | "destructive";
 
 export interface ToolMetadata {
   name: string;
@@ -44,9 +40,7 @@ export interface ToolMetadata {
   timeoutMs: number;
   idempotent: boolean;
   redact?: readonly string[];
-  /** Same-step calls with a lower rank run first. Equal ranks keep model order. */
   batchRank?: number;
-  /** Stateful read tools (e.g. single-slot UI/terminal observation) opt out of parallel read batches. */
   serial?: boolean;
 }
 
@@ -73,12 +67,7 @@ export class ToolRegistry {
       names.map((name) => {
         const registered = this.#tools.get(name);
         if (!registered) {
-          throw new AgentError({
-            code: "TOOL_NOT_FOUND",
-            message: `Tool is not registered: ${name}`,
-            retryable: false,
-            phase: "tool",
-          });
+          throw new AgentError({ code: "TOOL_NOT_FOUND", message: `Tool is not registered: ${name}`, retryable: false, phase: "tool" });
         }
         return [name, registered.tool];
       }),
@@ -86,12 +75,9 @@ export class ToolRegistry {
   }
 
   definitions(names: readonly string[]): ToolSet {
-    const executableTools = this.resolve(names);
     return Object.fromEntries(
-      Object.entries(executableTools).map(([name, registered]) => [
+      Object.entries(this.resolve(names)).map(([name, registered]) => [
         name,
-        // Keep the complete SDK definition while making execution explicit in
-        // the local loop instead of allowing streamText to run the tool.
         (({ execute: _execute, ...schema }) => schema)(registered) as ToolSet[string],
       ]),
     );

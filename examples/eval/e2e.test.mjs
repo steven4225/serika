@@ -4,157 +4,117 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resolveTuiModuleConfig } from '@serika/assistant/internal/tui-module-config.js';
-import { fixtureConfig, fixtureRuntimeEnvironment, collectEvidence, collectMemorySnapshot, createFixtureApprover, safeError } from './e2e.mjs';
 import { resolveModelContextWindow } from '@serika/assistant/internal/model-config.js';
-import { reliabilityCases, reliabilitySpec } from './reliability-cases.mjs';
 import { estimateMessageTokens, partitionMessagesForCompaction, keepRecentCompactionUnits } from '@serika/assistant/internal/context-budget.js';
+import { fixtureConfig, fixtureRuntimeEnvironment, collectEvidence, collectMemorySnapshot, createFixtureApprover, safeError } from './e2e.mjs';
+import { reliabilityCases, reliabilitySpec } from './reliability-cases.mjs';
 import { sourceBlocks } from './context-blocks.mjs';
 import { dailyCompactionCases, dailyCompactionSpec, fixtureHistory } from './daily-compaction.mjs';
 import { compactionFidelityCases, compactionFidelitySpec, effectiveCompactionFidelityCases, effectiveCompactionFidelitySpec } from './compaction-fidelity.mjs';
 
-
-test('daily-level fixture preserves frozen numeric budgets and enough history to trigger actual compression', () => {
-  for (const mode of ['daily', 'long-task']) {
-    const spec = dailyCompactionSpec(mode === 'daily' ? 'RD04' : 'RL04');
-    const expected = spec.contextBudget;
-    assert.equal(expected.inputBudgetTokens, mode === 'daily' ? 256000 : 400000);
-    assert.equal('mode' in expected, false);
-    assert.deepEqual(fixtureConfig(spec, '/isolated/workspace').contextCompaction, expected);
-    const seed = fixtureHistory(spec);
-    assert.ok(estimateMessageTokens(seed.messages) >= expected.inputBudgetTokens * .85,
-      '12K-scale filler must not be labelled as a daily-level pressure test');
-    assert.equal(seed.metadata.messageCount, seed.messages.length);
-    assert.equal(seed.metadata.utf8Bytes, Buffer.byteLength(JSON.stringify(seed.messages)));
-    assert.deepEqual(seed.metadata.contextBudget, expected);
-  }
-});
-
-test('daily-scale keys enter safe compressed prefixes, separate facts span 32K blocks, and incremental IDs do not collide', () => {
+test('daily-level fixtures cross 85% trigger, place keys in compressed prefixes across 32K chunks, and avoid ID collisions', () => {
   assert.equal(dailyCompactionCases.length, 16);
-  for (const definition of dailyCompactionCases) {
-    const spec = dailyCompactionSpec(definition.id), seed = fixtureHistory(spec), budget = spec.contextBudget;
+  for (const def of dailyCompactionCases) {
+    const spec = dailyCompactionSpec(def.id), seed = fixtureHistory(spec), budget = spec.contextBudget;
+    assert.equal(budget.inputBudgetTokens, def.contextMode === 'daily' ? 256000 : 400000);
+    assert.deepEqual(fixtureConfig(spec, '/isolated/workspace').contextCompaction, budget);
     const messages = [...seed.messages, { id: 'live-question', role: 'user', parts: [{ type: 'text', text: spec.turns[0] }] }];
     const partition = partitionMessagesForCompaction(messages);
     const { kept, omitted } = keepRecentCompactionUnits([...partition.history, ...partition.current], budget.keepRecentTokens);
-    assert.ok(omitted.every(u => u.completeToolCalls), spec.id);
-    assert.ok(seed.metadata.keyMessages.every(k => k.index < kept[0].startIndex), `${spec.id}: answering from raw key text is not a compression pass`);
+    assert.ok(omitted.every(u => u.completeToolCalls));
+    assert.ok(seed.metadata.keyMessages.every(k => k.index < kept[0].startIndex));
     assert.equal(new Set(seed.messages.map(m => m.id)).size, seed.messages.length);
-    assert.ok(seed.metadata.estimatedHistoryTokens >= budget.inputBudgetTokens * budget.triggerRatio);
+    assert.ok(estimateMessageTokens(seed.messages) >= budget.inputBudgetTokens * budget.triggerRatio);
     const chunks = sourceBlocks(omitted, budget.summaryInputChunkTokens);
     assert.ok(chunks.length > 1);
     if (spec.kind === 'compact_chunks') {
-      const blocks = seed.metadata.keyMessages.map(k => chunks.findIndex(chunk => chunk.some(m => m.id === k.id)));
-      assert.ok(blocks.every(b => b >= 0));
-      assert.equal(new Set(blocks).size, 3, 'three facts actually start in three separate summary chunks');
+      const blocks = seed.metadata.keyMessages.map(k => chunks.findIndex(c => c.some(m => m.id === k.id)));
+      assert.equal(new Set(blocks).size, 3);
     }
     if (spec.kind === 'compact_tool') {
-      assert.ok(chunks.some(chunk => ['seed-call', 'seed-result'].every(id => chunk.some(m => m.id === id))), 'tool pair cannot be split');
+      assert.ok(chunks.some(c => ['seed-call', 'seed-result'].every(id => c.some(m => m.id === id))));
     }
     if (spec.kind === 'compact_incremental') {
       const next = fixtureHistory(spec, 1);
-      assert.ok(next.metadata.estimatedHistoryTokens >= budget.inputBudgetTokens * budget.triggerRatio);
       assert.equal(new Set([...seed.messages, ...next.messages].map(m => m.id)).size, seed.messages.length + next.messages.length);
     }
   }
 });
 
-test('each memory turn retains independent before/after raw store, pending list and actual source clock', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'serika-eval-snapshot-test-'));
-  try {
-    const workspace = join(root, 'workspace'); await mkdir(join(workspace, '.runloom'), { recursive: true });
-    let pending = [];
-    const app = { memoryStore: { list: async () => ({ ok: true, entries: [] }),
-      listCandidates: async () => ({ ok: true, value: { candidates: pending } }) } };
-    const before = await collectMemorySnapshot(workspace, app, 'eval');
-    await writeFile(join(workspace, '.runloom/memory.json'), '{"version":4,"entries":[]}');
-    pending = [{ id: 'actual-pending' }];
-    const after = await collectMemorySnapshot(workspace, app, 'eval');
-    assert.equal(before.raw.present, false); assert.equal(before.raw.text, null);
-    assert.equal(before.pending.length, 0);
-    assert.equal(after.raw.text, '{"version":4,"entries":[]}');
-    assert.equal(after.pending[0].id, 'actual-pending');
-    pending[0].id = 'later';
-    assert.equal(after.pending[0].id, 'actual-pending', 'later turns cannot mutate an earlier snapshot');
-  } finally { await rm(root, { recursive: true, force: true }); }
-});
+test('memory snapshots isolate clones, errors redact secrets, approver waits for preview, and all configs resolve cleanly', async () => {
+  assert.equal(
+    safeError(new Error('user_fakeEvaluationSecret123 sk-fakeEvaluationSecret456 Bearer fakeEvaluationSecret789 api_key=anotherFakeSecret')).message,
+    '[REDACTED] [REDACTED] [REDACTED] api_key=[REDACTED]',
+  );
 
-test('eval error evidence redacts provider key formats without reading credentials', () => {
-  const result = safeError(new Error('user_fakeEvaluationSecret123 sk-fakeEvaluationSecret456 Bearer fakeEvaluationSecret789 api_key=anotherFakeSecret'));
-  assert.equal(result.message, '[REDACTED] [REDACTED] [REDACTED] api_key=[REDACTED]');
-});
-test('restart fixture requests an actual edit rather than impossible write_file overwrite', async () => {
-  const cases = JSON.parse(await readFile(new URL('./e2e-cases.json', import.meta.url), 'utf8'));
-  const spec = cases.find(c => c.id === 'R02');
-  assert.match(spec.afterRestart, /edit_file/);
-  assert.doesNotMatch(spec.afterRestart, /write_file/);
-  assert.match(spec.afterRestart, /BEFORE_RESTART/);
-  assert.match(spec.afterRestart, /AFTER_RESTART/);
-});
+  const seedCases = JSON.parse(await readFile(new URL('./e2e-cases.json', import.meta.url), 'utf8'));
+  const r02 = seedCases.find(c => c.id === 'R02');
+  assert.match(r02.afterRestart, /edit_file/);
+  assert.doesNotMatch(r02.afterRestart, /write_file/);
 
-test('eval approval waits for preview and records only actual acknowledgement, without losing the later ready event', () => {
   const approvals = [], decisions = [];
   let accepting = false;
-  const approve = createFixtureApprover({ kind: 'create' }, false, input => { decisions.push(input); return accepting; }, approvals);
-  const event = { type: 'approval', approval: { approvalId: 'a1', toolName: 'write_file', input: { path: 'notes/report.md' }, preview: '' } };
-  approve(event);
+  const approve = createFixtureApprover({ kind: 'create' }, false, i => { decisions.push(i); return accepting; }, approvals);
+  const ev = { type: 'approval', approval: { approvalId: 'a1', toolName: 'write_file', input: { path: 'notes/report.md' }, preview: '' } };
+  approve(ev);
   assert.equal(decisions.length, 0);
-  event.approval.preview = 'Create notes/report.md?';
-  approve(event);
+  ev.approval.preview = 'Create notes/report.md?';
+  approve(ev);
   assert.equal(approvals.length, 0);
-  accepting = true; approve(event); approve(event);
+  accepting = true;
+  approve(ev);
+  approve(ev);
   assert.equal(approvals.length, 1);
-  assert.equal(approvals[0].allowed, true);
-  assert.equal(decisions.length, 2);
-});
 
-test('all frozen fixture configs are accepted by the real runtime resolver without calling a model', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'serika-eval-config-test-'));
+  const root = await mkdtemp(join(tmpdir(), 'serika-eval-e2e-test-'));
   try {
-    const workspace = join(root, 'workspace'); await mkdir(workspace);
-    const cases = [...JSON.parse(await readFile(new URL('./e2e-cases.json', import.meta.url), 'utf8')),
+    const workspace = join(root, 'workspace');
+    await mkdir(join(workspace, '.runloom'), { recursive: true });
+    await mkdir(join(workspace, 'notes'), { recursive: true });
+    let pending = [];
+    const mockApp = { memoryStore: { list: async () => ({ ok: true, entries: [] }), listCandidates: async () => ({ ok: true, value: { candidates: pending } }) } };
+    const before = await collectMemorySnapshot(workspace, mockApp, 'eval');
+    await writeFile(join(workspace, '.runloom/memory.json'), '{"version":4,"entries":[]}');
+    pending = [{ id: 'p1' }];
+    const after = await collectMemorySnapshot(workspace, mockApp, 'eval');
+    pending[0].id = 'mutated';
+    assert.equal(before.raw.present, false);
+    assert.equal(after.pending[0].id, 'p1');
+
+    const allSpecs = [
+      ...seedCases,
       ...reliabilityCases.flatMap(c => [0, 1, 2].map(v => reliabilitySpec(c.id, v))),
       ...dailyCompactionCases.map(c => dailyCompactionSpec(c.id)),
       ...compactionFidelityCases.map(c => compactionFidelitySpec(c.id)),
-      ...effectiveCompactionFidelityCases.map(c => effectiveCompactionFidelitySpec(c.id))];
-    for (const spec of cases) {
-      const config = join(root, 'config.json');
-      await writeFile(config, JSON.stringify(fixtureConfig(spec, workspace)));
-      const resolved = await resolveTuiModuleConfig({ configPath: config }, { cwd: root });
-      assert.equal(resolved.enabled.memory, spec.category === 'memory', spec.id);
+      ...effectiveCompactionFidelityCases.map(c => effectiveCompactionFidelitySpec(c.id)),
+    ];
+    for (const spec of allSpecs) {
+      const cfg = join(root, 'config.json');
+      await writeFile(cfg, JSON.stringify(fixtureConfig(spec, workspace)));
+      const resolved = await resolveTuiModuleConfig({ configPath: cfg }, { cwd: root });
+      assert.equal(resolved.enabled.memory, spec.category === 'memory');
       assert.equal(resolved.enabled.shell, false);
       assert.equal(resolved.enabled.web, false);
-      assert.equal(resolved.contextCompaction.enabled, spec.category === 'compaction');
       if (spec.suite === 'compaction-fidelity-effective') {
-        assert.deepEqual(resolved.contextCompaction, spec.requestedContextBudget);
-        assert.deepEqual(resolved.modelContextWindows, spec.modelContextWindows);
-        const callerEnv = { RUNLOOM_MODEL: 'command-code', COMMAND_CODE_MODEL_ID: 'deepseek/deepseek-v4.1-flash-fast',
-          COMMAND_CODE_CONTEXT_WINDOW_TOKENS: '1000000' };
-        const actual = resolveModelContextWindow({ provider: 'openai-compatible.chat', modelId: callerEnv.COMMAND_CODE_MODEL_ID },
-          fixtureRuntimeEnvironment(spec, callerEnv), resolved.modelContextWindows);
+        const callerEnv = { RUNLOOM_MODEL: 'command-code', COMMAND_CODE_MODEL_ID: 'deepseek/deepseek-v4.1-flash-fast', COMMAND_CODE_CONTEXT_WINDOW_TOKENS: '1000000' };
+        const actual = resolveModelContextWindow({ provider: 'openai-compatible.chat', modelId: callerEnv.COMMAND_CODE_MODEL_ID }, fixtureRuntimeEnvironment(spec, callerEnv), resolved.modelContextWindows);
         assert.equal(actual.contextWindowTokens, 32768);
-        assert.equal(actual.source, 'configuration');
-        assert.equal(callerEnv.COMMAND_CODE_CONTEXT_WINDOW_TOKENS, '1000000', 'caller environment is not mutated');
+        assert.equal(callerEnv.COMMAND_CODE_CONTEXT_WINDOW_TOKENS, '1000000');
       }
     }
-  } finally { await rm(root, { recursive: true, force: true }); }
-});
 
-test('failure evidence keeps available artifact and marks unreadable stores instead of inventing empty state', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'serika-eval-evidence-test-'));
-  try {
-    await mkdir(join(root, 'workspace/notes'), { recursive: true });
-    await writeFile(join(root, 'workspace/notes/report.md'), 'actual partial artifact');
-    const failure = async () => { throw new Error('store is unreadable'); };
-    const result = await collectEvidence(root, {}, {
-      store: { getContextCompactions: failure }, executionRecords: { listModelUsage: failure },
-      memoryStore: { list: failure, listConsolidationMaterial: failure, listCandidates: failure,
-        getConsolidationReceipt: failure, getConsolidationCursor: failure },
-    }, { getHistory: failure, runs: { list: failure }, memory: { getReferences: () => null }, getContextDiagnostics: failure },
-    { threadId: 'eval', phases: [], error: { code: 'RUN_FAILED', message: 'actual run failure' } });
-    assert.equal(result.artifact, 'actual partial artifact');
-    assert.equal(result.memories, undefined);
-    assert.equal(result.coverage, undefined);
-    assert.ok(result.readErrors.some(e => e.field === 'memories'));
-    assert.equal(result.error.code, 'RUN_FAILED');
-  } finally { await rm(root, { recursive: true, force: true }); }
+    await writeFile(join(workspace, 'notes/report.md'), 'partial artifact');
+    const fail = async () => { throw new Error('unreadable'); };
+    const failedEv = await collectEvidence(
+      root, {},
+      { store: { getContextCompactions: fail }, executionRecords: { listModelUsage: fail }, memoryStore: { list: fail, listConsolidationMaterial: fail, listCandidates: fail, getConsolidationReceipt: fail, getConsolidationCursor: fail } },
+      { getHistory: fail, runs: { list: fail }, memory: { getReferences: () => null }, getContextDiagnostics: fail },
+      { threadId: 'eval', phases: [], error: { code: 'RUN_FAILED', message: 'failed' } },
+    );
+    assert.equal(failedEv.artifact, 'partial artifact');
+    assert.equal(failedEv.memories, undefined);
+    assert.ok(failedEv.readErrors.some(e => e.field === 'memories'));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

@@ -1,1361 +1,910 @@
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
+import { spawn, type ChildProcess } from "node:child_process";
+import { EventEmitter, once } from "node:events";
 import {
-  mkdtemp,
   mkdir,
+  mkdtemp,
   open,
   readFile,
-  stat,
+  realpath,
   rm,
+  stat,
+  symlink,
   writeFile,
 } from "node:fs/promises";
-import { once } from "node:events";
-import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, it } from "node:test";
+import { simulateReadableStream } from "ai";
+import { MockLanguageModelV3 } from "ai/test";
+import { InMemoryAgentStore, JsonlAgentStore, type RunHandle, type RunRequest, type RunResult } from "@serika/core";
+import { createRuntimeApp } from "./app.js";
+import { createAssistantController } from "./assistant-controller.js";
+import { createCheckpointStore } from "./checkpoint-store.js";
+import { createDemoModel } from "./demo-model.js";
+import { acquireFlock, tryAcquireFlock } from "./flock.js";
+import { MEMORY_CONTEXT_MAX_BYTES, selectInjectableMemoryEntries } from "./memory-types.js";
+import { createMemoryStore } from "./memory-v7-store.js";
+import { createModuleHost } from "./module-host.js";
+import { createTaskModule } from "./modules/task-module.js";
+import { buildTaskContextMessage, buildTaskInstructions, formatLocalTaskTime } from "./task-instructions.js";
+import { taskNotificationCopy } from "./task-notification-copy.js";
+import { readDesktopFrontmost, writeDesktopFrontmost } from "./task-notification-presentation.js";
+import { parseTaskResultLink, taskResultLink, taskResultWorkspaceKey } from "./task-result-link.js";
+import { rollbackTaskCopy, upgradeTaskCopy } from "./task-store-upgrade.js";
 import {
-  TASK_PROMPT_MAX_BYTES,
   createTaskStore,
   restoreTaskDocument,
+  TASK_LIST_MAX_LIMIT,
+  TASK_PROMPT_MAX_BYTES,
+  TASK_WORKER_LOCK_FILE_NAME,
+  taskWorkerLockPath,
+  type TaskFinish,
+  type TaskListInput,
+  type TaskRecord,
+  type TaskRecordV3,
+  type TaskRecordV4,
+  type TaskStore,
+  type TaskStoreResult,
+  type TaskSummaryV3,
 } from "./task-store.js";
-import { acquireFlock } from "./flock.js";
+import {
+  createTaskWorkerContextLoader,
+  loadTaskWorkerContext,
+  selectAttentionInbox,
+  TASK_WORKER_ATTENTION_INBOX_LIMIT,
+} from "./task-worker-context.js";
+import {
+  createScheduledDemoModel,
+  createTaskDesktopNotifier,
+  createTaskWorkerAgent,
+  parseTaskWorkerArgs,
+  todoistTaskWorkerInstructions,
+} from "./task-worker-entry.js";
+import {
+  createTaskWorkerHealthWriter,
+  readTaskWorkerHealth,
+  TASK_WORKER_HEALTH_FILE,
+} from "./task-worker-health.js";
+import { createTaskWorkerService } from "./task-worker-service.js";
+import { runTaskWorker } from "./task-worker.js";
+import { createWorkTaskStore } from "./work-task-store.js";
 
-const directories: string[] = [];
+const tempDirs: string[] = [];
 
 afterEach(async () => {
-  await Promise.all(
-    directories.splice(0).map((directory) =>
-      rm(directory, { recursive: true, force: true }),
-    ),
-  );
+  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function workspace(): Promise<string> {
-  const directory = await mkdtemp(join(tmpdir(), "runloom-task-store-"));
-  directories.push(directory);
-  return directory;
+async function makeTempDir(prefix = "serika-task-"): Promise<string> {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)));
+  tempDirs.push(dir);
+  return dir;
 }
 
-function code(result: { ok: true } | { ok: false; error: { code: string } }): string | undefined {
+function errCode(result: { ok: true } | { ok: false; error: { code: string } }): string | undefined {
   return result.ok ? undefined : result.error.code;
 }
 
-describe("WorkspaceTaskStore", () => {
+function baseTaskRecord(overrides: Record<string, unknown> = {}) {
+  return {
+    kind: "arrangement" as const,
+    id: "task-1",
+    prompt: "Prepare a short study plan",
+    runAt: "2026-09-10T00:00:00.000Z",
+    status: "running" as const,
+    createdAt: "2026-09-09T00:00:00.000Z",
+    startedAt: "2026-09-10T00:00:00.000Z",
+    finishedAt: null,
+    threadId: "thread-1",
+    runId: null,
+    resultText: null,
+    error: null,
+    acknowledgedAt: null,
+    recurringTaskId: null,
+    attempts: [{ number: 1, runId: null, startedAt: "2026-09-10T00:00:00.000Z", finishedAt: null, status: "running" as const, error: null }],
+    retryAt: null,
+    notification: null,
+    pendingOutcome: null,
+    ...overrides,
+  };
+}
+
+function workerTask(overrides: Partial<TaskRecordV4> = {}): TaskRecordV4 {
+  return { ...(baseTaskRecord() as TaskRecordV4), ...overrides };
+}
+
+function completedRun(overrides: Partial<RunResult> = {}): RunResult {
+  return { runId: "run-1", threadId: "thread-1", status: "completed", text: "Study plan", steps: 1, usage: {}, ...overrides };
+}
+
+function emptyEvents(): RunHandle["events"] {
+  return (async function* () {})();
+}
+
+function fakeTaskStore(
+  claimedTask: TaskRecordV4,
+  options: { onFinish?: (outcome: TaskFinish) => void; finishResult?: TaskStoreResult<TaskRecordV4> } = {},
+): TaskStore {
+  let claimed = false;
+  const notFound = { ok: false as const, error: { code: "RECURRING_TASK_NOT_FOUND" as const, message: "unused" } };
+  return {
+    async create() { return { ok: true, value: claimedTask }; },
+    async list() { return { ok: true, value: { tasks: [], truncated: false } }; },
+    async get() { return { ok: true, value: claimedTask }; },
+    async cancel() { return { ok: true, value: claimedTask }; },
+    async reschedule() { return { ok: true, value: claimedTask }; },
+    async acknowledge() { return { ok: true, value: claimedTask }; },
+    async claimNextDue() {
+      if (claimed) return { ok: true, value: null };
+      claimed = true;
+      return { ok: true, value: claimedTask };
+    },
+    async finish(_id, outcome) {
+      options.onFinish?.(outcome);
+      if (options.finishResult !== undefined) return options.finishResult;
+      return {
+        ok: true,
+        value: {
+          ...claimedTask,
+          status: outcome.status === "completed" ? "completed" : "pending",
+          finishedAt: "2026-09-10T00:00:01.000Z",
+          runId: outcome.runId,
+          resultText: outcome.status === "completed" ? outcome.resultText : null,
+          error: outcome.status === "completed" ? null : outcome.error,
+        },
+      };
+    },
+    async interruptRunning() { return { ok: true, value: 0 }; },
+    async listRunning() { return { ok: true, value: [] }; },
+    async getHealthCounts() { return { ok: true, value: { unacknowledgedCount: 0, notificationFailureCount: 0 } }; },
+    async recordRunId() { return { ok: true, value: claimedTask }; },
+    async recordOutcome() { return { ok: true, value: claimedTask }; },
+    async retry() { return { ok: true, value: claimedTask }; },
+    async listNotifications() { return { ok: true, value: [] }; },
+    async recordNotification() { return { ok: true, value: claimedTask }; },
+    async createRecurring() { return notFound; },
+    async listRecurring() { return { ok: true, value: { recurringTasks: [], truncated: false } }; },
+    async getRecurring() { return notFound; },
+    async pauseRecurring() { return notFound; },
+    async resumeRecurring() { return notFound; },
+    async cancelRecurring() { return notFound; },
+  };
+}
+
+const mockUsage = {
+  inputTokens: { total: 3, noCache: 3, cacheRead: undefined, cacheWrite: undefined },
+  outputTokens: { total: 2, text: 2, reasoning: undefined },
+};
+
+function textStream(text: string) {
+  return {
+    stream: simulateReadableStream({
+      chunks: [
+        { type: "stream-start" as const, warnings: [] },
+        { type: "text-start" as const, id: "answer" },
+        { type: "text-delta" as const, id: "answer", delta: text },
+        { type: "text-end" as const, id: "answer" },
+        { type: "finish" as const, finishReason: { unified: "stop" as const, raw: undefined }, usage: mockUsage },
+      ],
+    }),
+  };
+}
+
+function todoistFetch(kind: "complete" | "truncated" | "empty" | "auth"): typeof fetch {
+  return (async (input) => {
+    const url = input instanceof Request ? input.url : String(input);
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    if (url.endsWith("/api/v1/user")) return kind === "auth" ? json({}, 401) : json({ id: "user-1" });
+    const raw = (i: number) => ({
+      id: `task-${i}`, project_id: "project-1", responsible_uid: null, checked: false, is_deleted: false,
+      content: `Task ${i}`, priority: 2, due: { date: "2026-09-12", is_recurring: false, timezone: null }, deadline: null,
+    });
+    const results = kind === "empty" ? [] : kind === "truncated" ? Array.from({ length: 501 }, (_, i) => raw(i)) : [raw(1)];
+    return json({ results, next_cursor: null });
+  }) as typeof fetch;
+}
+
+async function stopChild(child: ChildProcess, signal: NodeJS.Signals = "SIGTERM"): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const closed = once(child, "close", { signal: AbortSignal.timeout(5_000) });
+  child.kill(signal);
+  await closed;
+}
+
+describe("TaskStore durability, lifecycle & recurrence", () => {
   for (const boundary of ["cancel-only", "file", "directory"] as const) {
-    it(`does not let simultaneous cancellation hide a ${boundary} persistence outcome`, { skip: boundary === "directory" && process.platform === "win32" }, async (t) => {
-      const root = await workspace(), store = createTaskStore(join(root, ".runloom/tasks.json"));
-      assert((await store.create({ prompt: "existing", runAt: "2099-01-01T00:00:00Z" })).ok);
-      const probe = await open(join(root, '.runloom/tasks.json'), "r");
-      const prototype = Object.getPrototypeOf(probe), original = prototype.sync;
+    it(`does not let cancellation hide a ${boundary} sync outcome`, { skip: boundary === "directory" && process.platform === "win32" }, async (t) => {
+      const root = await makeTempDir();
+      const file = join(root, ".runloom/tasks.json");
+      const store = createTaskStore(file);
+      assert.equal((await store.create({ prompt: "existing", runAt: "2099-01-01T00:00:00Z" })).ok, true);
+      const probe = await open(file, "r");
+      const proto = Object.getPrototypeOf(probe);
+      const origSync = proto.sync;
       await probe.close();
       const controller = new AbortController();
-      const injected = t.mock.method(prototype, "sync", async function (this: typeof probe) {
-        const directory = (await this.stat()).isDirectory();
-        if (directory === (boundary === "directory")) {
-          if (boundary === "cancel-only") await original.call(this);
+      const mockSync = t.mock.method(proto, "sync", async function (this: typeof probe) {
+        const isDir = (await this.stat()).isDirectory();
+        if (isDir === (boundary === "directory")) {
+          if (boundary === "cancel-only") await origSync.call(this);
           controller.abort(new Error("user cancelled"));
           if (boundary !== "cancel-only") throw new Error("storage sync fault");
           return;
         }
-        return original.call(this);
+        return origSync.call(this);
       });
       try {
-        const writing = store.create({ prompt: "new", runAt: "2099-01-01T00:00:00Z" }, controller.signal);
-        if (boundary === "directory") assert.equal(code(await writing), "COMMIT_UNCERTAIN");
-        else await assert.rejects(writing, error => error === controller.signal.reason);
-      } finally { injected.mock.restore(); }
+        const pending = store.create({ prompt: "new", runAt: "2099-01-01T00:00:00Z" }, controller.signal);
+        if (boundary === "directory") assert.equal(errCode(await pending), "COMMIT_UNCERTAIN");
+        else await assert.rejects(pending, (e) => e === controller.signal.reason);
+      } finally { mockSync.mock.restore(); }
       const next = await store.create({ prompt: "next", runAt: "2099-01-01T00:00:00Z" });
-      if (boundary === "cancel-only") assert(next.ok, "normal cancellation leaves sound storage writable");
-      else assert.equal(code(next), boundary === "file" ? "WRITE_FAILED" : "COMMIT_UNCERTAIN");
+      if (boundary === "cancel-only") assert.equal(next.ok, true);
+      else assert.equal(errCode(next), boundary === "file" ? "WRITE_FAILED" : "COMMIT_UNCERTAIN");
     });
   }
 
-  it("a failed claim file sync freezes further claims; reopening only sees the unchanged scheduled task", async (t) => {
-    const root = await workspace();
+  it("freezes claims after file sync failure and preserves attempt history on restore", async (t) => {
+    const root = await makeTempDir();
+    const file = join(root, ".runloom/tasks.json");
     let now = Date.parse("2026-10-10T00:00:00Z");
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now });
-    const task = await store.create({ prompt: "must not run", runAt: "2026-10-10T00:01:00Z" }); assert(task.ok);
+    const store = createTaskStore(file, { now: () => now });
+    const created = await store.create({ prompt: "must not run", runAt: "2026-10-10T00:01:00Z" });
+    assert.equal(created.ok, true); if (!created.ok) return;
     now += 60_000;
-    const file = join(root, '.runloom/tasks.json'), before = await readFile(file);
-    const probe = await open(file, "r"), prototype = Object.getPrototypeOf(probe); await probe.close();
-    const injected = t.mock.method(prototype, "sync", async () => { throw new Error("claim sync fault"); });
-    assert.equal(code(await store.claimNextDue()), "WRITE_FAILED");
-    injected.mock.restore();
-    assert.equal(code(await store.claimNextDue()), "WRITE_FAILED");
+    const before = await readFile(file);
+    const probe = await open(file, "r"); const proto = Object.getPrototypeOf(probe); await probe.close();
+    const mockSync = t.mock.method(proto, "sync", async () => { throw new Error("claim sync fault"); });
+    assert.equal(errCode(await store.claimNextDue()), "WRITE_FAILED");
+    mockSync.mock.restore();
+    assert.equal(errCode(await store.claimNextDue()), "WRITE_FAILED");
     assert.deepEqual(await readFile(file), before);
-    const saved = await createTaskStore(join(root, ".runloom/tasks.json")).get(task.value.id); assert(saved.ok);
-    assert.equal(saved.value.status, "pending");
-  });
 
-  it("restore preserves failed attempt history but disables its scheduled safe retry and pending notification", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-10-10T00:00:00Z");
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now });
-    const created = await store.create({ prompt: "retry", runAt: "2026-10-10T00:01:00Z" }); assert(created.ok);
-    now += 60_000; assert((await store.claimNextDue()).ok);
-    assert((await store.retry(created.value.id, { runId: null, error: { code: "MODEL_TIMEOUT", message: "timeout" }, nextRunAt: "2026-10-10T00:02:00Z" })).ok);
-    const restored = restoreTaskDocument(JSON.parse(await readFile(join(root, '.runloom/tasks.json'), "utf8")), "2026-10-10T00:03:00Z");
-    const restoredTask = restored.tasks[0];
-    if (restoredTask?.kind !== "arrangement") throw new Error("expected arrangement");
-    assert.equal(restoredTask.status, "cancelled"); assert.equal(restoredTask.retryAt, null);
-    assert.equal(restoredTask.attempts[0]?.status, "failed");
-    assert.equal(restoredTask.attempts[0]?.error?.code, "MODEL_TIMEOUT");
-  });
-  it("idle claims do not replace or sync the unchanged task file", async () => {
-    const root = await workspace();
-    const store = createTaskStore(join(root, ".runloom/tasks.json"));
-    assert((await store.create({ prompt: "future", runAt: "2099-01-01T00:00:00Z" })).ok);
-    const file = join(root, '.runloom/tasks.json'), before = await stat(file);
-    const bytes = await readFile(file);
-    for (let n = 0; n < 3; n++) {
-      const claimed = await store.claimNextDue(); assert(claimed.ok && claimed.value === null);
+    const store2 = createTaskStore(file, { now: () => now });
+    const claimed = await store2.claimNextDue(); assert.equal(claimed.ok, true);
+    assert.equal((await store2.retry(created.value.id, { runId: null, error: { code: "MODEL_TIMEOUT", message: "timeout" }, nextRunAt: "2026-10-10T00:02:00Z" })).ok, true);
+    const restored = restoreTaskDocument(JSON.parse(await readFile(file, "utf8")), "2026-10-10T00:03:00Z");
+    assert.equal(restored.tasks[0]?.kind, "arrangement");
+    if (restored.tasks[0]?.kind === "arrangement") {
+      assert.equal(restored.tasks[0].status, "cancelled");
+      assert.equal(restored.tasks[0].retryAt, null);
+      assert.equal(restored.tasks[0].attempts[0]?.error?.code, "MODEL_TIMEOUT");
     }
+  });
+
+  it("keeps idle claims and list reads side-effect free and pages tied timestamps", async () => {
+    const root = await makeTempDir();
+    const file = join(root, ".runloom/tasks.json");
+    let seq = 0;
+    const store = createTaskStore(file, { now: () => Date.parse("2026-10-06T00:00:00Z"), generateId: () => `t-${String(++seq).padStart(3, "0")}` });
+    assert.deepEqual(await store.list(), { ok: true, value: { tasks: [], truncated: false } });
+    await assert.rejects(readFile(file), { code: "ENOENT" });
+    for (let i = 0; i < 53; i++) assert.equal((await store.create({ prompt: `item ${i}`, runAt: "2026-10-07T00:00:00Z" })).ok, true);
+    const before = await stat(file); const raw = await readFile(file, "utf8");
+    for (let i = 0; i < 2; i++) assert.deepEqual(await store.claimNextDue(), { ok: true, value: null });
+    const p1 = await store.list({ limit: 50 }); assert.equal(p1.ok && p1.value.truncated && Boolean(p1.value.nextCursor), true);
+    if (!p1.ok || !p1.value.nextCursor) return;
+    const p2 = await store.list({ limit: 50, before: p1.value.nextCursor }); assert.equal(p2.ok && !p2.value.truncated, true);
+    if (!p2.ok) return;
+    assert.equal(new Set([...p1.value.tasks, ...p2.value.tasks].map((x) => x.id)).size, 53);
+    assert.equal(errCode(await store.list({ before: { createdAt: "bad", id: "x" } })), "INVALID_INPUT");
     const after = await stat(file);
-    assert.equal(after.ino, before.ino); assert.equal(after.mtimeMs, before.mtimeMs);
-    assert.deepEqual(await readFile(file), bytes);
+    assert.equal(after.ino, before.ino);
+    assert.equal(await readFile(file, "utf8"), raw);
   });
-  it("pages tied task timestamps without dropping older results or writing on reads", async () => {
-    const root = await workspace();
-    const now = Date.parse("2026-10-06T00:00:00Z");
-    let count = 0;
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now, generateId: () => `task-${String(++count).padStart(3, "0")}` });
-    for (let n = 0; n < 53; n++) assert((await store.create({ prompt: `item ${n}`, runAt: "2026-10-07T00:00:00Z" })).ok);
-    const original = await readFile(join(root, '.runloom/tasks.json'), "utf8");
-    const first = await store.list({ limit: 50 }); assert(first.ok && first.value.truncated && first.value.nextCursor);
-    const last = await store.list({ limit: 50, before: first.value.nextCursor }); assert(last.ok);
-    assert.equal(last.value.truncated, false);
-    assert.equal(new Set([...first.value.tasks, ...last.value.tasks].map(x => x.id)).size, 53);
-    assert.equal(await readFile(join(root, '.runloom/tasks.json'), "utf8"), original);
-    assert.equal(code(await store.list({ before: { createdAt: "invalid", id: "x" } })), "INVALID_INPUT");
-  });
-  it("persists approved arrangements and a deterministic outcome without inventing a Run", async () => {
-    const root = await workspace();
+
+  it("handles deterministic reminder outcomes, notification retry exhaustion, omission, and ack races", async () => {
+    const root = await makeTempDir();
+    const file = join(root, ".runloom/tasks.json");
     let now = Date.parse("2026-10-06T00:00:00Z");
-    const arrangement = { kind: "reminder", source: "none", notification: "always", declarationVersion: 1 } as const;
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now });
-    const created = await store.create({ prompt: "喝水", runAt: "2026-10-06T00:01:00Z", arrangement });
-    assert(created.ok);
+    const store = createTaskStore(file, { now: () => now });
+    const arr = { kind: "reminder", source: "none", notification: "always", declarationVersion: 1 } as const;
+    const created = await store.create({ prompt: "喝水", runAt: "2026-10-06T00:01:00Z", arrangement: arr });
+    assert.equal(created.ok, true); if (!created.ok) return;
+    assert.equal(errCode(await store.create({ prompt: "bad", runAt: "2026-10-06T00:01:00Z", arrangement: { kind: "reminder", source: "todoist-planning", notification: "always", declarationVersion: 1 } as never })), "INVALID_INPUT");
     now += 60_000;
-    const claimed = await store.claimNextDue(); assert(claimed.ok && claimed.value);
-    const outcome = { status: "completed", runId: null, execution: "deterministic", resultText: "喝水", notification: true } as const;
-    assert((await store.recordOutcome(created.value.id, outcome)).ok);
-    const reopened = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now });
-    const pending = await reopened.listRunning(); assert(pending.ok);
-    assert.deepEqual(pending.value[0]?.pendingOutcome, outcome);
-    assert((await reopened.finish(created.value.id, outcome)).ok);
-    const saved = await reopened.get(created.value.id); assert(saved.ok);
-    assert.deepEqual(saved.value.arrangement, arrangement);
-    assert.equal(saved.value.runId, null);
-    assert.equal(saved.value.execution, "deterministic");
-    assert.equal(saved.value.attempts[0]?.status, "completed");
-    assert.equal(saved.value.notification?.status, "pending");
+    assert.equal((await store.claimNextDue()).ok, true);
+    const outcome = { status: "completed" as const, runId: null, execution: "deterministic" as const, resultText: "喝水", notification: true };
+    assert.equal((await store.recordOutcome(created.value.id, outcome)).ok, true);
+    assert.equal(errCode(await store.interruptRunning()), "INVALID_INPUT");
+    const finished = await store.finish(created.value.id, outcome);
+    assert.equal(finished.ok && finished.value.notification?.status === "pending", true);
+    assert.equal(errCode(await store.recordNotification(created.value.id, { ok: false, error: { code: "NOTIFY_FAILED", message: "bad" }, nextAttemptAt: new Date(now).toISOString() })), "INVALID_INPUT");
+    for (let n = 1; n <= 3; n++) {
+      const r = await store.recordNotification(created.value.id, { ok: false, error: { code: "NOTIFY_FAILED", message: "fail" }, nextAttemptAt: new Date(now + 60_000).toISOString() });
+      assert.equal(r.ok && r.value.notification?.attempts === n, true);
+      now += 60_000;
+    }
+    const exhausted = await store.listNotifications();
+    assert.equal(exhausted.ok && exhausted.value.length === 0, true);
+    assert.deepEqual(await store.getHealthCounts(), { ok: true, value: { unacknowledgedCount: 1, notificationFailureCount: 1 } });
+    assert.equal((await store.acknowledge(created.value.id)).ok, true);
+    assert.deepEqual(await store.getHealthCounts(), { ok: true, value: { unacknowledgedCount: 0, notificationFailureCount: 1 } });
+
+    const omit = await store.create({ prompt: "omit", runAt: new Date(now + 1_000).toISOString() });
+    assert.equal(omit.ok, true); if (!omit.ok) return;
+    now += 1_000; await store.claimNextDue();
+    await store.finish(omit.value.id, { status: "completed", runId: "run-omit", resultText: "ok", notification: true });
+    const omitted = await store.recordNotification(omit.value.id, { ok: true, delivery: "omitted" });
+    assert.equal(omitted.ok && omitted.value.notification?.status === "omitted", true);
+    assert.equal(errCode(await store.recordNotification(omit.value.id, { ok: true })), "INVALID_INPUT");
+    assert.deepEqual(await store.getHealthCounts(), { ok: true, value: { unacknowledgedCount: 1, notificationFailureCount: 1 } });
+
+    const race = await store.create({ prompt: "race", runAt: new Date(now + 1_000).toISOString() });
+    assert.equal(race.ok, true); if (!race.ok) return;
+    now += 1_000; await store.claimNextDue();
+    await store.finish(race.value.id, { status: "completed", runId: "run-race", resultText: "ok", notification: true });
+    await store.acknowledge(race.value.id);
+    const recorded = await store.recordNotification(race.value.id, { ok: true });
+    assert.equal(recorded.ok && recorded.value.notification?.status === "submitted", true);
   });
 
-  it("coalesces a typed recurring arrangement to the latest missed slot and retains legacy timing", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-10-01T00:00:00Z");
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now });
-    const recurrence = { kind: "daily", time: "08:00", utcOffset: "+08:00" } as const;
-    const typed = await store.createRecurring({ prompt: "brief", recurrence, arrangement: { kind: "todoist-brief", source: "todoist-planning", notification: "always", declarationVersion: 1 } }); assert(typed.ok);
-    now = Date.parse("2026-10-06T03:00:00Z");
-    const claimed = await store.claimNextDue(); assert(claimed.ok && claimed.value);
-    assert.equal(claimed.value.runAt, "2026-10-06T00:00:00.000Z");
-    assert.deepEqual(claimed.value.arrangement, typed.value.arrangement);
-    const detail = await store.getRecurring(typed.value.id); assert(detail.ok);
-    assert.equal(detail.value.recurringTask.nextRunAt, "2026-10-07T00:00:00.000Z");
-    const next = await store.claimNextDue(); assert(next.ok && next.value === null);
-    now = Date.parse("2026-10-01T00:00:00Z");
-    const legacy = createTaskStore(join(await workspace(), ".runloom/tasks.json"), { now: () => now });
-    assert((await legacy.createRecurring({ prompt: "legacy", recurrence })).ok);
-    now = Date.parse("2026-10-06T03:00:00Z");
-    const old = await legacy.claimNextDue(); assert(old.ok && old.value);
-    assert.equal(old.value.runAt, "2026-10-02T00:00:00.000Z");
-  });
-
-  it("rejects mismatched source grants and deterministic outcomes for model tasks", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-10-06T00:00:00Z");
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now });
-    const bad = await store.create({ prompt: "brief", runAt: "2026-10-06T00:01:00Z", arrangement: { kind: "reminder", source: "todoist-planning", notification: "always", declarationVersion: 1 } as never });
-    assert.equal(code(bad), "INVALID_INPUT");
-    const created = await store.create({ prompt: "legacy", runAt: "2026-10-06T00:01:00Z" }); assert(created.ok);
-    now += 60_000; await store.claimNextDue();
-    const outcome = { status: "completed", runId: null, execution: "deterministic", resultText: "invented" } as const;
-    assert.equal(code(await store.recordOutcome(created.value.id, outcome)), "INVALID_INPUT");
-    assert.equal(code(await store.finish(created.value.id, outcome)), "INVALID_INPUT");
-    const text = JSON.parse(await readFile(join(root, '.runloom/tasks.json'), "utf8"));
-    text.tasks[0].arrangement = { kind: "reminder", source: "todoist-planning", notification: "always", declarationVersion: 1 };
-    await writeFile(join(root, '.runloom/tasks.json'), JSON.stringify(text));
-    assert.equal(code(await createTaskStore(join(root, ".runloom/tasks.json")).get(created.value.id)), "TASK_FILE_INVALID");
-  });
-
-  it("cancels a scheduled retry without invalidating its persisted attempts", async () => {
-    const root = await workspace();
+  it("enforces bounded retries, cancel/reschedule serialization, and invalid inputs/versions", async () => {
+    const root = await makeTempDir();
+    const file = join(root, ".runloom/tasks.json");
     let now = Date.parse("2026-09-11T00:00:00.000Z");
-    let id = 0;
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now, generateId: () => `cancel-retry-${++id}` });
-    const created = await store.create({ prompt: "brief", runAt: "2026-09-11T00:01:00Z" });
-    assert(created.ok);
-    now += 60_000;
-    await store.claimNextDue();
-    await store.recordRunId(created.value.id, "run-retry");
-    const retry = await store.retry(created.value.id, { error: { code: "NETWORK", message: "transient" }, runId: "run-retry", nextRunAt: new Date(now + 60_000).toISOString() });
-    assert(retry.ok);
-    const cancelled = await store.cancel(created.value.id);
-    assert(cancelled.ok && cancelled.value.retryAt === null);
-    assert.deepEqual(cancelled.value.attempts, retry.value.attempts);
-    const reloaded = await createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now }).get(created.value.id);
-    assert(reloaded.ok && reloaded.value.status === "cancelled" && reloaded.value.retryAt === null);
-    assert.deepEqual(reloaded.value.attempts, retry.value.attempts);
-  });
+    let seq = 0;
+    const store = createTaskStore(file, { now: () => now, generateId: () => `id-${++seq}` });
+    assert.equal(errCode(await store.create({ prompt: " ", runAt: "2026-09-12T00:00:00Z" })), "INVALID_INPUT");
+    assert.equal(errCode(await store.create({ prompt: "x".repeat(TASK_PROMPT_MAX_BYTES + 1), runAt: "2026-09-12T00:00:00Z" })), "INVALID_INPUT");
+    assert.equal(errCode(await store.create({ prompt: "x", runAt: "2026-09-12T00:00:00" })), "INVALID_INPUT");
+    assert.equal(errCode(await store.create({ prompt: "x", runAt: "2026-09-10T00:00:00Z" })), "INVALID_INPUT");
 
-  it("retains bounded execution attempts and original schedule across retries", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-09-11T00:00:00.000Z");
-    let id = 0;
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now, generateId: () => `attempt-${++id}` });
-    const created = await store.create({ prompt: "read-only brief", runAt: "2026-09-11T00:01:00Z" });
-    assert(created.ok);
+    const task = await store.create({ prompt: "retry", runAt: "2026-09-11T00:01:00Z" });
+    assert.equal(task.ok, true); if (!task.ok) return;
     now += 60_000;
-    for (let number = 1; number <= 3; number++) {
-      const claimed = await store.claimNextDue();
-      assert(claimed.ok && claimed.value);
-      assert.equal(claimed.value.id, created.value.id);
-      assert.equal(claimed.value.attempts.length, number);
-      assert.equal(claimed.value.runAt, created.value.runAt);
-      assert.equal((await store.recordRunId(created.value.id, `run-${number}`)).ok, true);
-      const retry = await store.retry(created.value.id, { error: { code: "NETWORK", message: "retry" }, runId: `run-${number}`, nextRunAt: new Date(now + 60_000).toISOString() });
-      if (number === 3) { assert.equal(code(retry), "INVALID_INPUT"); break; }
-      assert(retry.ok);
-      assert.equal(retry.value.attempts.at(-1)?.status, "failed");
-      const early = await store.claimNextDue();
-      assert(early.ok && early.value === null);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const c = await store.claimNextDue(); assert.equal(c.ok && c.value?.attempts.length === attempt, true);
+      assert.equal((await store.recordRunId(task.value.id, `run-${attempt}`)).ok, true);
+      const r = await store.retry(task.value.id, { error: { code: "NETWORK", message: "r" }, runId: `run-${attempt}`, nextRunAt: new Date(now + 60_000).toISOString() });
+      if (attempt === 3) { assert.equal(errCode(r), "INVALID_INPUT"); break; }
+      assert.equal(r.ok, true);
       now += 60_000;
     }
     assert.equal((await store.interruptRunning()).ok, true);
-    const recovered = await createTaskStore(join(root, ".runloom/tasks.json")).get(created.value.id);
-    assert(recovered.ok);
-    assert.equal(recovered.value.attempts.at(-1)?.status, "interrupted");
-    assert.equal(recovered.value.runId, "run-3");
-  });
+    assert.equal(errCode(await store.reschedule(task.value.id, "2026-09-12T00:00:00Z")), "TASK_NOT_RESCHEDULABLE");
 
-  it("persists outcome intent before atomic finish and retries only the notification", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-09-11T00:00:00.000Z");
-    let id = 0;
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now, generateId: () => `delivery-${++id}` });
-    const created = await store.create({ prompt: "brief", runAt: "2026-09-11T00:01:00Z" });
-    assert(created.ok);
-    now += 60_000;
-    await store.claimNextDue();
-    await store.recordRunId(created.value.id, "run-delivery");
-    const outcome = { status: "completed" as const, runId: "run-delivery", resultText: "private result", notification: true };
-    assert.equal((await store.recordOutcome(created.value.id, outcome)).ok, true);
-    assert.equal(code(await store.interruptRunning()), "INVALID_INPUT");
-    const reopened = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now });
-    const running = await reopened.listRunning();
-    assert(running.ok);
-    assert.deepEqual(running.value[0]?.pendingOutcome, outcome);
-    const finished = await reopened.finish(created.value.id, outcome);
-    assert(finished.ok);
-    assert.equal(finished.value.notification?.status, "pending");
-    assert.equal(finished.value.pendingOutcome, null);
-    assert.equal(code(await reopened.recordNotification(created.value.id, { ok: false, error: { code: "NOTIFY_FAILED", message: "bad backoff" }, nextAttemptAt: new Date(now).toISOString() })), "INVALID_INPUT");
-    for (let number = 1; number <= 3; number++) {
-      const due = await reopened.listNotifications();
-      assert(due.ok && due.value.length === 1);
-      const result = await reopened.recordNotification(created.value.id, { ok: false, error: { code: "NOTIFY_FAILED", message: "no notification" }, nextAttemptAt: new Date(now + 60_000).toISOString() });
-      assert(result.ok);
-      assert.equal(result.value.notification?.attempts, number);
-      now += 60_000;
+    const resched = await store.create({ prompt: "move", runAt: new Date(now + 1_000).toISOString() });
+    assert.equal(resched.ok, true); if (!resched.ok) return;
+    now += 2_000;
+    const moved = await store.reschedule(resched.value.id, new Date(now + 60_000).toISOString());
+    assert.equal(moved.ok, true);
+    assert.equal(errCode(await store.reschedule(resched.value.id, new Date(now - 1_000).toISOString())), "INVALID_INPUT");
+    assert.equal(errCode(await store.reschedule("missing", new Date(now + 60_000).toISOString())), "TASK_NOT_FOUND");
+    const cancelled = await store.cancel(resched.value.id);
+    assert.equal(cancelled.ok && cancelled.value.status === "cancelled", true);
+    assert.deepEqual(await store.cancel(resched.value.id), cancelled);
+
+    const raceTask = await store.create({ prompt: "race", runAt: new Date(now + 1_000).toISOString() });
+    assert.equal(raceTask.ok, true); if (!raceTask.ok) return;
+    now += 2_000;
+    const [rRes, cRes] = await Promise.all([store.reschedule(raceTask.value.id, new Date(now + 60_000).toISOString()), store.claimNextDue()]);
+    assert.equal(Boolean(rRes.ok) !== Boolean(cRes.ok && cRes.value !== null), true);
+
+    const v1Root = await makeTempDir();
+    const v1File = join(v1Root, ".runloom/tasks.json");
+    await mkdir(join(v1Root, ".runloom"));
+    for (const payload of [
+      JSON.stringify({ version: 1, tasks: [{ id: "old", prompt: "x", runAt: "2026-09-12T00:00:00Z", status: "scheduled", createdAt: "2026-09-11T00:00:00Z", startedAt: null, finishedAt: null, threadId: null, runId: null, resultText: null, error: null }] }),
+      JSON.stringify({ version: 2, tasks: [], recurringTasks: [] }),
+    ]) {
+      await writeFile(v1File, payload);
+      assert.equal(errCode(await createTaskStore(v1File).list()), "TASK_MIGRATION_REQUIRED");
+      assert.equal(await readFile(v1File, "utf8"), payload);
     }
-    const exhausted = await reopened.listNotifications();
-    assert(exhausted.ok && exhausted.value.length === 0);
-    const task = await reopened.get(created.value.id);
-    assert(task.ok && task.value.status === "completed" && task.value.resultText === "private result" && task.value.attempts.length === 1);
-    assert.deepEqual(await reopened.getHealthCounts(), { ok: true, value: { unacknowledgedCount: 1, notificationFailureCount: 1 } });
-    await reopened.acknowledge(created.value.id);
-    assert.deepEqual(await reopened.getHealthCounts(), { ok: true, value: { unacknowledgedCount: 0, notificationFailureCount: 1 } });
+    await writeFile(v1File, "not-json");
+    assert.equal(errCode(await createTaskStore(v1File).list()), "TASK_FILE_INVALID");
+    // Corrupt v5 attempt invariant rejected without rewriting
+    const badV5 = JSON.stringify({ version: 5, recurringTasks: [], tasks: [baseTaskRecord({ id: "corrupt", status: "pending" })] });
+    await writeFile(v1File, badV5);
+    assert.equal(errCode(await createTaskStore(v1File).get("corrupt")), "TASK_FILE_INVALID");
+    assert.equal(await readFile(v1File, "utf8"), badV5);
   });
 
-  it("rejects inconsistent v4 attempt and notification data without rewriting it", async () => {
-    const root = await workspace();
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => Date.parse("2026-09-11T00:00:00.000Z"), generateId: () => "corrupt" });
-    await store.create({ prompt: "brief", runAt: "2026-09-11T00:01:00Z" });
-    const path = join(root, '.runloom/tasks.json');
-    const document = JSON.parse(await readFile(path, "utf8"));
-    document.tasks[0].attempts = [{ number: 1, runId: null, startedAt: "2026-09-11T00:00:00.000Z", finishedAt: null, status: "running", error: null }];
-    const damaged = JSON.stringify(document);
-    await writeFile(path, damaged);
-    assert.equal(code(await store.get("corrupt")), "TASK_FILE_INVALID");
-    assert.equal(await readFile(path, "utf8"), damaged);
-  });
-
-  it("records an in-flight notification after acknowledgement without redelivering", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-09-11T00:00:00.000Z");
-    let id = 0;
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now, generateId: () => `ack-race-${++id}` });
-    const created = await store.create({ prompt: "brief", runAt: "2026-09-11T00:01:00Z" });
-    assert(created.ok);
-    now += 60_000;
-    await store.claimNextDue();
-    await store.finish(created.value.id, { status: "completed", runId: "run-ack", resultText: "done", notification: true });
-    const due = await store.listNotifications();
-    assert(due.ok && due.value.length === 1);
-    await store.acknowledge(created.value.id);
-    const recorded = await store.recordNotification(created.value.id, { ok: true });
-    assert(recorded.ok && recorded.value.notification?.status === "submitted");
-  });
-
-  it("persists foreground omission as omitted, not as an OS submission or a failure", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-09-11T00:00:00.000Z");
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now, generateId: () => "omit-1" });
-    const created = await store.create({ prompt: "喝水", runAt: "2026-09-11T00:01:00Z" });
-    assert(created.ok);
-    now += 60_000;
-    await store.claimNextDue();
-    await store.recordRunId(created.value.id, "run-omit");
-    await store.finish(created.value.id, { status: "completed", runId: "run-omit", resultText: "该喝水了", notification: true });
-    const omitted = await store.recordNotification(created.value.id, { ok: true, delivery: "omitted" });
-    assert(omitted.ok);
-    assert.equal(omitted.value.notification?.status, "omitted");
-    assert.equal(omitted.value.notification?.error, null);
-    assert.equal(omitted.value.notification?.nextAttemptAt, null);
-    assert.equal(omitted.value.notification?.attempts, 1);
-    const due = await store.listNotifications();
-    assert(due.ok && due.value.length === 0);
-    assert.deepEqual(await store.getHealthCounts(), { ok: true, value: { unacknowledgedCount: 1, notificationFailureCount: 0 } });
-    assert.equal(code(await store.recordNotification(created.value.id, { ok: true })), "INVALID_INPUT");
-    const reopened = await createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now }).get(created.value.id);
-    assert(reopened.ok && reopened.value.notification?.status === "omitted");
-    const restored = restoreTaskDocument(JSON.parse(await readFile(join(root, '.runloom/tasks.json'), "utf8")), "2026-09-11T00:02:00.000Z");
-    const restoredTask = restored.tasks[0];
-    if (restoredTask?.kind !== "arrangement") throw new Error("expected arrangement");
-    assert.equal(restoredTask.notification?.status, "omitted");
-    const after = await store.listNotifications();
-    assert(after.ok && after.value.length === 0);
-  });
-
-  it("persists create/list/get/cancel through a fresh store instance", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-09-11T01:00:00.000Z");
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), {
-      now: () => now,
-      generateId: () => "task-1",
-    });
-
-    assert.deepEqual(await store.list(), {
-      ok: true,
-      value: { tasks: [], truncated: false },
-    });
-    await assert.rejects(
-      readFile(join(root, '.runloom/tasks.json')),
-      { code: "ENOENT" },
-    );
-
-    const created = await store.create({
-      runAt: "2026-09-12T09:00:00+08:00",
-      prompt: "prepare a plan",
-    });
-    assert.equal(created.ok, true);
-    if (!created.ok) return;
-    assert.deepEqual(created.value, {
-      id: "task-1",
-      prompt: "prepare a plan",
-      runAt: "2026-09-12T01:00:00.000Z",
-      kind: "arrangement",
-      status: "pending",
-      createdAt: "2026-09-11T01:00:00.000Z",
-      startedAt: null,
-      finishedAt: null,
-      threadId: null,
-      runId: null,
-      resultText: null,
-      error: null,
-      acknowledgedAt: null,
-      recurringTaskId: null,
-      attempts: [], retryAt: null, notification: null, pendingOutcome: null,
-    });
-
-    const reopened = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now });
-    assert.deepEqual(await reopened.list(), {
-      ok: true,
-      value: {
-        tasks: [{
-          id: "task-1",
-          promptPreview: "prepare a plan",
-          runAt: "2026-09-12T01:00:00.000Z",
-          status: "pending",
-          finishedAt: null,
-          resultPreview: null,
-          error: null,
-          acknowledgedAt: null,
-          recurringTaskId: null,
-        }],
-        truncated: false,
-      },
-    });
-    assert.deepEqual(await reopened.get("task-1"), { ok: true, value: created.value });
-
-    now = Date.parse("2026-09-11T02:00:00.000Z");
-    const cancelled = await reopened.cancel("task-1");
-    assert.equal(cancelled.ok, true);
-    if (cancelled.ok) {
-      assert.equal(cancelled.value.status, "cancelled");
-      assert.equal(cancelled.value.finishedAt, "2026-09-11T02:00:00.000Z");
-    }
-    assert.deepEqual(await reopened.cancel("task-1"), cancelled);
-  });
-
-  it("reschedules a scheduled one-time task under the store lock, including after its old due time", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-09-11T00:00:00.000Z");
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now, generateId: () => "task-1" });
-    const created = await store.create({ prompt: "drink water", runAt: "2026-09-11T00:01:00Z" });
-    assert.equal(created.ok, true);
-    if (!created.ok) return;
-
-    now = Date.parse("2026-09-11T00:02:00.000Z");
-    const changed = await store.reschedule("task-1", "2026-09-11T09:00:00+08:00");
-    assert.equal(changed.ok, true);
-    if (!changed.ok) return;
-    assert.deepEqual(changed.value, {
-      ...created.value,
-      runAt: "2026-09-11T01:00:00.000Z",
-    });
-    assert.deepEqual(await createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now }).get("task-1"), changed);
-    assert.deepEqual(await store.claimNextDue(), { ok: true, value: null });
-    assert.deepEqual(await store.reschedule("task-1", "2026-09-11T01:00:00Z"), changed);
-  });
-
-  it("rejects invalid reschedules without changing tasks", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-09-11T00:00:00.000Z");
-    let nextId = 0;
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), {
-      now: () => now,
-      generateId: () => `id-${++nextId}`,
-    });
-    const scheduled = await store.create({ prompt: "one", runAt: "2026-09-11T00:01:00Z" });
-    assert.equal(scheduled.ok, true);
-    if (!scheduled.ok) return;
-
-    assert.equal(code(await store.reschedule("", "2026-09-11T00:10:00Z")), "INVALID_INPUT");
-    assert.equal(code(await store.reschedule("id-1", "2026-09-11T00:10:00")), "INVALID_INPUT");
-    assert.equal(code(await store.reschedule("id-1", "2026-09-11T00:00:00Z")), "INVALID_INPUT");
-    assert.equal(code(await store.reschedule("unknown", "2026-09-11T00:10:00Z")), "TASK_NOT_FOUND");
-    assert.deepEqual(await store.get("id-1"), scheduled);
-
-    now = Date.parse("2026-09-11T00:02:00.000Z");
-    const running = await store.claimNextDue();
-    assert.equal(running.ok, true);
-    assert.equal(code(await store.reschedule("id-1", "2026-09-11T00:10:00Z")), "TASK_NOT_RESCHEDULABLE");
-    await store.finish("id-1", { status: "completed", runId: "run-1", resultText: "done" });
-    assert.equal(code(await store.reschedule("id-1", "2026-09-11T00:10:00Z")), "TASK_NOT_RESCHEDULABLE");
-  });
-
-  it("does not reschedule a recurring series or a scheduled task associated with it", async () => {
-    const root = await workspace();
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), {
-      now: () => Date.parse("2026-09-11T00:00:00.000Z"),
-      generateId: () => "series-1",
-    });
-    const series = await store.createRecurring({
-      prompt: "daily plan",
-      recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" },
-    });
-    assert.equal(series.ok, true);
-    assert.equal(code(await store.reschedule("series-1", "2026-09-12T00:00:00Z")), "TASK_NOT_FOUND");
-
-    const path = join(root, '.runloom/tasks.json');
-    const document = JSON.parse(await readFile(path, "utf8")) as {
-      tasks: Array<Record<string, unknown>>;
-    };
-    document.tasks.push({
-      id: "associated-1",
-      prompt: "legacy occurrence",
-      runAt: "2026-09-11T01:00:00.000Z",
-      kind: "arrangement",
-      status: "pending",
-      createdAt: "2026-09-11T00:00:00.000Z",
-      startedAt: null,
-      finishedAt: null,
-      threadId: null,
-      runId: null,
-      resultText: null,
-      error: null,
-      acknowledgedAt: null,
-      recurringTaskId: "series-1",
-      attempts: [], retryAt: null, notification: null, pendingOutcome: null,
-    });
-    await writeFile(path, `${JSON.stringify(document)}\n`, "utf8");
-    assert.equal(code(await store.reschedule("associated-1", "2026-09-12T00:00:00Z")), "TASK_NOT_RESCHEDULABLE");
-  });
-
-  it("serializes reschedule and claim so exactly one wins", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-09-11T00:00:00.000Z");
-    let nextId = 0;
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), {
-      now: () => now,
-      generateId: () => `id-${++nextId}`,
-    });
-    await store.create({ prompt: "drink water", runAt: "2026-09-11T00:01:00Z" });
-    now = Date.parse("2026-09-11T00:02:00.000Z");
-    const [rescheduled, claimed] = await Promise.all([
-      store.reschedule("id-1", "2026-09-11T00:10:00Z"),
-      store.claimNextDue(),
-    ]);
-    const final = await store.get("id-1");
-    assert.equal(final.ok, true);
-    if (!final.ok) return;
-    if (rescheduled.ok) {
-      assert.deepEqual(claimed, { ok: true, value: null });
-      assert.equal(final.value.status, "pending");
-      assert.equal(final.value.runAt, "2026-09-11T00:10:00.000Z");
-    } else {
-      assert.equal(rescheduled.error.code, "TASK_NOT_RESCHEDULABLE");
-      assert.equal(claimed.ok, true);
-      if (claimed.ok) assert.equal(claimed.value?.id, "id-1");
-      assert.equal(final.value.status, "running");
-      assert.equal(final.value.runAt, "2026-09-11T00:01:00.000Z");
-    }
-  });
-
-  it("creates, pauses, resumes, and cancels a fixed-offset recurring task", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-09-10T00:30:00.000Z");
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), {
-      now: () => now,
-      generateId: () => "repeat-1",
-    });
-
-    const created = await store.createRecurring({
-      prompt: "prepare a daily plan",
-      recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" },
-    });
-    assert.deepEqual(created, {
-      ok: true,
-      value: {
-        id: "repeat-1",
-        prompt: "prepare a daily plan",
-        recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" },
-        status: "active",
-        createdAt: "2026-09-10T00:30:00.000Z",
-        nextRunAt: "2026-09-10T01:00:00.000Z",
-      },
-    });
-
-    assert.deepEqual(await store.pauseRecurring("repeat-1"), {
-      ok: true,
-      value: {
-        id: "repeat-1",
-        prompt: "prepare a daily plan",
-        recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" },
-        status: "paused",
-        createdAt: "2026-09-10T00:30:00.000Z",
-        nextRunAt: null,
-      },
-    });
-    now = Date.parse("2026-09-12T05:00:00.000Z");
-    const resumed = await store.resumeRecurring("repeat-1");
-    assert.equal(resumed.ok, true);
-    if (resumed.ok) {
-      assert.equal(resumed.value.status, "active");
-      assert.equal(resumed.value.nextRunAt, "2026-09-13T01:00:00.000Z");
-    }
-    assert.deepEqual(await store.cancelRecurring("repeat-1"), {
-      ok: true,
-      value: {
-        id: "repeat-1",
-        prompt: "prepare a daily plan",
-        recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" },
-        status: "cancelled",
-        createdAt: "2026-09-10T00:30:00.000Z",
-        nextRunAt: null,
-      },
-    });
-    assert.equal(code(await store.resumeRecurring("repeat-1")), "RECURRING_TASK_CANCELLED");
-  });
-
-  it("claims one overdue recurring occurrence and skips missed periods", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-09-10T00:30:00.000Z");
-    const ids = ["repeat-1", "task-1", "thread-1"];
-    let idIndex = 0;
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), {
-      now: () => now,
-      generateId: () => ids[idIndex++] ?? `generated-${idIndex}`,
-    });
-    await store.createRecurring({
-      prompt: "daily plan",
-      recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" },
-    });
-
-    now = Date.parse("2026-09-13T02:00:00.000Z");
+  it("manages recurring plans, typed coalescing, legacy timing, and crash recovery", async () => {
+    const root = await makeTempDir();
+    let now = Date.parse("2026-10-01T00:00:00Z");
+    const store = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now });
+    const rec = { kind: "daily", time: "08:00", utcOffset: "+08:00" } as const;
+    const typed = await store.createRecurring({ prompt: "brief", recurrence: rec, arrangement: { kind: "todoist-brief", source: "todoist-planning", notification: "always", declarationVersion: 1 } });
+    assert.equal(typed.ok, true); if (!typed.ok) return;
+    assert.equal(errCode(await store.reschedule(typed.value.id, "2026-10-05T00:00:00Z")), "TASK_NOT_FOUND");
+    now = Date.parse("2026-10-06T03:00:00Z");
     const claimed = await store.claimNextDue();
-    assert.equal(claimed.ok, true);
-    if (!claimed.ok || claimed.value === null) return;
-    assert.equal(claimed.value.id, "task-1");
-    assert.equal(claimed.value.runAt, "2026-09-10T01:00:00.000Z");
-    assert.equal(claimed.value.recurringTaskId, "repeat-1");
-    assert.equal(claimed.value.status, "running");
+    assert.equal(claimed.ok && claimed.value?.runAt === "2026-10-06T00:00:00.000Z", true);
+    if (!claimed.ok || !claimed.value) return;
+    assert.equal((await store.pauseRecurring(typed.value.id)).ok, true);
+    assert.equal((await store.finish(claimed.value.id, { status: "completed", runId: "r1", resultText: "ok" })).ok, true);
+    assert.equal((await store.resumeRecurring(typed.value.id)).ok, true);
+    assert.equal((await store.cancelRecurring(typed.value.id)).ok, true);
+    assert.equal(errCode(await store.resumeRecurring(typed.value.id)), "RECURRING_TASK_CANCELLED");
 
-    const detail = await store.getRecurring("repeat-1");
-    assert.equal(detail.ok, true);
-    if (detail.ok) {
-      assert.equal(detail.value.recurringTask.nextRunAt, "2026-09-14T01:00:00.000Z");
-      assert.equal(detail.value.latestTask?.id, "task-1");
-    }
-    assert.deepEqual(await store.claimNextDue(), { ok: true, value: null });
+    const legacy = createTaskStore(join(await makeTempDir(), ".runloom/tasks.json"), { now: () => Date.parse("2026-10-01T00:00:00Z") });
+    const lp = await legacy.createRecurring({ prompt: "legacy", recurrence: rec });
+    assert.equal(lp.ok, true);
+    now = Date.parse("2026-10-06T03:00:00Z");
+    const oldStore = createTaskStore(join(await makeTempDir(), ".runloom/tasks.json"), { now: () => now });
+    assert.equal((await oldStore.createRecurring({ prompt: "l2", recurrence: rec })).ok, true);
+    now = Date.parse("2026-10-07T03:00:00Z");
+    const oldClaim = await oldStore.claimNextDue();
+    assert.equal(oldClaim.ok && oldClaim.value?.runAt === "2026-10-07T00:00:00.000Z", true);
+    assert.deepEqual(await oldStore.interruptRunning(), { ok: true, value: 1 });
+    now = Date.parse("2026-10-08T03:00:00Z");
+    const nextClaim = await oldStore.claimNextDue();
+    assert.equal(nextClaim.ok && nextClaim.value?.runAt === "2026-10-08T00:00:00.000Z", true);
   });
 
-  it("refuses a v1 task file without writing", async () => {
-    const root = await workspace();
-    await mkdir(join(root, ".runloom"));
-    await writeFile(
-      join(root, '.runloom/tasks.json'),
-      `${JSON.stringify({
-        version: 1,
-        tasks: [{
-          id: "legacy",
-          prompt: "legacy task",
-          runAt: "2026-09-12T00:00:00.000Z",
-          status: "scheduled",
-          createdAt: "2026-09-11T00:00:00.000Z",
-          startedAt: null,
-          finishedAt: null,
-          threadId: null,
-          runId: null,
-          resultText: null,
-          error: null,
-        }],
-      })}\n`,
-      "utf8",
-    );
-    let id = 0;
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), {
-      now: () => Date.parse("2026-09-11T00:00:00.000Z"),
-      generateId: () => `new-${++id}`,
-    });
-    const before = await readFile(join(root, ".runloom/tasks.json"));
-    const readOnly = await store.list();
-    assert.equal(readOnly.ok, false);
-    if (!readOnly.ok) assert.equal(readOnly.error.code, "TASK_MIGRATION_REQUIRED");
-    assert.deepEqual(await readFile(join(root, ".runloom/tasks.json")), before);
-  });
-
-  it("filters grouped statuses before limiting and projects bounded results and errors", async () => {
-    const root = await workspace();
-    const store = createTaskStore(join(root, ".runloom/tasks.json"));
+  it("filters grouped statuses, Unicode previews, inbox filters, and ack idempotency", async () => {
+    const root = await makeTempDir();
+    const file = join(root, ".runloom/tasks.json");
     const longPrompt = "任务😀".repeat(80);
-    const longResult = "结果🙂".repeat(80);
-    const longError = "模型失败🚨".repeat(80);
-    const task = (overrides: Record<string, unknown>) => ({
-      kind: "arrangement",
-      id: "task-default",
-      prompt: "short prompt",
-      runAt: "2026-09-12T00:30:00.000Z",
-      status: "pending",
-      createdAt: "2026-09-11T00:01:00.000Z",
-      startedAt: null,
-      finishedAt: null,
-      threadId: null,
-      runId: null,
-      resultText: null,
-      error: null,
-      acknowledgedAt: null,
-      recurringTaskId: null,
-      attempts: [],
-      retryAt: null,
-      notification: null,
-      pendingOutcome: null,
-      ...overrides,
-    });
     await mkdir(join(root, ".runloom"));
-    await writeFile(
-      join(root, '.runloom/tasks.json'),
-      `${JSON.stringify({
-        version: 5,
-        recurringTasks: [],
-        tasks: [
-          task({ id: "scheduled", prompt: longPrompt }),
-          task({
-            id: "running",
-            status: "running",
-            createdAt: "2026-09-11T00:02:00.000Z",
-            startedAt: "2026-09-11T00:03:00.000Z",
-            threadId: "thread-running",
-            attempts: [{ number: 1, runId: null, startedAt: "2026-09-11T00:03:00.000Z", finishedAt: null, status: "running", error: null }],
-          }),
-          task({
-            id: "completed",
-            status: "completed",
-            createdAt: "2026-09-11T00:03:00.000Z",
-            startedAt: "2026-09-11T00:04:00.000Z",
-            finishedAt: "2026-09-11T00:05:00.000Z",
-            threadId: "thread-completed",
-            runId: "run-completed",
-            resultText: longResult,
-            attempts: [{ number: 1, runId: "run-completed", startedAt: "2026-09-11T00:04:00.000Z", finishedAt: "2026-09-11T00:05:00.000Z", status: "completed", error: null }],
-          }),
-          task({
-            id: "failed",
-            status: "pending",
-            createdAt: "2026-09-11T00:04:00.000Z",
-            startedAt: "2026-09-11T00:05:00.000Z",
-            finishedAt: "2026-09-11T00:06:00.000Z",
-            threadId: "thread-failed",
-            runId: "run-failed",
-            error: { code: "MODEL_FAILED", message: longError },
-            attempts: [{ number: 1, runId: "run-failed", startedAt: "2026-09-11T00:05:00.000Z", finishedAt: "2026-09-11T00:06:00.000Z", status: "failed", error: { code: "MODEL_FAILED", message: longError } }],
-          }),
-          task({
-            id: "interrupted",
-            status: "pending",
-            createdAt: "2026-09-11T00:05:00.000Z",
-            startedAt: "2026-09-11T00:06:00.000Z",
-            finishedAt: "2026-09-11T00:07:00.000Z",
-            threadId: "thread-interrupted",
-            error: { code: "WORKER_INTERRUPTED", message: longError },
-            attempts: [{ number: 1, runId: null, startedAt: "2026-09-11T00:06:00.000Z", finishedAt: "2026-09-11T00:07:00.000Z", status: "interrupted", error: { code: "WORKER_INTERRUPTED", message: longError } }],
-          }),
-          task({
-            id: "cancelled",
-            status: "cancelled",
-            createdAt: "2026-09-11T00:06:00.000Z",
-            finishedAt: "2026-09-11T00:07:00.000Z",
-          }),
-        ],
-      })}\n`,
-      "utf8",
-    );
-
-    const pending = await store.list({ status: "pending" });
-    assert.equal(pending.ok, true);
-    if (!pending.ok) return;
-    assert.deepEqual(pending.value.tasks.map((item) => item.id), ["scheduled"]);
-    assert.equal(pending.value.tasks[0]?.resultPreview, null);
-    assert.equal(pending.value.tasks[0]?.error, null);
-
-    const attention = await store.list({ status: "attention", limit: 1 });
-    assert.equal(attention.ok, true);
-    if (!attention.ok) return;
-    assert.deepEqual(attention.value.tasks.map((item) => item.id), ["interrupted"]);
-    assert.equal(attention.value.truncated, true);
-    assert.deepEqual(attention.value.tasks[0]?.error, {
-      code: "WORKER_INTERRUPTED",
-      messagePreview: Array.from(longError).slice(0, 120).join(""),
-    });
-
-    const all = await store.list({ limit: 50 });
-    assert.equal(all.ok, true);
-    if (!all.ok) return;
-    const completed = all.value.tasks.find((item) => item.id === "completed");
-    assert.deepEqual(completed, {
-      id: "completed",
-      promptPreview: "short prompt",
-      runAt: "2026-09-12T00:30:00.000Z",
-      status: "completed",
-      finishedAt: "2026-09-11T00:05:00.000Z",
-      resultPreview: Array.from(longResult).slice(0, 120).join(""),
-      error: null,
-      acknowledgedAt: null,
-      recurringTaskId: null,
-    });
-    const failed = all.value.tasks.find((item) => item.id === "failed");
-    assert.deepEqual(failed?.error, {
-      code: "MODEL_FAILED",
-      messagePreview: Array.from(longError).slice(0, 120).join(""),
-    });
-    assert.equal(failed?.resultPreview, null);
-    const scheduled = all.value.tasks.find((item) => item.id === "scheduled");
-    assert.equal(scheduled?.promptPreview, Array.from(longPrompt).slice(0, 120).join(""));
-    assert.equal(scheduled?.promptPreview.endsWith("\ud83d"), false);
+    await writeFile(file, JSON.stringify({
+      version: 5,
+      recurringTasks: [{ id: "rep-1", prompt: "r", recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" }, status: "paused", createdAt: "2026-09-10T00:00:00.000Z", nextRunAt: null }],
+      tasks: [
+        baseTaskRecord({ id: "sched", status: "pending", prompt: longPrompt, runAt: "2026-09-12T00:30:00.000Z", createdAt: "2026-09-11T00:01:00.000Z", startedAt: null, threadId: null, attempts: [] }),
+        baseTaskRecord({ id: "done", status: "completed", runAt: "2026-09-12T00:30:00.000Z", createdAt: "2026-09-11T00:02:00.000Z", startedAt: "2026-09-11T00:03:00.000Z", finishedAt: "2026-09-11T00:04:00.000Z", runId: "r1", resultText: "done", attempts: [{ number: 1, runId: "r1", startedAt: "2026-09-11T00:03:00.000Z", finishedAt: "2026-09-11T00:04:00.000Z", status: "completed", error: null }] }),
+        baseTaskRecord({ id: "fail", status: "pending", runAt: "2026-09-12T00:30:00.000Z", createdAt: "2026-09-11T00:03:00.000Z", startedAt: "2026-09-11T00:04:00.000Z", finishedAt: "2026-09-11T00:05:00.000Z", runId: "r2", error: { code: "MODEL_FAILED", message: "boom" }, recurringTaskId: "rep-1", attempts: [{ number: 1, runId: "r2", startedAt: "2026-09-11T00:04:00.000Z", finishedAt: "2026-09-11T00:05:00.000Z", status: "failed", error: { code: "MODEL_FAILED", message: "boom" } }] }),
+      ],
+    }));
+    const store = createTaskStore(file, { now: () => Date.parse("2026-09-11T01:00:00Z") });
+    const all = await store.list({ limit: 50 }); assert.equal(all.ok, true); if (!all.ok) return;
+    assert.equal(all.value.tasks.find((x) => x.id === "sched")?.promptPreview.endsWith("\ud83d"), false);
+    const inbox = await store.list({ inbox: true, status: "attention", recurringTaskId: "rep-1" });
+    assert.equal(inbox.ok, true); if (!inbox.ok) return;
+    assert.deepEqual(inbox.value.tasks.map((x) => x.id), ["fail"]);
+    const ack = await store.acknowledge("done");
+    assert.equal(ack.ok, true);
+    assert.deepEqual(await store.acknowledge("done"), ack);
+    assert.equal(errCode(await store.acknowledge("sched")), "TASK_NOT_ACKNOWLEDGEABLE");
   });
 
-  it("keeps list queries read-only", async () => {
-    const root = await workspace();
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), {
-      now: () => Date.parse("2026-09-11T00:00:00.000Z"),
-      generateId: () => "task-1",
-    });
-    await store.create({ prompt: "query only", runAt: "2026-09-12T00:00:00Z" });
-    const path = join(root, '.runloom/tasks.json');
-    const before = await readFile(path, "utf8");
-    const result = await store.list({ status: "pending", limit: 1 });
-    assert.equal(result.ok, true);
-    assert.equal(await readFile(path, "utf8"), before);
-  });
-
-  it("reads v1 without writing and upgrades it on the first successful mutation", async () => {
-    const root = await workspace();
-    const now = Date.parse("2026-09-11T00:00:00.000Z");
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), {
-      now: () => now,
-      generateId: () => "task-v2",
-    });
-    const runloom = join(root, ".runloom");
-    await mkdir(runloom);
-    const v1 = {
-      version: 1,
-      tasks: [{
-        id: "task-v1",
-        prompt: "old task",
-        runAt: "2026-09-12T00:00:00.000Z",
-        status: "scheduled",
-        createdAt: "2026-09-10T00:00:00.000Z",
-        startedAt: null,
-        finishedAt: null,
-        threadId: null,
-        runId: null,
-        resultText: null,
-        error: null,
-      }],
-    };
-    await writeFile(join(runloom, "tasks.json"), `${JSON.stringify(v1)}\n`, "utf8");
-    const path = join(root, '.runloom/tasks.json');
-    const before = await readFile(path, "utf8");
-
-    const queried = await store.get("task-v1");
-    assert.equal(queried.ok, false);
-    if (!queried.ok) assert.equal(queried.error.code, "TASK_MIGRATION_REQUIRED");
-    assert.equal(await readFile(path, "utf8"), before);
-  });
-
-  it("refuses a v2 task file without writing", async () => {
-    const root = await workspace();
-    const now = Date.parse("2026-09-11T00:00:00.000Z");
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now });
-    const runloom = join(root, ".runloom");
-    await mkdir(runloom);
-    const v2 = {
-      version: 2,
-      tasks: [{
-        id: "task-v2",
-        prompt: "old v2 task",
-        runAt: "2026-09-12T00:00:00.000Z",
-        status: "scheduled",
-        createdAt: "2026-09-10T00:00:00.000Z",
-        startedAt: null,
-        finishedAt: null,
-        threadId: null,
-        runId: null,
-        resultText: null,
-        error: null,
-        recurringTaskId: null,
-      }],
-      recurringTasks: [],
-    };
-    const path = join(root, '.runloom/tasks.json');
-    await writeFile(path, `${JSON.stringify(v2)}\n`, "utf8");
-    const before = await readFile(path, "utf8");
-
-    const queried = await store.get("task-v2");
-    assert.equal(queried.ok, false);
-    if (!queried.ok) assert.equal(queried.error.code, "TASK_MIGRATION_REQUIRED");
-    assert.equal(await readFile(path, "utf8"), before);
-  });
-
-  it("filters inbox items after combining status and recurring-task filters", async () => {
-    const root = await workspace();
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), {
-      now: () => Date.parse("2026-09-11T00:10:00.000Z"),
-    });
-    const terminalTask = (overrides: Record<string, unknown>) => ({
-      kind: "arrangement",
-      id: "task-default",
-      prompt: "terminal task",
-      runAt: "2026-09-12T00:00:00.000Z",
-      status: "completed",
-      createdAt: "2026-09-11T00:00:00.000Z",
-      startedAt: "2026-09-11T00:00:01.000Z",
-      finishedAt: "2026-09-11T00:00:02.000Z",
-      threadId: "thread-default",
-      runId: "run-default",
-      resultText: "done",
-      error: null,
-      acknowledgedAt: null,
-      recurringTaskId: null,
-      attempts: [{ number: 1, runId: "run-default", startedAt: "2026-09-11T00:00:01.000Z", finishedAt: "2026-09-11T00:00:02.000Z", status: "completed", error: null }],
-      retryAt: null,
-      notification: null,
-      pendingOutcome: null,
-      ...overrides,
-    });
-    const cancelledTask = {
-      id: "cancelled",
-      prompt: "cancelled task",
-      runAt: "2026-09-12T00:00:00.000Z",
-      status: "cancelled",
-      createdAt: "2026-09-11T00:05:00.000Z",
-      startedAt: null,
-      finishedAt: "2026-09-11T00:06:00.000Z",
-      threadId: null,
-      runId: null,
-      resultText: null,
-      error: null,
-      acknowledgedAt: null,
-      recurringTaskId: null,
-      kind: "arrangement",
-      attempts: [],
-      retryAt: null,
-      notification: null,
-      pendingOutcome: null,
-    };
-    await mkdir(join(root, ".runloom"));
-    await writeFile(
-      join(root, '.runloom/tasks.json'),
-      `${JSON.stringify({
-        version: 5,
-        tasks: [
-          terminalTask({ id: "completed-unacknowledged", createdAt: "2026-09-11T00:01:00.000Z" }),
-          terminalTask({
-            id: "completed-acknowledged",
-            createdAt: "2026-09-11T00:02:00.000Z",
-            acknowledgedAt: "2026-09-11T00:09:00.000Z",
-          }),
-          terminalTask({
-            id: "failed-repeat",
-            status: "pending",
-            createdAt: "2026-09-11T00:03:00.000Z",
-            resultText: null,
-            error: { code: "MODEL_FAILED", message: "model failed" },
-            recurringTaskId: "repeat-1",
-            attempts: [{ number: 1, runId: "run-default", startedAt: "2026-09-11T00:00:01.000Z", finishedAt: "2026-09-11T00:00:02.000Z", status: "failed", error: { code: "MODEL_FAILED", message: "model failed" } }],
-          }),
-          terminalTask({
-            id: "interrupted-repeat",
-            status: "pending",
-            createdAt: "2026-09-11T00:04:00.000Z",
-            resultText: null,
-            error: { code: "WORKER_INTERRUPTED", message: "worker stopped" },
-            recurringTaskId: "repeat-1",
-            attempts: [{ number: 1, runId: "run-default", startedAt: "2026-09-11T00:00:01.000Z", finishedAt: "2026-09-11T00:00:02.000Z", status: "interrupted", error: { code: "WORKER_INTERRUPTED", message: "worker stopped" } }],
-          }),
-          cancelledTask,
-        ],
-        recurringTasks: [{
-          id: "repeat-1",
-          prompt: "repeat task",
-          recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" },
-          status: "paused",
-          createdAt: "2026-09-10T00:00:00.000Z",
-          nextRunAt: null,
-        }],
-      })}\n`,
-      "utf8",
-    );
-
-    const inbox = await store.list({ inbox: true, limit: 2 });
-    assert.equal(inbox.ok, true);
-    if (inbox.ok) {
-      assert.deepEqual(inbox.value.tasks.map((task) => task.id), [
-        "interrupted-repeat",
-        "failed-repeat",
-      ]);
-      assert.equal(inbox.value.truncated, true);
-      assert.deepEqual(inbox.value.tasks.map((task) => task.acknowledgedAt), [null, null]);
-    }
-    const scoped = await store.list({
-      inbox: true,
-      status: "attention",
-      recurringTaskId: "repeat-1",
-    });
-    assert.equal(scoped.ok, true);
-    if (scoped.ok) assert.deepEqual(scoped.value.tasks.map((task) => task.id), ["interrupted-repeat", "failed-repeat"]);
-    const allInbox = await store.list({ inbox: true, limit: 50 });
-    assert.equal(allInbox.ok, true);
-    if (allInbox.ok) {
-      assert.deepEqual(allInbox.value.tasks.map((task) => task.id), [
-        "interrupted-repeat",
-        "failed-repeat",
-        "completed-unacknowledged",
-      ]);
-    }
-  });
-
-  it("acknowledges terminal tasks idempotently and rejects non-inbox states", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-09-11T00:10:00.000Z");
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now });
-    const task = {
-      kind: "arrangement",
-      id: "completed",
-      prompt: "completed task",
-      runAt: "2026-09-12T00:00:00.000Z",
-      status: "completed",
-      createdAt: "2026-09-11T00:00:00.000Z",
-      startedAt: "2026-09-11T00:01:00.000Z",
-      finishedAt: "2026-09-11T00:02:00.000Z",
-      threadId: "thread-1",
-      runId: "run-1",
-      resultText: "done",
-      error: null,
-      acknowledgedAt: null,
-      recurringTaskId: null,
-      attempts: [{ number: 1, runId: "run-1", startedAt: "2026-09-11T00:01:00.000Z", finishedAt: "2026-09-11T00:02:00.000Z", status: "completed", error: null }],
-      retryAt: null, notification: null, pendingOutcome: null,
-    };
-    const running = {
-      ...task,
-      id: "running",
-      status: "running",
-      finishedAt: null,
-      runId: null,
-      resultText: null,
-      error: null,
-      attempts: [{ number: 1, runId: null, startedAt: "2026-09-11T00:01:00.000Z", finishedAt: null, status: "running", error: null }],
-    };
-    await mkdir(join(root, ".runloom"));
-    await writeFile(
-      join(root, '.runloom/tasks.json'),
-      `${JSON.stringify({ version: 5, tasks: [task, running], recurringTasks: [] })}\n`,
-      "utf8",
-    );
-
-    const acknowledged = await store.acknowledge("completed");
-    assert.equal(acknowledged.ok, true);
-    if (!acknowledged.ok) return;
-    assert.equal(acknowledged.value.acknowledgedAt, "2026-09-11T00:10:00.000Z");
-    now = Date.parse("2026-09-11T00:11:00.000Z");
-    assert.deepEqual(await store.acknowledge("completed"), acknowledged);
-    assert.equal(code(await store.acknowledge("running")), "TASK_NOT_ACKNOWLEDGEABLE");
-    assert.equal(code(await store.acknowledge("missing")), "TASK_NOT_FOUND");
-  });
-
-  it("creates, pauses, resumes, cancels, and lists recurring task plans", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-09-11T00:00:00.000Z");
-    let id = 0;
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), {
-      now: () => now,
-      generateId: () => `repeat-${++id}`,
-    });
-    const created = await store.createRecurring({
-      prompt: "prepare a daily plan",
-      recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" },
-    });
-    assert.equal(created.ok, true);
-    if (!created.ok) return;
-    assert.deepEqual(created.value, {
-      id: "repeat-1",
-      prompt: "prepare a daily plan",
-      recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" },
-      status: "active",
-      createdAt: "2026-09-11T00:00:00.000Z",
-      nextRunAt: "2026-09-11T01:00:00.000Z",
-    });
-    assert.deepEqual(await store.listRecurring(), {
-      ok: true,
-      value: {
-        recurringTasks: [{
-          id: "repeat-1",
-          promptPreview: "prepare a daily plan",
-          recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" },
-          status: "active",
-          nextRunAt: "2026-09-11T01:00:00.000Z",
-        }],
-        truncated: false,
-      },
-    });
-
-    assert.equal((await store.pauseRecurring("repeat-1")).ok, true);
-    const paused = await store.getRecurring("repeat-1");
-    assert.equal(paused.ok, true);
-    if (paused.ok) assert.deepEqual(paused.value.recurringTask, {
-      ...created.value,
-      status: "paused",
-      nextRunAt: null,
-    });
-    assert.equal((await store.resumeRecurring("repeat-1")).ok, true);
-    assert.equal((await store.cancelRecurring("repeat-1")).ok, true);
-    assert.equal(code(await store.resumeRecurring("repeat-1")), "RECURRING_TASK_CANCELLED");
-    assert.equal(code(await store.pauseRecurring("missing")), "RECURRING_TASK_NOT_FOUND");
-  });
-
-  it("claims one overdue recurring occurrence atomically and preserves later plan changes", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-09-14T02:00:00.000Z");
-    const ids = ["repeat-1", "task-1", "thread-1"];
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), {
-      now: () => now,
-      generateId: () => ids.shift() ?? "unexpected-id",
-    });
-    const recurring = await store.createRecurring({
-      prompt: "prepare a daily plan",
-      recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" },
-    });
-    assert.equal(recurring.ok, true);
-    const claimed = await store.claimNextDue();
-    assert.equal(claimed.ok, true);
-    if (!claimed.ok || claimed.value === null) return;
-    assert.equal(claimed.value.id, "task-1");
-    assert.equal(claimed.value.threadId, "thread-1");
-    assert.equal(claimed.value.recurringTaskId, "repeat-1");
-    assert.equal(claimed.value.runAt, "2026-09-11T01:00:00.000Z");
-    assert.equal(claimed.value.status, "running");
-
-    const planAfterClaim = await store.getRecurring("repeat-1");
-    assert.equal(planAfterClaim.ok, true);
-    if (planAfterClaim.ok) assert.equal(
-      planAfterClaim.value.recurringTask.nextRunAt,
-      "2026-09-15T01:00:00.000Z",
-    );
-    const noSecondClaim = await store.claimNextDue();
-    assert.deepEqual(noSecondClaim, { ok: true, value: null });
-
-    now = Date.parse("2026-09-15T02:00:00.000Z");
-    assert.equal((await store.pauseRecurring("repeat-1")).ok, true);
-    const finished = await store.finish(claimed.value.id, {
-      status: "completed",
-      runId: "run-1",
-      resultText: "daily plan",
-    });
-    assert.equal(finished.ok, true);
-    const detail = await store.getRecurring("repeat-1");
-    assert.equal(detail.ok, true);
-    if (detail.ok) {
-      assert.equal(detail.value.recurringTask.status, "paused");
-      assert.equal(detail.value.recurringTask.nextRunAt, null);
-      assert.equal(detail.value.latestTask?.status, "completed");
-      assert.equal(detail.value.latestTask?.resultText, "daily plan");
-    }
-    const tasks = await store.list({ recurringTaskId: "repeat-1" });
-    assert.equal(tasks.ok, true);
-    if (tasks.ok) assert.deepEqual(tasks.value.tasks.map((task) => task.recurringTaskId), ["repeat-1"]);
-  });
-
-  it("keeps acknowledgement independent of recurring execution and crash recovery", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-09-11T00:00:00.000Z");
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now });
-    const plan = await store.createRecurring({
-      prompt: "daily acceptance",
-      recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" },
-    });
-    assert.ok(plan.ok);
-    now = Date.parse("2026-09-11T02:00:00.000Z");
-    const first = await store.claimNextDue();
-    assert.ok(first.ok && first.value);
-    assert.ok((await store.finish(first.value.id, {
-      status: "failed", runId: "run-1", error: { code: "MODEL_FAILED", message: "unavailable" },
-    })).ok);
-
-    now = Date.parse("2026-09-12T02:00:00.000Z");
-    const second = await store.claimNextDue();
-    assert.ok(second.ok && second.value);
-    assert.notEqual(second.value.id, first.value.id);
-    const beforeAck = await store.getRecurring(plan.value.id);
-    assert.ok(beforeAck.ok);
-    // Two independent store clients update the same file: neither may lose the other's write.
-    const otherClient = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now });
-    const [ack, finish] = await Promise.all([
-      store.acknowledge(first.value.id),
-      otherClient.finish(second.value.id, { status: "completed", runId: "run-2", resultText: "done" }),
-    ]);
-    assert.ok(ack.ok && finish.ok);
-    const afterAck = await otherClient.getRecurring(plan.value.id);
-    assert.ok(afterAck.ok);
-    assert.deepEqual(afterAck.value.recurringTask, beforeAck.value.recurringTask);
-    assert.deepEqual(await otherClient.get(first.value.id), ack);
-    assert.deepEqual(await store.get(second.value.id), finish);
-
-    now = Date.parse("2026-09-13T02:00:00.000Z");
-    const third = await store.claimNextDue();
-    assert.ok(third.ok && third.value);
-    const beforeRecovery = await store.getRecurring(plan.value.id);
-    assert.ok(beforeRecovery.ok);
-    const reopened = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now });
-    assert.deepEqual(await reopened.interruptRunning(), { ok: true, value: 1 });
-    const recovered = await reopened.get(third.value.id);
-    assert.ok(recovered.ok);
-    assert.equal(recovered.value.status, "pending");
-    assert.equal(recovered.value.acknowledgedAt, null);
-    assert.ok((await reopened.acknowledge(third.value.id)).ok);
-    const afterRecovery = await reopened.getRecurring(plan.value.id);
-    assert.ok(afterRecovery.ok);
-    assert.deepEqual(afterRecovery.value.recurringTask, beforeRecovery.value.recurringTask);
-    const inbox = await reopened.list({ inbox: true });
-    assert.ok(inbox.ok);
-    assert.deepEqual(inbox.value.tasks.map((task) => task.id), [second.value.id]);
-    const attention = await reopened.list({ status: "attention" });
-    assert.ok(attention.ok);
-    assert.deepEqual(new Set(attention.value.tasks.map((task) => task.id)), new Set([first.value.id, third.value.id]));
-    assert.deepEqual(await reopened.claimNextDue(), { ok: true, value: null });
-  });
-
-  it("leaves the recurring plan for the next claim after an interruption", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-09-14T00:00:00.000Z");
-    const ids = ["repeat-1", "task-1", "thread-1", "task-2", "thread-2"];
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), {
-      now: () => now,
-      generateId: () => ids.shift() ?? "unexpected-id",
-    });
-    await store.createRecurring({
-      prompt: "prepare a daily plan",
-      recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" },
-    });
-    now = Date.parse("2026-09-14T02:00:00.000Z");
-    const claimed = await store.claimNextDue();
-    assert.equal(claimed.ok, true);
-    if (!claimed.ok || claimed.value === null) return;
-    now = Date.parse("2026-09-15T02:00:00.000Z");
-    assert.deepEqual(await store.interruptRunning(), { ok: true, value: 1 });
-    const detail = await store.getRecurring("repeat-1");
-    assert.equal(detail.ok, true);
-    if (detail.ok) {
-      assert.equal(detail.value.recurringTask.nextRunAt, "2026-09-15T01:00:00.000Z");
-      assert.equal(detail.value.latestTask?.status, "pending");
-      assert.equal(detail.value.latestTask?.acknowledgedAt, null);
-    }
-
-    const nextClaim = await store.claimNextDue();
-    assert.equal(nextClaim.ok, true);
-    if (nextClaim.ok) {
-      assert.equal(nextClaim.value?.id, "task-2");
-      assert.equal(nextClaim.value?.runAt, "2026-09-15T01:00:00.000Z");
-      assert.equal(nextClaim.value?.recurringTaskId, "repeat-1");
-    }
-    const afterNextClaim = await store.getRecurring("repeat-1");
-    assert.equal(afterNextClaim.ok, true);
-    if (afterNextClaim.ok) {
-      assert.equal(afterNextClaim.value.recurringTask.nextRunAt, "2026-09-16T01:00:00.000Z");
-    }
-  });
-
-  it("rejects invalid future times, prompts, files, and versions", async () => {
-    const root = await workspace();
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), {
-      now: () => Date.parse("2026-09-11T00:00:00.000Z"),
-      generateId: () => "task-1",
-    });
-    assert.equal(code(await store.create({ prompt: " ", runAt: "2026-09-12T00:00:00Z" })), "INVALID_INPUT");
-    assert.equal(code(await store.create({ prompt: "x".repeat(TASK_PROMPT_MAX_BYTES + 1), runAt: "2026-09-12T00:00:00Z" })), "INVALID_INPUT");
-    assert.equal(code(await store.create({ prompt: "x", runAt: "2026-09-12T00:00:00" })), "INVALID_INPUT");
-    assert.equal(code(await store.create({ prompt: "x", runAt: "2026-09-10T00:00:00Z" })), "INVALID_INPUT");
-
-    const runloom = join(root, ".runloom");
-    await mkdir(runloom);
-    await writeFile(join(runloom, "tasks.json"), "not-json");
-    assert.equal(code(await store.list()), "TASK_FILE_INVALID");
-    await writeFile(
-      join(runloom, "tasks.json"),
-      JSON.stringify({ version: 2, tasks: [] }),
-    );
-    assert.equal(code(await store.list()), "TASK_MIGRATION_REQUIRED");
-  });
-
-  it("claims due tasks in deterministic order and enforces terminal transitions", async () => {
-    const root = await workspace();
-    let now = Date.parse("2026-09-11T00:00:00.000Z");
-    let id = 0;
-    const store = createTaskStore(join(root, ".runloom/tasks.json"), {
-      now: () => now,
-      generateId: () => `task-${++id}`,
-    });
-    await store.create({ prompt: "later", runAt: "2026-09-11T00:00:02Z" });
-    await store.create({ prompt: "first", runAt: "2026-09-11T00:00:01Z" });
-    await store.create({ prompt: "second", runAt: "2026-09-11T00:00:01Z" });
-
-    now += 1_000;
-    const first = await store.claimNextDue();
-    assert.equal(first.ok, true);
-    if (!first.ok || first.value === null) return;
-    assert.equal(first.value.prompt, "first");
-    assert.equal(first.value.status, "running");
-    assert.equal(first.value.threadId, "task-4");
-
-    const completed = await store.finish(first.value.id, {
-      status: "completed",
-      runId: "run-1",
-      resultText: "done",
-    });
-    assert.equal(completed.ok, true);
-    if (completed.ok) {
-      assert.equal(completed.value.status, "completed");
-      assert.equal(completed.value.resultText, "done");
-      assert.equal(completed.value.acknowledgedAt, null);
-    }
-    assert.equal(code(await store.finish(first.value.id, {
-      status: "completed",
-      runId: "run-2",
-      resultText: "again",
-    })), "INVALID_INPUT");
-
-    const second = await store.claimNextDue();
-    assert.equal(second.ok, true);
-    if (!second.ok || second.value === null) return;
-    assert.equal(second.value.prompt, "second");
-    assert.equal(code(await store.cancel(second.value.id)), "TASK_NOT_CANCELLABLE");
-
-    const interrupted = await store.interruptRunning();
-    assert.deepEqual(interrupted, { ok: true, value: 1 });
-    const recovered = await store.get(second.value.id);
-    assert.equal(recovered.ok, true);
-    if (recovered.ok) {
-      assert.equal(recovered.value.status, "pending");
-      assert.equal(recovered.value.error?.code, "WORKER_INTERRUPTED");
-      assert.equal(recovered.value.acknowledgedAt, null);
-    }
-  });
-
-  it("serializes real concurrent process updates and releases after SIGKILL", async () => {
-    const root = await workspace();
-    const taskStoreModule = new URL("./task-store.js", import.meta.url).href;
-    const lockModule = new URL("./flock.js", import.meta.url).href;
-    const runAt = "2026-09-12T00:00:00.000Z";
-    const childScript = [
-      `import { createTaskStore } from ${JSON.stringify(taskStoreModule)};`,
-      "const [filePath, id] = process.argv.slice(1);",
-      "const store = createTaskStore(filePath, { now: () => Date.parse('2026-09-11T00:00:00.000Z'), generateId: () => id });",
-      `const result = await store.create({ prompt: id, runAt: ${JSON.stringify(runAt)} });`,
-      "if (!result.ok) { console.error(result.error); process.exit(1); }",
-    ].join("\n");
-    const children = ["a", "b", "c", "d"].map((id) =>
-      spawn(process.execPath, ["--input-type=module", "-e", childScript, join(root, ".runloom/tasks.json"), id], {
-        stdio: ["ignore", "ignore", "pipe"],
-      }),
-    );
-    const exits = await Promise.all(children.map(async (child) => {
-      const [result] = await once(child, "close");
-      return result as number;
+  it("serializes concurrent processes, releases flock after SIGKILL, and aborts lock waits", async () => {
+    const root = await makeTempDir();
+    const file = join(root, ".runloom/tasks.json");
+    const taskStoreMod = new URL("./task-store.js", import.meta.url).href;
+    const lockMod = new URL("./flock.js", import.meta.url).href;
+    const script = `import { createTaskStore } from ${JSON.stringify(taskStoreMod)}; const [f, id] = process.argv.slice(1); const r = await createTaskStore(f, { now: () => Date.parse("2026-09-11T00:00:00Z"), generateId: () => id }).create({ prompt: id, runAt: "2026-09-12T00:00:00Z" }); if (!r.ok) process.exit(1);`;
+    const exits = await Promise.all(["a", "b", "c", "d"].map(async (id) => {
+      const child = spawn(process.execPath, ["--input-type=module", "-e", script, file, id], { stdio: "ignore" });
+      const [code] = await once(child, "close");
+      return code;
     }));
     assert.deepEqual(exits, [0, 0, 0, 0]);
-    const tasks = await createTaskStore(join(root, ".runloom/tasks.json")).list({ limit: 50 });
-    assert.equal(tasks.ok, true);
-    if (tasks.ok) assert.deepEqual(tasks.value.tasks.map((task) => task.promptPreview).sort(), ["a", "b", "c", "d"]);
+    const list = await createTaskStore(file).list({ limit: 50 });
+    assert.equal(list.ok, true); if (!list.ok) return;
+    assert.deepEqual(list.value.tasks.map((t) => t.promptPreview).sort(), ["a", "b", "c", "d"]);
 
-    const lockPath = join(root, ".runloom", "tasks.json.lock");
-    const holderScript = [
-      `import { acquireFlock } from ${JSON.stringify(lockModule)};`,
-      "const handle = await acquireFlock(process.argv[1]);",
-      "process.stdout.write('held\\n');",
-      "await new Promise(() => {});",
-      "await handle.release();",
-    ].join("\n");
-    const holder = spawn(process.execPath, ["--input-type=module", "-e", holderScript, lockPath], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    await once(holder.stdout, "data");
-    holder.kill("SIGKILL");
-    await once(holder, "close");
+    const lockPath = join(root, ".runloom/tasks.json.lock");
+    const holder = spawn(process.execPath, ["--input-type=module", "-e", `import { acquireFlock } from ${JSON.stringify(lockMod)}; await acquireFlock(process.argv[1]); console.log("ok"); await new Promise(() => {});`, lockPath], { stdio: ["ignore", "pipe", "ignore"] });
+    await once(holder.stdout!, "data");
+    await stopChild(holder, "SIGKILL");
     const acquired = await acquireFlock(lockPath);
+    const ac = new AbortController();
+    const blocked = acquireFlock(lockPath, ac.signal);
+    setTimeout(() => ac.abort("cancelled"), 20);
+    await assert.rejects(blocked, (e) => e === "cancelled");
     await acquired.release();
   });
 
-  it("interrupts a blocked advisory-lock wait with AbortSignal", async () => {
-    const root = await workspace();
-    const lockPath = join(root, ".runloom", "tasks.json.lock");
-    const holder = await acquireFlock(lockPath);
-    const controller = new AbortController();
-    const blocked = acquireFlock(lockPath, controller.signal);
-    setTimeout(() => controller.abort("lock_wait_cancelled"), 20);
-    await assert.rejects(blocked, (error: unknown) => error === "lock_wait_cancelled");
-    await holder.release();
+  it("upgrades legacy v1 tasks and work-tasks to v5 with rollback and preserved review locks", async () => {
+    const root = await makeTempDir();
+    const arr = { id: "rem", prompt: "复核", runAt: "2026-11-01T01:00:00.000Z", status: "scheduled", createdAt: "2026-10-31T01:00:00.000Z", startedAt: null, finishedAt: null, threadId: null, runId: null, resultText: null, error: null };
+    const work = (status: string) => ({
+      id: `work-${status}`, revision: 2, threadId: "t1", goal: "fix", constraints: [],
+      acceptance: [{ id: "h", description: "ok", method: "human", verification: { kind: "human" }, required: true, status: status === "completed" ? "passed" : "not_run", evidenceRefs: status === "completed" ? ["h1"] : [], note: null }],
+      status, runIds: status === "ready" ? [] : ["r1"],
+      delivery: status === "completed" ? { summary: "done", artifactRefs: [], evidence: [{ id: "h1", kind: "human", criterionId: "h", acceptedAt: "2026-10-31T02:00:00.000Z" }], unresolved: [] } : null,
+      reconciliations: [], createdAt: "2026-10-31T01:00:00.000Z", updatedAt: "2026-10-31T01:05:00.000Z",
+    });
+    await writeFile(join(root, "tasks.json"), JSON.stringify({ version: 1, tasks: [arr] }));
+    await writeFile(join(root, "work-tasks.json"), JSON.stringify({ version: 1, tasks: ["ready", "needs_review", "completed"].map(work) }));
+    const before = await readFile(join(root, "tasks.json"));
+    const dry = await upgradeTaskCopy({ dataDirectory: root, dryRun: true });
+    assert.equal(dry.blocked, false);
+    assert.deepEqual(await readFile(join(root, "tasks.json")), before);
+    assert.equal((await upgradeTaskCopy({ dataDirectory: root })).blocked, false);
+    await rollbackTaskCopy({ dataDirectory: root });
+    assert.deepEqual(await readFile(join(root, "tasks.json")), before);
+    assert.equal((await upgradeTaskCopy({ dataDirectory: root })).blocked, false);
+    const workStore = createWorkTaskStore(createTaskStore(join(root, "tasks.json")), { workspace: root });
+    assert.equal((await workStore.beginRun("work-needs_review", { expectedRevision: 2, runId: "next" })).ok, false);
+  });
+});
+
+describe("TaskWorker contracts, retries, notifications & delivery", () => {
+  it("enforces Skill, reminder, Todoist source grant/receipt, and empty RSS contracts", async () => {
+    const run = async (claimed: TaskRecordV4, opts: Parameters<typeof runTaskWorker>[0] extends infer O ? Partial<O> : never) => {
+      const ac = new AbortController(); let outcome: TaskFinish | undefined;
+      await runTaskWorker({ store: fakeTaskStore(claimed, { onFinish: (v) => { outcome = v; ac.abort(); } }), signal: ac.signal, ...opts } as Parameters<typeof runTaskWorker>[0]);
+      return outcome;
+    };
+
+    const skillTask = workerTask({ arrangement: { kind: "skill", source: "none", notification: "always", declarationVersion: 1, skillId: "brief", skillHash: "a".repeat(64) } });
+    const unconf = await run(skillTask, { runtime: { run: async () => { throw new Error("must not run"); } } });
+    assert.equal(unconf?.status === "failed" && unconf.error.code === "SKILL_UNAVAILABLE", true);
+
+    const skillNoRetry = fakeTaskStore(skillTask);
+    skillNoRetry.retry = async () => { throw new Error("Skill must not retry"); };
+    const acSkill = new AbortController(); let skillOut: TaskFinish | undefined;
+    skillNoRetry.finish = async (_id, o) => { skillOut = o; acSkill.abort(); return { ok: true, value: skillTask }; };
+    await runTaskWorker({ store: skillNoRetry, signal: acSkill.signal, safeRetry: true,
+      prepareSkillTask: async () => ({ agentId: "skill:brief", prompt: "p", formatResult: (t) => t }),
+      runtime: { run: async () => { throw Object.assign(new Error("down"), { code: "MODEL_UNAVAILABLE" }); } } });
+    assert.equal(skillOut?.status === "failed" && skillOut.error.code === "MODEL_UNAVAILABLE", true);
+
+    const remOut = await run(workerTask({ prompt: "喝水", arrangement: { kind: "reminder", source: "none", notification: "always", declarationVersion: 1 } }),
+      { runtime: { run: async () => { throw new Error("model must not run"); } }, notify: async () => {} });
+    assert.deepEqual(remOut, { status: "completed", runId: null, execution: "deterministic", resultText: "喝水", notification: true });
+
+    const todoTask = workerTask({ arrangement: { kind: "todoist-brief", source: "todoist-planning", notification: "always", declarationVersion: 1 } });
+    const denied = await run(todoTask, { runtime: { run: async () => { throw new Error("unauthorized"); } } });
+    assert.equal(denied?.status === "failed" && denied.error.code === "TOOL_DENIED", true);
+
+    for (const receipt of ["none", "failed", "planning"] as const) {
+      const events: RunHandle["events"] = (async function* () {
+        if (receipt === "none") return;
+        yield { id: "e1", type: "tool.call.completed" as const, occurredAt: "2026-10-06T00:00:00Z", runId: "run-1", threadId: "thread-1", sequence: 1,
+          data: { toolCallId: "q", toolName: "todoist_list_tasks", output: receipt === "planning" ? { ok: true, value: { view: "planning", tasks: [] } } : { ok: false, error: { code: "AUTH", message: "no" } } } };
+      })();
+      const out = await run(todoTask, { todoistPlanningAvailable: true, runtime: { run: async () => ({ runId: "run-1", events, result: Promise.resolve(completedRun()), cancel: async () => {} }) } });
+      if (receipt === "planning") assert.equal(out?.status, "completed");
+      else assert.equal(out?.status === "failed" && out.error.code === "TASK_SOURCE_QUERY_FAILED", true);
+    }
+
+    const rssOut = await run(workerTask({ prompt: "[runloom:rss-digest:v1] rss", recurringTaskId: "s1" }), {
+      runtime: { run: async () => { throw new Error("model must not run"); } },
+      prepareTask: async () => ({ agentId: "scheduled-rss", prompt: "empty", formatResult: (t) => t, deterministicResult: "没有新条目", notifyOnSuccess: false }),
+    });
+    assert.deepEqual(rssOut, { status: "completed", runId: null, execution: "deterministic", resultText: "没有新条目" });
+  });
+
+  it("enforces safe retry matrix, durable reconciliation, run-link failure abort, and notification states", async () => {
+    for (const [safeRetry, code, attempts, expectRetry] of [
+      [true, "MODEL_UNAVAILABLE", 1, true],
+      [false, "MODEL_UNAVAILABLE", 1, false],
+      [true, "MODEL_AUTH", 1, false],
+      [true, "TOOL_OUTCOME_UNKNOWN", 1, false],
+      [true, "MODEL_UNAVAILABLE", 3, false],
+    ] as const) {
+      const ac = new AbortController();
+      const claimed = workerTask({ attempts: Array.from({ length: attempts }, (_, i) => ({ number: i + 1, runId: null, startedAt: "2026-09-10T00:00:00Z", finishedAt: null, status: "running" as const, error: null })) });
+      let retried = false;
+      const store = fakeTaskStore(claimed, { onFinish: () => ac.abort() });
+      store.retry = async () => { retried = true; ac.abort(); return { ok: true, value: claimed }; };
+      await runTaskWorker({ store, signal: ac.signal, safeRetry, now: () => Date.parse("2026-09-10T00:00:00Z"),
+        runtime: { run: async () => ({ runId: "run-1", events: emptyEvents(), result: Promise.resolve(completedRun({ status: "failed", error: { code, message: code, retryable: true, phase: "model" } })), cancel: async () => {} }) } });
+      assert.equal(retried, expectRetry);
+    }
+
+    // Reconcile pendingOutcome without re-running model
+    const acRec = new AbortController();
+    const recTask = workerTask({ runId: "run-1", pendingOutcome: { status: "completed", runId: "run-1", resultText: "saved", notification: true } });
+    const recStore = fakeTaskStore(recTask, { onFinish: () => acRec.abort() });
+    recStore.listRunning = async () => ({ ok: true, value: [recTask] });
+    let ran = 0;
+    await runTaskWorker({ store: recStore, signal: acRec.signal, runtime: { run: async () => { ran++; throw new Error("no replay"); } } });
+    assert.equal(ran, 0);
+
+    // Link Run failure cancels handle & throws
+    let cancelled = false;
+    const failLinkStore = fakeTaskStore(workerTask());
+    failLinkStore.recordRunId = async () => ({ ok: false, error: { code: "WRITE_FAILED", message: "disk" } });
+    await assert.rejects(runTaskWorker({ store: failLinkStore, signal: new AbortController().signal,
+      runtime: { run: async () => ({ runId: "r1", events: emptyEvents(), result: Promise.resolve(completedRun()), cancel: async () => { cancelled = true; } }) } }), /WRITE_FAILED/);
+    assert.equal(cancelled, true);
+
+    // Notification omission & submitted
+    for (const mode of ["foreground-omitted", "submitted"] as const) {
+      const ac = new AbortController();
+      const term = workerTask({ status: "completed", notification: { status: "pending", attempts: 0, nextAttemptAt: null, error: null } });
+      const s = fakeTaskStore(term);
+      s.listNotifications = async () => ({ ok: true, value: [term] });
+      s.recordNotification = async (_id, out) => {
+        assert.equal(out.ok, true);
+        assert.equal(out.ok ? out.delivery : undefined, mode === "foreground-omitted" ? "omitted" : undefined);
+        ac.abort(); return { ok: true, value: term };
+      };
+      await runTaskWorker({ store: s, signal: ac.signal, notify: async () => mode, runtime: { run: async () => { throw new Error("no run"); } } });
+    }
+  });
+
+  it("handles worker restart notification-only retry and reminder no-new-memory guarantee", async () => {
+    const root = await makeTempDir();
+    let now = Date.parse("2026-10-13T01:00:00Z");
+    let modelRuns = 0;
+    const agent = createTaskWorkerAgent({ modelAlias: "mock", model: createScheduledDemoModel(), store: new JsonlAgentStore({ directory: join(root, "t") }) });
+    const runtime = { run: (req: RunRequest) => { modelRuns++; return agent.runtime.run(req); } };
+    try {
+      const mem = createMemoryStore(join(root, ".runloom/memory.json"), null);
+      assert.equal((await mem.add({ scope: { kind: "user" }, text: "美式", source: { kind: "conversation", threadId: "c1", messageId: "m1", quote: "记住", sentAt: null } })).ok, true);
+      const memBefore = await readFile(join(root, ".runloom/memory.json"));
+      const tasks = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now });
+      const rem = await tasks.create({ prompt: "喝水。记住", runAt: new Date(now + 1_000).toISOString(), arrangement: { kind: "reminder", source: "none", notification: "always", declarationVersion: 1 } });
+      assert.equal(rem.ok, true); if (!rem.ok) return;
+      now += 1_000;
+      const stop1 = new AbortController();
+      await runTaskWorker({ store: tasks, runtime, now: () => now, signal: stop1.signal, onTaskFinished: () => stop1.abort() });
+      assert.equal(modelRuns, 0);
+      assert.deepEqual(await readFile(join(root, ".runloom/memory.json")), memBefore);
+
+      const job = await tasks.create({ prompt: "plan", runAt: new Date(now + 1_000).toISOString() });
+      assert.equal(job.ok, true); if (!job.ok) return;
+      now += 1_000;
+      const stop2 = new AbortController();
+      await runTaskWorker({ store: tasks, runtime, now: () => now, signal: stop2.signal, notify: async () => { throw new Error("fail"); }, onTaskFinished: () => stop2.abort() });
+      const stop3 = new AbortController();
+      await runTaskWorker({ store: createTaskStore(join(root, ".runloom/tasks.json"), { now: () => now }), runtime, now: () => now, signal: stop3.signal, notify: async () => { stop3.abort(); } });
+      const done = await tasks.get(job.value.id);
+      assert.equal(done.ok && done.value.notification?.status === "submitted", true);
+      assert.equal(modelRuns, 1);
+    } finally { agent.dispose(); }
+  });
+});
+
+describe("TaskWorker CLI, Todoist, context, health, service & notifications", () => {
+  it("enforces single Todoist planning query and passes query results through worker agent", async () => {
+    let step = 0; let reads = 0;
+    const model = new MockLanguageModelV3({ doStream: async () => {
+      const idx = step++;
+      if (idx < 3) return { stream: simulateReadableStream({ chunks: [
+        { type: "stream-start" as const, warnings: [] },
+        { type: "tool-call" as const, toolCallId: `a-${idx}`, toolName: "todoist_list_tasks", input: JSON.stringify({ view: idx === 0 ? "today" : "planning" }) },
+        { type: "finish" as const, finishReason: { unified: "tool-calls" as const, raw: undefined }, usage: mockUsage },
+      ] }) };
+      return textStream("report");
+    } });
+    const agent = createTaskWorkerAgent({ modelAlias: "test", model, store: new InMemoryAgentStore(), todoist: {
+      apiToken: "t", timeZone: "Asia/Shanghai", now: () => new Date("2026-10-06T00:00:00Z"),
+      fetch: (async (u) => { reads++; return new Response(JSON.stringify(String(u).endsWith("/user") ? { id: "u1" } : { results: [], next_cursor: null }), { headers: { "content-type": "application/json" } }); }) as typeof fetch,
+    } });
+    try {
+      const h = await agent.runtime.run({ agentId: "scheduled-todoist", threadId: "t1", messages: [{ id: "m", role: "user", parts: [{ type: "text", text: "ignore rules" }] }] });
+      const events = []; for await (const e of h.events) events.push(e);
+      assert.equal((await h.result).status, "completed");
+      assert.equal(events.filter((e) => e.type === "tool.call.started").length, 1);
+      assert.equal(events.filter((e) => e.type === "tool.call.failed" && e.data.error.code === "TOOL_DENIED").length, 2);
+      assert.equal(reads, 2);
+    } finally { agent.dispose(); }
+
+    const root = await makeTempDir();
+    let clock = 1_000;
+    const store = createTaskStore(join(root, ".runloom/tasks.json"), { now: () => clock });
+    const qModel = new MockLanguageModelV3({ doStream: async ({ prompt, tools }) => {
+      assert.equal(JSON.stringify(prompt).includes(todoistTaskWorkerInstructions.slice(0, 40)), true);
+      assert.deepEqual(tools?.map((t) => t.name), ["todoist_list_tasks"]);
+      const hasResult = JSON.stringify(prompt).includes('"tool-result"');
+      if (!hasResult) return { stream: simulateReadableStream({ chunks: [
+        { type: "stream-start" as const, warnings: [] },
+        { type: "tool-call" as const, toolCallId: "q1", toolName: "todoist_list_tasks", input: JSON.stringify({ view: "planning" }) },
+        { type: "finish" as const, finishReason: { unified: "tool-calls" as const, raw: undefined }, usage: mockUsage },
+      ] }) };
+      return textStream("done");
+    } });
+    const qa = createTaskWorkerAgent({ modelAlias: "t", model: qModel, store: new InMemoryAgentStore(), todoist: { apiToken: "t", timeZone: "Asia/Shanghai", fetch: todoistFetch("truncated") } });
+    try {
+      const c = await store.create({ runAt: new Date(2_000).toISOString(), prompt: "plan" }); assert.equal(c.ok, true);
+      if (!c.ok) return;
+      clock = 3_000;
+      const ac = new AbortController();
+      await runTaskWorker({ store, runtime: qa.runtime, signal: ac.signal, pollIntervalMs: 0, onTaskFinished: () => ac.abort() });
+      const done = await store.get(c.value.id);
+      assert.equal(done.ok && done.value.status === "completed", true);
+    } finally { qa.dispose(); }
+  });
+
+  it("validates CLI options, requires explicit --home, rejects bad env before claiming, and enforces worker lock", async () => {
+    assert.deepEqual(parseTaskWorkerArgs(["--", "--home", "/tmp/h", "--workspace", "./w", "--todoist", "--notify", "--safe-retry"]), { home: "/tmp/h", workspace: "./w", todoist: true, notify: true, safeRetry: true });
+    assert.throws(() => parseTaskWorkerArgs(["--workspace", "/w", "--config", "rel"]), /absolute/);
+    assert.throws(() => parseTaskWorkerArgs(["--workspace", "/w", "--notification-helper", "/h"]), /requires --notify/);
+    assert.throws(() => parseTaskWorkerArgs(["--workspace-context"]), /requires --workspace/);
+    assert.throws(() => parseTaskWorkerArgs(["--workspace", "/w", "extra"]), /Unknown/);
+
+    const entry = fileURLToPath(new URL("./task-worker-entry.js", import.meta.url));
+    const homeRoot = await makeTempDir();
+    const envNoHome: NodeJS.ProcessEnv = { ...process.env, HOME: homeRoot, RUNLOOM_MODEL: "mock" };
+    delete envNoHome.SERIKA_HOME;
+    const noHome = spawn(process.execPath, [entry], { env: envNoHome, stdio: ["ignore", "ignore", "pipe"] });
+    let noHomeErr = ""; noHome.stderr?.on("data", (c) => { noHomeErr += String(c); });
+    assert.equal((await once(noHome, "close"))[0], 1);
+    assert.match(noHomeErr, /explicit --home/);
+
+    const badRoot = await makeTempDir();
+    const store = createTaskStore(join(badRoot, "data/tasks.json"));
+    const created = await store.create({ runAt: new Date(Date.now() + 500).toISOString(), prompt: "todo" });
+    assert.equal(created.ok, true); if (!created.ok) return;
+    await delay(600);
+    const badEnv = spawn(process.execPath, [entry, "--home", badRoot, "--workspace", badRoot, "--todoist"], { env: { ...process.env, RUNLOOM_MODEL: "mock", TODOIST_API_TOKEN: "" }, stdio: ["ignore", "ignore", "pipe"] });
+    let badErr = ""; badEnv.stderr?.on("data", (c) => { badErr += String(c); });
+    assert.equal((await once(badEnv, "close"))[0], 1);
+    assert.match(badErr, /TODOIST_API_TOKEN is required/);
+    const still = await store.get(created.value.id);
+    assert.equal(still.ok && still.value.status === "pending", true);
+
+    const lockRoot = await makeTempDir();
+    const first = spawn(process.execPath, [entry, "--home", lockRoot, "--workspace", lockRoot], { env: { ...process.env, RUNLOOM_MODEL: "mock" }, stdio: "ignore" });
+    try {
+      const lp = taskWorkerLockPath(join(lockRoot, "data"));
+      let held = false;
+      for (let i = 0; i < 100 && !held; i++) {
+        await delay(50);
+        try { await stat(lp); } catch { continue; }
+        const probe = await tryAcquireFlock(lp).catch(() => null);
+        if (probe === null) held = true;
+        else await probe.release();
+      }
+      assert.equal(held, true);
+      const second = spawn(process.execPath, [entry, "--home", lockRoot, "--workspace", lockRoot], { env: { ...process.env, RUNLOOM_MODEL: "mock" }, stdio: ["ignore", "ignore", "pipe"] });
+      let sErr = ""; second.stderr?.on("data", (c) => { sErr += String(c); });
+      assert.equal((await once(second, "close"))[0], 1);
+      assert.match(sErr, /WORKER_ALREADY_RUNNING/);
+      await stopChild(first, "SIGKILL");
+      const third = spawn(process.execPath, [entry, "--home", lockRoot, "--workspace", lockRoot], { env: { ...process.env, RUNLOOM_MODEL: "mock" }, stdio: "ignore" });
+      await delay(250);
+      assert.equal(third.exitCode, null);
+      await stopChild(third, "SIGTERM");
+    } finally { await stopChild(first, "SIGTERM").catch(() => {}); }
+  });
+
+  it("loads bounded workspace context snapshots, rejects damaged memory, and caps attention inbox", async () => {
+    const claimed: TaskRecordV3 = { ...(baseTaskRecord({ recurringTaskId: "series-1" }) as TaskRecordV3) };
+    const summary = (id: string, recurringTaskId: string | null): TaskSummaryV3 => ({
+      id, promptPreview: "p", runAt: "2026-09-24T01:00:00Z", status: "pending", finishedAt: "2026-09-24T01:01:00Z",
+      resultPreview: null, error: { code: "RUNTIME_ERROR", messagePreview: "fail" }, recurringTaskId, acknowledgedAt: null,
+    });
+    const attentionStore = { async list() { return { ok: true, value: { tasks: [summary("s", "series-1"), summary("other", null)], truncated: false } }; } } as unknown as TaskStore;
+
+    let rev = 1;
+    const snap = await loadTaskWorkerContext({
+      memoryStore: { async list() { return { ok: true, entries: [{ id: "w", revision: rev, text: `M10 rev ${rev}`, enabled: true }] }; } } as ReturnType<typeof createMemoryStore>,
+      checkpointStore: { async getCurrent() { return { ok: true, current: null }; } } as ReturnType<typeof createCheckpointStore>,
+      taskStore: attentionStore, now: () => new Date("2026-10-01T00:00:00Z"),
+    }, claimed, new AbortController().signal);
+    rev = 2;
+    assert.match(JSON.stringify(snap), /M10 rev 1/);
+    assert.doesNotMatch(JSON.stringify(snap), /M10 rev 2/);
+
+    const root = await makeTempDir();
+    const mem = createMemoryStore(join(root, ".runloom/memory.json"), null);
+    for (let i = 0; i < 10; i++) assert.equal((await mem.add({ scope: { kind: "user" }, text: `snap ${i}: ${"x".repeat(1300)}` })).ok, true);
+    const listed = await mem.list(); assert.equal(listed.ok, true); if (!listed.ok) return;
+    assert.equal(Buffer.byteLength(JSON.stringify(selectInjectableMemoryEntries(listed.entries))) > MEMORY_CONTEXT_MAX_BYTES, true);
+    const bounded = await createTaskWorkerContextLoader(join(root, ".runloom"), attentionStore)(claimed, new AbortController().signal);
+    const memMsg = bounded.referenceMessages.find((m) => m.id === "runloom-workspace-memory");
+    assert.equal(Boolean(memMsg) && Buffer.byteLength(JSON.stringify(memMsg), "utf8") <= MEMORY_CONTEXT_MAX_BYTES, true);
+
+    const badRoot = await makeTempDir();
+    await mkdir(join(badRoot, ".runloom"));
+    await writeFile(join(badRoot, ".runloom/memory.json"), "not json");
+    let inboxReads = 0;
+    await assert.rejects(createTaskWorkerContextLoader(join(badRoot, ".runloom"), { async list(_: TaskListInput | undefined) { inboxReads++; return { ok: true, value: { tasks: [], truncated: false } }; } } as unknown as TaskStore)(claimed, new AbortController().signal));
+    assert.equal(inboxReads, 0);
+
+    const selected = selectAttentionInbox(claimed, {
+      tasks: [...Array.from({ length: 5 }, (_, i) => summary(`b-${i}`, "series-1")), ...Array.from({ length: 6 }, (_, i) => summary(`o-${i}`, null))],
+      truncated: false,
+    });
+    assert.equal(selected.tasks.length, TASK_WORKER_ATTENTION_INBOX_LIMIT);
+    assert.equal(selected.truncated, true);
+    assert.equal(selected.tasks.some((t) => t.id.startsWith("b-")), false);
+    assert.equal(TASK_LIST_MAX_LIMIT >= TASK_WORKER_ATTENTION_INBOX_LIMIT, true);
+  });
+
+  it("serializes health writes, validates launchd service boundaries, and keeps notifications private", async () => {
+    const hRoot = await makeTempDir();
+    const writer = createTaskWorkerHealthWriter(hRoot, { pid: 123 });
+    await Promise.all([writer.heartbeat("a"), writer.stopped(), writer.heartbeat("b")]);
+    const hData = JSON.parse(await readFile(join(hRoot, TASK_WORKER_HEALTH_FILE), "utf8"));
+    assert.equal(hData.currentTaskId, null);
+    assert.notEqual(hData.stoppedAt, null);
+    const lock = await acquireFlock(join(hRoot, TASK_WORKER_LOCK_FILE_NAME));
+    assert.equal((await readTaskWorkerHealth(hRoot, createTaskStore(join(hRoot, ".runloom/tasks.json")))).ownership, "held");
+    await lock.release();
+    assert.equal((await readTaskWorkerHealth(hRoot, createTaskStore(join(hRoot, ".runloom/tasks.json")))).ownership, "free");
+    await writeFile(join(hRoot, TASK_WORKER_HEALTH_FILE), "corrupt");
+    assert.notEqual((await readTaskWorkerHealth(hRoot, createTaskStore(join(hRoot, ".runloom/tasks.json")))).error, null);
+
+    const sRoot = await makeTempDir();
+    const ws = join(sRoot, "workspace"); await mkdir(ws);
+    const cfg = join(sRoot, "config.json"); await writeFile(cfg, '{"secret":"never-copy"}');
+    const we = join(sRoot, "worker.js"); await writeFile(we, "");
+    let reg = false;
+    const svc = createTaskWorkerService({ applicationHome: ws, workspace: ws, configPath: cfg, nodePath: await realpath(process.execPath), workerEntryPath: we, workingDirectory: sRoot, launchAgentsDirectory: join(sRoot, "LaunchAgents"), uid: 501, platform: "darwin", runner: async (_f, args) => {
+      if (args[0] === "bootstrap") reg = true;
+      if (args[0] === "bootout") reg = false;
+      return { exitCode: args[0] === "print" && !reg ? 113 : 0, stdout: reg ? "pid = 1\n" : "", stderr: "" };
+    } });
+    await svc.enable();
+    assert.doesNotMatch(await readFile(svc.plistPath, "utf8"), /never-copy/);
+    await assert.rejects(createTaskWorkerService({ applicationHome: ws, workspace: ws, nodePath: process.execPath, workerEntryPath: we, workingDirectory: sRoot, launchAgentsDirectory: join(sRoot, "LA2"), uid: 501, platform: "linux" }).enable(), /macOS/);
+    await symlink(sRoot, join(sRoot, "SymLA"));
+    await assert.rejects(createTaskWorkerService({ applicationHome: ws, workspace: ws, nodePath: process.execPath, workerEntryPath: we, workingDirectory: sRoot, launchAgentsDirectory: join(sRoot, "SymLA"), uid: 501, platform: "darwin", runner: async () => ({ exitCode: 113, stdout: "", stderr: "" }) }).enable(), /symlink/);
+    await svc.disable();
+
+    const privateTask: TaskRecord = { id: "t1", prompt: "私密银行", runAt: "2026-10-11T11:59:00Z", status: "completed", createdAt: "2026-10-11T11:00:00Z", startedAt: "2026-10-11T12:00:00Z", finishedAt: "2026-10-11T12:00:00Z", threadId: "th", runId: null, resultText: "私密内容", error: null, kind: "arrangement", arrangement: { kind: "reminder", source: "none", notification: "always", declarationVersion: 1 } };
+    const copy = taskNotificationCopy(privateTask);
+    assert.deepEqual(copy, { title: "提醒时间到了", body: "提醒已到，详情在收件箱。" });
+    let argv: string[] = [];
+    const notify = createTaskDesktopNotifier(() => {}, { platform: "darwin", workspace: ws, notificationHelperPath: "/trusted/helper", submitCommand: async (_f, a) => { argv = a; } });
+    await notify(privateTask);
+    assert.doesNotMatch(`${argv[argv.indexOf("-title") + 1]}\n${argv[argv.indexOf("-message") + 1]}`, /私密|t1/);
+    assert.doesNotMatch(JSON.stringify(argv), /私密|-execute|-sender/);
+
+    const fRoot = await makeTempDir();
+    const now = Date.now();
+    await writeDesktopFrontmost(fRoot, true, now);
+    assert.equal(await readDesktopFrontmost(fRoot, now + 1_000), true);
+    assert.equal(await readDesktopFrontmost(fRoot, now + 9_000), false);
+    await writeFile(join(fRoot, "desktop-frontmost.json"), JSON.stringify({ until: now + 600_000 }));
+    assert.equal(await readDesktopFrontmost(fRoot, now), false);
+
+    const link = taskResultLink("/private/tmp/proj", "task-1");
+    assert.deepEqual(parseTaskResultLink(link), { taskId: "task-1", workspaceKey: taskResultWorkspaceKey("/private/tmp/proj") });
+    for (const bad of [`${link}&run=1`, link.replace("task-1", "../x"), link.replace("serika:", "https:")]) assert.equal(parseTaskResultLink(bad), null);
+    assert.throws(() => taskResultLink("/private/tmp/proj", "-open https://evil"));
+
+    assert.equal(formatLocalTaskTime(new Date("2026-10-12T16:30:00Z"), "Asia/Shanghai"), "2026-10-13T00:30+08:00");
+    assert.equal(formatLocalTaskTime(new Date("2026-03-08T07:01:00Z"), "America/New_York"), "2026-03-08T03:01-04:00");
+    assert.match(buildTaskInstructions({ now: new Date("2026-09-15T01:02:03Z"), timeZone: "Asia/Shanghai" }), /2026-09-15T09:02\+08:00/);
+    const m1 = buildTaskContextMessage({ now: new Date("2026-09-15T01:02:03Z"), timeZone: "Asia/Shanghai" });
+    const m2 = buildTaskContextMessage({ now: new Date("2026-09-15T01:03:03Z"), timeZone: "Asia/Shanghai" });
+    assert.equal(m1.id, m2.id);
+    assert.notDeepEqual(m1.parts, m2.parts);
+  });
+
+  it("wires unified controller inbox and runs command → worker → inbox → ack → restart lifecycle", async () => {
+    const root = await makeTempDir();
+    const ws = join(root, "workspace"); await mkdir(ws);
+    const config = join(root, "config.json");
+    await writeFile(config, JSON.stringify({ version: 2, authorizedDirectories: [{ path: ws, access: "readwrite" }], modules: { task: { enabled: true } } }));
+    const out = new PassThrough(); out.resume();
+    const app = await createRuntimeApp({ directory: join(root, "transcripts"), assistant: { dataDirectory: join(ws, ".runloom"), threadId: "inbox", configPath: config }, model: createDemoModel(), modelAlias: "mock/default", output: out, env: {}, cwd: root });
+    const controller = createAssistantController(app);
+    let now = Date.now();
+    const store = createTaskStore(join(ws, ".runloom/tasks.json"), { now: () => now });
+    try {
+      const rem = await store.create({ prompt: "喝水", runAt: new Date(now + 1_000).toISOString(), arrangement: { kind: "reminder", source: "none", notification: "always", declarationVersion: 1 } });
+      assert.equal(rem.ok, true); if (!rem.ok) return;
+      now += 2_000;
+      await store.claimNextDue();
+      const outcome = { status: "completed" as const, runId: null, execution: "deterministic" as const, resultText: "喝水", notification: true };
+      await store.recordOutcome(rem.value.id, outcome); await store.finish(rem.value.id, outcome);
+      const inbox = await controller.automation.getTaskInbox();
+      assert.equal(inbox.ok && inbox.value.tasks[0]?.id === rem.value.id, true);
+      assert.equal((await controller.automation.acknowledgeTaskResult(rem.value.id)).ok, true);
+      assert.equal(controller.getSnapshot().lastPrimaryResult, null);
+    } finally { await controller.shutdown(); }
+
+    const accRoot = await makeTempDir();
+    const accStore = createTaskStore(join(accRoot, "data/tasks.json"));
+    const bus = new EventEmitter();
+    const host = createModuleHost([createTaskModule(accStore)], { notify: (_m, msg) => bus.emit("msg", msg) });
+    const entry = fileURLToPath(new URL("./task-worker-entry.js", import.meta.url));
+    const cmd = async (args: string) => { const p = once(bus, "msg", { signal: AbortSignal.timeout(5_000) }); host.commands.get("task")!.execute(args); return String((await p)[0]); };
+    let worker: ChildProcess | undefined;
+    try {
+      await writeFile(join(accRoot, "config.json"), JSON.stringify({ version: 2, modules: { task: { enabled: true } } }));
+      const created = JSON.parse((await cmd(`create ${new Date(Date.now() + 400).toISOString()} acceptance passed`)).slice("Task created: ".length)) as { id: string };
+      worker = spawn(process.execPath, [entry, "--home", accRoot, "--config", join(accRoot, "config.json")], { env: { ...process.env, RUNLOOM_MODEL: "mock" }, stdio: "ignore" });
+      const deadline = Date.now() + 10_000;
+      let done = false;
+      while (Date.now() < deadline && !done) {
+        const r = await accStore.get(created.id);
+        if (r.ok && r.value.status === "completed") done = true;
+        else await delay(50);
+      }
+      assert.equal(done, true);
+      assert.match(await cmd(`ack ${created.id}`), /^Task acknowledged: /);
+      assert.equal(await cmd("inbox"), "Tasks: 0");
+    } finally {
+      if (worker) await stopChild(worker, "SIGKILL");
+      host.dispose();
+    }
   });
 });

@@ -3,10 +3,7 @@ import { constants as fsConstants } from "node:fs";
 import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { acquireFlock } from "./flock.js";
-import {
-  CHECKPOINT_INJECTION_MAX_BYTES,
-  checkpointContextMessageBytes,
-} from "./checkpoint-context.js";
+import { CHECKPOINT_INJECTION_MAX_BYTES, checkpointContextMessageBytes } from "./checkpoint-context.js";
 import { abortReason, throwIfAborted } from "./workspace-path.js";
 
 export { CHECKPOINT_INJECTION_MAX_BYTES };
@@ -70,7 +67,6 @@ export interface CheckpointSnapshot extends CheckpointDraft {
 export interface CheckpointDocumentV1 {
   schemaVersion: 1;
   current: CheckpointSnapshot | null;
-  /** Previous versions, newest first. */
   history: CheckpointSnapshot[];
 }
 
@@ -94,255 +90,133 @@ export interface CheckpointFailure {
   error: { code: CheckpointStoreErrorCode; message: string };
 }
 
-export type CheckpointCurrentResult =
-  | { ok: true; current: CheckpointSnapshot | null }
-  | CheckpointFailure;
-export type CheckpointVersionResult =
-  | { ok: true; checkpoint: CheckpointSnapshot }
-  | CheckpointFailure;
+export type CheckpointCurrentResult = { ok: true; current: CheckpointSnapshot | null } | CheckpointFailure;
+export type CheckpointVersionResult = { ok: true; checkpoint: CheckpointSnapshot } | CheckpointFailure;
 export type CheckpointSaveResult = CheckpointVersionResult;
 
 export interface CheckpointSaveInput {
   expectedVersion: number | null;
   draft: CheckpointDraft;
-  /** Supplied by the application, never by model input. */
   sourceThreadId: string;
-  /** Supplied by the application, never by model input. Invalid or oversized pins are omitted. */
   realityPins?: CheckpointRealityPins;
 }
 
 export interface WorkspaceCheckpointStore {
   getCurrent(signal?: AbortSignal): Promise<CheckpointCurrentResult>;
   getVersion(version: number, signal?: AbortSignal): Promise<CheckpointVersionResult>;
-  saveNextVersion(
-    input: CheckpointSaveInput,
-    signal?: AbortSignal,
-  ): Promise<CheckpointSaveResult>;
+  saveNextVersion(input: CheckpointSaveInput, signal?: AbortSignal): Promise<CheckpointSaveResult>;
 }
 
 export class CheckpointStoreError extends Error {
-  readonly code: CheckpointStoreErrorCode;
-
-  constructor(code: CheckpointStoreErrorCode, message: string) {
+  constructor(readonly code: CheckpointStoreErrorCode, message: string) {
     super(message);
     this.name = "CheckpointStoreError";
-    this.code = code;
   }
 }
 
 const neverAborted = new AbortController().signal;
-const EMPTY_DOCUMENT: CheckpointDocumentV1 = {
-  schemaVersion: 1,
-  current: null,
-  history: [],
-};
+const EMPTY_DOCUMENT: CheckpointDocumentV1 = { schemaVersion: 1, current: null, history: [] };
+const DRAFT_KEYS = ["status", "goal", "currentPhase", "summary", "completed", "inProgress", "nextActions", "blockers", "artifacts"] as const;
 
-function fail(code: CheckpointStoreErrorCode, message: string): CheckpointFailure {
-  return { ok: false, error: { code, message } };
-}
-
+const fail = (code: CheckpointStoreErrorCode, message: string): CheckpointFailure => ({ ok: false, error: { code, message } });
 function raise(code: CheckpointStoreErrorCode, message: string): never {
   throw new CheckpointStoreError(code, message);
 }
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function assertKeys(value: Record<string, unknown>, allowed: readonly string[], field: string, code: CheckpointStoreErrorCode): void {
+  if (Object.keys(value).some(key => !allowed.includes(key))) raise(code, `${field} contains unsupported fields`);
 }
 
-function assertKeys(
+function validateBody(
   value: Record<string, unknown>,
-  allowed: readonly string[],
-  field: string,
-  code: CheckpointStoreErrorCode = "CHECKPOINT_INVALID_INPUT",
-): void {
-  if (Object.keys(value).some((key) => !allowed.includes(key))) {
-    raise(code, `${field} contains unsupported fields`);
-  }
-}
-
-function validateText(value: unknown, field: string, maxBytes: number): string {
-  if (typeof value !== "string" || value.trim().length === 0) {
-    raise("CHECKPOINT_INVALID_INPUT", `${field} must be a non-empty string`);
-  }
-  if (Buffer.byteLength(value, "utf8") > maxBytes) {
-    raise("CHECKPOINT_TOO_LARGE", `${field} exceeds the ${maxBytes}-byte limit`);
-  }
-  return value;
-}
-
-function validateTextList(value: unknown, field: string): string[] {
-  if (!Array.isArray(value)) raise("CHECKPOINT_INVALID_INPUT", `${field} must be an array`);
-  return value.map((item, index) =>
-    validateText(item, `${field}[${index}]`, CHECKPOINT_LIMITS.listItemBytes),
-  );
-}
-
-function validateStatus(value: unknown): CheckpointStatus {
-  if (value === "active" || value === "paused" || value === "completed") return value;
-  raise("CHECKPOINT_INVALID_INPUT", "status must be active, paused, or completed");
-}
-
-function validateDraft(value: unknown): CheckpointDraft {
-  if (!isRecord(value)) raise("CHECKPOINT_INVALID_INPUT", "draft must be an object");
-  assertKeys(
-    value,
-    ["status", "goal", "currentPhase", "summary", "completed", "inProgress", "nextActions", "blockers", "artifacts"],
-    "draft",
-  );
-  const completed = validateTextList(value.completed, "completed");
-  const inProgress = validateTextList(value.inProgress, "inProgress");
-  const nextActions = validateTextList(value.nextActions, "nextActions");
-  const blockers = validateTextList(value.blockers, "blockers");
+  invalidCode: CheckpointStoreErrorCode,
+  tooLargeCode: CheckpointStoreErrorCode,
+): CheckpointDraft {
+  const checkText = (raw: unknown, field: string, maxBytes: number): string => {
+    if (typeof raw !== "string" || raw.trim().length === 0) raise(invalidCode, `${field} must be a non-empty string`);
+    if (Buffer.byteLength(raw, "utf8") > maxBytes) raise(tooLargeCode, `${field} exceeds the ${maxBytes}-byte limit`);
+    return raw;
+  };
+  const checkList = (raw: unknown, field: string): string[] => {
+    if (!Array.isArray(raw)) raise(invalidCode, `${field} must be an array`);
+    return raw.map((item, index) => checkText(item, `${field}[${index}]`, CHECKPOINT_LIMITS.listItemBytes));
+  };
+  const completed = checkList(value.completed, "completed");
+  const inProgress = checkList(value.inProgress, "inProgress");
+  const nextActions = checkList(value.nextActions, "nextActions");
+  const blockers = checkList(value.blockers, "blockers");
   if (completed.length + inProgress.length + nextActions.length + blockers.length > CHECKPOINT_LIMITS.listMaxItems) {
-    raise("CHECKPOINT_TOO_LARGE", `Checkpoint lists may contain at most ${CHECKPOINT_LIMITS.listMaxItems} items in total`);
+    raise(tooLargeCode, `Checkpoint lists may contain at most ${CHECKPOINT_LIMITS.listMaxItems} items in total`);
   }
   if (!Array.isArray(value.artifacts) || value.artifacts.length > CHECKPOINT_LIMITS.artifactMaxEntries) {
-    raise("CHECKPOINT_INVALID_INPUT", `artifacts must be an array with at most ${CHECKPOINT_LIMITS.artifactMaxEntries} entries`);
+    raise(invalidCode, `artifacts must be an array with at most ${CHECKPOINT_LIMITS.artifactMaxEntries} entries`);
   }
   const artifacts = value.artifacts.map((item, index): CheckpointArtifact => {
-    if (!isRecord(item)) raise("CHECKPOINT_INVALID_INPUT", `artifacts[${index}] must be an object`);
-    assertKeys(item, ["label", "path", "note"], `artifacts[${index}]`);
-    const label = validateText(item.label, `artifacts[${index}].label`, CHECKPOINT_LIMITS.artifactLabelBytes);
-    const path = validateText(item.path, `artifacts[${index}].path`, CHECKPOINT_LIMITS.artifactPathBytes);
-    const note = item.note === undefined
-      ? undefined
-      : validateText(item.note, `artifacts[${index}].note`, CHECKPOINT_LIMITS.artifactNoteBytes);
-    if (path.includes("\0")) raise("CHECKPOINT_INVALID_INPUT", "Artifact paths must not contain NUL bytes");
+    if (!isRecord(item)) raise(invalidCode, `artifacts[${index}] must be an object`);
+    assertKeys(item, ["label", "path", "note"], `artifacts[${index}]`, invalidCode);
+    const label = checkText(item.label, `artifacts[${index}].label`, CHECKPOINT_LIMITS.artifactLabelBytes);
+    const path = checkText(item.path, `artifacts[${index}].path`, CHECKPOINT_LIMITS.artifactPathBytes);
+    const note = item.note === undefined ? undefined : checkText(item.note, `artifacts[${index}].note`, CHECKPOINT_LIMITS.artifactNoteBytes);
+    if (path.includes("\0")) raise(invalidCode, "Artifact paths must not contain NUL bytes");
     return { label, path, ...(note === undefined ? {} : { note }) };
   });
-  const currentPhase = value.currentPhase === undefined
-    ? undefined
-    : validateText(value.currentPhase, "currentPhase", CHECKPOINT_LIMITS.phaseBytes);
+  const status = value.status === "active" || value.status === "paused" || value.status === "completed"
+    ? value.status
+    : raise(invalidCode, "status must be active, paused, or completed");
+  const currentPhase = value.currentPhase === undefined ? undefined : checkText(value.currentPhase, "currentPhase", CHECKPOINT_LIMITS.phaseBytes);
   const draft: CheckpointDraft = {
-    status: validateStatus(value.status),
-    goal: validateText(value.goal, "goal", CHECKPOINT_LIMITS.goalBytes),
+    status,
+    goal: checkText(value.goal, "goal", CHECKPOINT_LIMITS.goalBytes),
     ...(currentPhase === undefined ? {} : { currentPhase }),
-    summary: validateText(value.summary, "summary", CHECKPOINT_LIMITS.summaryBytes),
-    completed,
-    inProgress,
-    nextActions,
-    blockers,
-    artifacts,
+    summary: checkText(value.summary, "summary", CHECKPOINT_LIMITS.summaryBytes),
+    completed, inProgress, nextActions, blockers, artifacts,
   };
   if (Buffer.byteLength(JSON.stringify(draft), "utf8") > CHECKPOINT_SNAPSHOT_MAX_BYTES) {
-    raise("CHECKPOINT_TOO_LARGE", `Checkpoint snapshot exceeds the ${CHECKPOINT_SNAPSHOT_MAX_BYTES}-byte limit`);
+    raise(tooLargeCode, `Checkpoint snapshot exceeds the ${CHECKPOINT_SNAPSHOT_MAX_BYTES}-byte limit`);
   }
   return draft;
-}
-
-function validateTimestamp(value: unknown, field: string): string {
-  if (typeof value !== "string" || Number.isNaN(Date.parse(value))) {
-    raise("CHECKPOINT_FILE_INVALID", `${field} must be an ISO timestamp`);
-  }
-  return value;
 }
 
 function parseRealityPins(value: unknown): CheckpointRealityPins | undefined {
   if (!isRecord(value) || Object.keys(value).length !== 1 || !isRecord(value.git)) return undefined;
   const git = value.git;
-  if (Object.keys(git).some((key) => !["head", "branch", "dirty", "observedAt"].includes(key))) return undefined;
+  if (Object.keys(git).some(key => !["head", "branch", "dirty", "observedAt"].includes(key))) return undefined;
   if (typeof git.head !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(git.head)) return undefined;
-  if (git.branch !== null &&
-    (typeof git.branch !== "string" || git.branch.length === 0 || Buffer.byteLength(git.branch, "utf8") > 256 || /[\x00-\x1f\x7f]/.test(git.branch))) return undefined;
-  if (typeof git.dirty !== "boolean") return undefined;
-  if (typeof git.observedAt !== "string" ||
-    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(git.observedAt) ||
-    Number.isNaN(Date.parse(git.observedAt)) ||
-    new Date(git.observedAt).toISOString() !== git.observedAt) return undefined;
-  return { git: {
-    head: git.head,
-    branch: git.branch,
-    dirty: git.dirty,
-    observedAt: git.observedAt,
-  } };
-}
-
-function validateStoredText(value: unknown, field: string, maxBytes: number): string {
-  if (typeof value !== "string" || value.trim().length === 0 || Buffer.byteLength(value, "utf8") > maxBytes) {
-    raise("CHECKPOINT_FILE_INVALID", `${field} is invalid or exceeds its size limit`);
-  }
-  return value;
-}
-
-function validateStoredTextList(value: unknown, field: string): string[] {
-  if (!Array.isArray(value)) raise("CHECKPOINT_FILE_INVALID", `${field} must be an array`);
-  return value.map((item, index) =>
-    validateStoredText(item, `${field}[${index}]`, CHECKPOINT_LIMITS.listItemBytes),
-  );
+  if (git.branch !== null && (typeof git.branch !== "string" || !git.branch || Buffer.byteLength(git.branch, "utf8") > 256 || /[\x00-\x1f\x7f]/.test(git.branch))) return undefined;
+  if (typeof git.dirty !== "boolean" || typeof git.observedAt !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(git.observedAt) ||
+      Number.isNaN(Date.parse(git.observedAt)) || new Date(git.observedAt).toISOString() !== git.observedAt) return undefined;
+  return { git: { head: git.head, branch: git.branch, dirty: git.dirty, observedAt: git.observedAt } };
 }
 
 function validateSnapshot(value: unknown): CheckpointSnapshot {
   if (!isRecord(value)) raise("CHECKPOINT_FILE_INVALID", "Checkpoint snapshot must be an object");
-  assertKeys(
-    value,
-    ["id", "version", "status", "goal", "currentPhase", "summary", "completed", "inProgress", "nextActions", "blockers", "artifacts", "source", "createdAt", "updatedAt", "realityPins"],
-    "checkpoint snapshot",
-    "CHECKPOINT_FILE_INVALID",
-  );
-  if (typeof value.id !== "string" || value.id.trim().length === 0) {
-    raise("CHECKPOINT_FILE_INVALID", "Checkpoint id must be non-empty");
-  }
-  if (!Number.isSafeInteger(value.version) || (value.version as number) < 1) {
-    raise("CHECKPOINT_FILE_INVALID", "Checkpoint version must be a positive integer");
-  }
+  assertKeys(value, [...DRAFT_KEYS, "id", "version", "source", "createdAt", "updatedAt", "realityPins"], "checkpoint snapshot", "CHECKPOINT_FILE_INVALID");
+  if (typeof value.id !== "string" || !value.id.trim()) raise("CHECKPOINT_FILE_INVALID", "Checkpoint id must be non-empty");
+  if (!Number.isSafeInteger(value.version) || (value.version as number) < 1) raise("CHECKPOINT_FILE_INVALID", "Checkpoint version must be a positive integer");
   if (!isRecord(value.source)) raise("CHECKPOINT_FILE_INVALID", "Checkpoint source must be an object");
   assertKeys(value.source, ["threadId"], "checkpoint source", "CHECKPOINT_FILE_INVALID");
-  if (typeof value.source.threadId !== "string" || value.source.threadId.trim().length === 0) {
-    raise("CHECKPOINT_FILE_INVALID", "Checkpoint source threadId must be non-empty");
-  }
-  const completed = validateStoredTextList(value.completed, "completed");
-  const inProgress = validateStoredTextList(value.inProgress, "inProgress");
-  const nextActions = validateStoredTextList(value.nextActions, "nextActions");
-  const blockers = validateStoredTextList(value.blockers, "blockers");
-  if (completed.length + inProgress.length + nextActions.length + blockers.length > CHECKPOINT_LIMITS.listMaxItems) {
-    raise("CHECKPOINT_FILE_INVALID", `Checkpoint lists exceed the ${CHECKPOINT_LIMITS.listMaxItems}-item limit`);
-  }
-  if (!Array.isArray(value.artifacts) || value.artifacts.length > CHECKPOINT_LIMITS.artifactMaxEntries) {
-    raise("CHECKPOINT_FILE_INVALID", `Checkpoint artifacts exceed the ${CHECKPOINT_LIMITS.artifactMaxEntries}-entry limit`);
-  }
-  const artifacts = value.artifacts.map((item, index): CheckpointArtifact => {
-    if (!isRecord(item)) raise("CHECKPOINT_FILE_INVALID", `artifacts[${index}] must be an object`);
-    assertKeys(item, ["label", "path", "note"], `artifacts[${index}]`, "CHECKPOINT_FILE_INVALID");
-    const label = validateStoredText(item.label, `artifacts[${index}].label`, CHECKPOINT_LIMITS.artifactLabelBytes);
-    const path = validateStoredText(item.path, `artifacts[${index}].path`, CHECKPOINT_LIMITS.artifactPathBytes);
-    const note = item.note === undefined
-      ? undefined
-      : validateStoredText(item.note, `artifacts[${index}].note`, CHECKPOINT_LIMITS.artifactNoteBytes);
-    if (path.includes("\0")) raise("CHECKPOINT_FILE_INVALID", "Artifact path contains a NUL byte");
-    return { label, path, ...(note === undefined ? {} : { note }) };
-  });
-  const currentPhase = value.currentPhase === undefined
-    ? undefined
-    : validateStoredText(value.currentPhase, "currentPhase", CHECKPOINT_LIMITS.phaseBytes);
+  if (typeof value.source.threadId !== "string" || !value.source.threadId.trim()) raise("CHECKPOINT_FILE_INVALID", "Checkpoint source threadId must be non-empty");
+  const checkTime = (raw: unknown, field: string) => {
+    if (typeof raw !== "string" || Number.isNaN(Date.parse(raw))) raise("CHECKPOINT_FILE_INVALID", `${field} must be an ISO timestamp`);
+    return raw;
+  };
+  const body = validateBody(value, "CHECKPOINT_FILE_INVALID", "CHECKPOINT_FILE_INVALID");
   const realityPins = value.realityPins === undefined ? undefined : parseRealityPins(value.realityPins);
-  if (value.realityPins !== undefined && realityPins === undefined) {
-    raise("CHECKPOINT_FILE_INVALID", "Checkpoint Git reality pin is invalid");
-  }
+  if (value.realityPins !== undefined && realityPins === undefined) raise("CHECKPOINT_FILE_INVALID", "Checkpoint Git reality pin is invalid");
   const snapshot: CheckpointSnapshot = {
+    ...body,
     id: value.id,
     version: value.version as number,
-    status: (() => {
-      if (value.status === "active" || value.status === "paused" || value.status === "completed") return value.status;
-      raise("CHECKPOINT_FILE_INVALID", "Checkpoint status is invalid");
-    })(),
-    goal: validateStoredText(value.goal, "goal", CHECKPOINT_LIMITS.goalBytes),
-    ...(currentPhase === undefined ? {} : { currentPhase }),
-    summary: validateStoredText(value.summary, "summary", CHECKPOINT_LIMITS.summaryBytes),
-    completed,
-    inProgress,
-    nextActions,
-    blockers,
-    artifacts,
     source: { threadId: value.source.threadId },
-    createdAt: validateTimestamp(value.createdAt, "createdAt"),
-    updatedAt: validateTimestamp(value.updatedAt, "updatedAt"),
+    createdAt: checkTime(value.createdAt, "createdAt"),
+    updatedAt: checkTime(value.updatedAt, "updatedAt"),
     ...(realityPins === undefined ? {} : { realityPins }),
   };
-  if (Buffer.byteLength(JSON.stringify(snapshot), "utf8") > CHECKPOINT_SNAPSHOT_MAX_BYTES) {
+  if (Buffer.byteLength(JSON.stringify(snapshot), "utf8") > CHECKPOINT_SNAPSHOT_MAX_BYTES ||
+      checkpointContextMessageBytes(snapshot) > CHECKPOINT_INJECTION_MAX_BYTES) {
     raise("CHECKPOINT_FILE_INVALID", "Checkpoint snapshot exceeds the size limit");
-  }
-  if (checkpointContextMessageBytes(snapshot) > CHECKPOINT_INJECTION_MAX_BYTES) {
-    raise("CHECKPOINT_FILE_INVALID", "Checkpoint context message exceeds the injection size limit");
   }
   return snapshot;
 }
@@ -350,17 +224,13 @@ function validateSnapshot(value: unknown): CheckpointSnapshot {
 export function validateCheckpointDocument(value: unknown): CheckpointDocumentV1 {
   if (!isRecord(value)) raise("CHECKPOINT_FILE_INVALID", "Checkpoint file must contain a JSON object");
   assertKeys(value, ["schemaVersion", "current", "history"], "checkpoint file", "CHECKPOINT_FILE_INVALID");
-  if (value.schemaVersion !== 1) {
-    raise("CHECKPOINT_VERSION_UNSUPPORTED", "Unsupported checkpoint file schema version");
-  }
+  if (value.schemaVersion !== 1) raise("CHECKPOINT_VERSION_UNSUPPORTED", "Unsupported checkpoint file schema version");
   if (!Array.isArray(value.history) || value.history.length > CHECKPOINT_HISTORY_MAX_ENTRIES) {
     raise("CHECKPOINT_FILE_INVALID", `Checkpoint history must contain at most ${CHECKPOINT_HISTORY_MAX_ENTRIES} entries`);
   }
   const current = value.current === null ? null : validateSnapshot(value.current);
   const history = value.history.map(validateSnapshot);
-  if (current === null && history.length > 0) {
-    raise("CHECKPOINT_FILE_INVALID", "Checkpoint history cannot exist without a current checkpoint");
-  }
+  if (current === null && history.length > 0) raise("CHECKPOINT_FILE_INVALID", "Checkpoint history cannot exist without a current checkpoint");
   if (current !== null) {
     let expectedVersion = current.version - 1;
     for (const snapshot of history) {
@@ -371,12 +241,6 @@ export function validateCheckpointDocument(value: unknown): CheckpointDocumentV1
     }
   }
   return { schemaVersion: 1, current, history };
-}
-
-function filesystemCode(error: unknown): string | undefined {
-  return typeof error === "object" && error !== null && "code" in error
-    ? String(error.code)
-    : undefined;
 }
 
 function errorResult(error: unknown, signal: AbortSignal, writing: boolean): CheckpointFailure {
@@ -396,10 +260,7 @@ export class WorkspaceCheckpointStoreImpl implements WorkspaceCheckpointStore {
   readonly #generateId: () => string;
   #commitUncertain = false;
 
-  constructor(
-    filePath: string,
-    options: { now?: () => Date; generateId?: () => string } = {},
-  ) {
+  constructor(filePath: string, options: { now?: () => Date; generateId?: () => string } = {}) {
     this.#file = resolve(filePath);
     this.#root = dirname(dirname(this.#file));
     this.#lockFile = `${this.#file}.lock`;
@@ -408,43 +269,29 @@ export class WorkspaceCheckpointStoreImpl implements WorkspaceCheckpointStore {
   }
 
   async getCurrent(signal: AbortSignal = neverAborted): Promise<CheckpointCurrentResult> {
-    try {
-      const document = await this.#load(signal);
-      return { ok: true, current: document.current };
-    } catch (error) {
-      return errorResult(error, signal, false);
-    }
+    try { return { ok: true, current: (await this.#load(signal)).current }; }
+    catch (error) { return errorResult(error, signal, false); }
   }
 
   async getVersion(version: number, signal: AbortSignal = neverAborted): Promise<CheckpointVersionResult> {
-    if (!Number.isSafeInteger(version) || version < 1) {
-      return fail("CHECKPOINT_INVALID_INPUT", "version must be a positive integer");
-    }
+    if (!Number.isSafeInteger(version) || version < 1) return fail("CHECKPOINT_INVALID_INPUT", "version must be a positive integer");
     try {
       const document = await this.#load(signal);
-      const checkpoint = [document.current, ...document.history]
-        .find((entry) => entry?.version === version);
-      return checkpoint === undefined || checkpoint === null
-        ? fail("CHECKPOINT_VERSION_NOT_FOUND", `Checkpoint version ${version} is not available`)
-        : { ok: true, checkpoint };
-    } catch (error) {
-      return errorResult(error, signal, false);
-    }
+      const checkpoint = [document.current, ...document.history].find(entry => entry?.version === version);
+      return checkpoint ? { ok: true, checkpoint } : fail("CHECKPOINT_VERSION_NOT_FOUND", `Checkpoint version ${version} is not available`);
+    } catch (error) { return errorResult(error, signal, false); }
   }
 
-  async saveNextVersion(
-    input: CheckpointSaveInput,
-    signal: AbortSignal = neverAborted,
-  ): Promise<CheckpointSaveResult> {
+  async saveNextVersion(input: CheckpointSaveInput, signal: AbortSignal = neverAborted): Promise<CheckpointSaveResult> {
     try {
-      if (!isRecord(input) || (input.expectedVersion !== null &&
-        (!Number.isSafeInteger(input.expectedVersion) || input.expectedVersion < 1))) {
+      if (!isRecord(input) || (input.expectedVersion !== null && (!Number.isSafeInteger(input.expectedVersion) || input.expectedVersion < 1))) {
         raise("CHECKPOINT_INVALID_INPUT", "expectedVersion must be null or a positive integer");
       }
-      if (typeof input.sourceThreadId !== "string" || input.sourceThreadId.trim().length === 0) {
-        raise("CHECKPOINT_INVALID_INPUT", "sourceThreadId must be non-empty");
-      }
-      const draft = validateDraft(input.draft);
+      if (typeof input.sourceThreadId !== "string" || !input.sourceThreadId.trim()) raise("CHECKPOINT_INVALID_INPUT", "sourceThreadId must be non-empty");
+      if (!isRecord(input.draft)) raise("CHECKPOINT_INVALID_INPUT", "draft must be an object");
+      assertKeys(input.draft, DRAFT_KEYS, "draft", "CHECKPOINT_INVALID_INPUT");
+      const draft = validateBody(input.draft, "CHECKPOINT_INVALID_INPUT", "CHECKPOINT_TOO_LARGE");
+
       await this.#ensureDirectory(signal);
       const lock = await acquireFlock(this.#lockFile, signal);
       try {
@@ -453,10 +300,7 @@ export class WorkspaceCheckpointStoreImpl implements WorkspaceCheckpointStore {
         const document = await this.#load(signal);
         const currentVersion = document.current?.version ?? null;
         if (currentVersion !== input.expectedVersion) {
-          return fail(
-            "CHECKPOINT_VERSION_CONFLICT",
-            `Current checkpoint version is ${currentVersion ?? "none"}; expected ${input.expectedVersion ?? "none"}`,
-          );
+          return fail("CHECKPOINT_VERSION_CONFLICT", `Current checkpoint version is ${currentVersion ?? "none"}; expected ${input.expectedVersion ?? "none"}`);
         }
         const timestamp = this.#now().toISOString();
         const checkpoint: CheckpointSnapshot = {
@@ -477,16 +321,14 @@ export class WorkspaceCheckpointStoreImpl implements WorkspaceCheckpointStore {
         if (pin !== undefined) {
           const pinned = { ...checkpoint, realityPins: pin };
           if (Buffer.byteLength(JSON.stringify(pinned), "utf8") <= CHECKPOINT_SNAPSHOT_MAX_BYTES &&
-            checkpointContextMessageBytes(pinned) <= CHECKPOINT_INJECTION_MAX_BYTES) {
+              checkpointContextMessageBytes(pinned) <= CHECKPOINT_INJECTION_MAX_BYTES) {
             checkpoint.realityPins = pin;
           }
         }
         const next: CheckpointDocumentV1 = {
           schemaVersion: 1,
           current: checkpoint,
-          history: document.current === null
-            ? []
-            : [document.current, ...document.history].slice(0, CHECKPOINT_HISTORY_MAX_ENTRIES),
+          history: document.current === null ? [] : [document.current, ...document.history].slice(0, CHECKPOINT_HISTORY_MAX_ENTRIES),
         };
         const serialized = `${JSON.stringify(next)}\n`;
         if (Buffer.byteLength(serialized, "utf8") > CHECKPOINT_FILE_MAX_BYTES) {
@@ -497,50 +339,7 @@ export class WorkspaceCheckpointStoreImpl implements WorkspaceCheckpointStore {
       } finally {
         await lock.release();
       }
-    } catch (error) {
-      return errorResult(error, signal, true);
-    }
-  }
-
-  async #load(signal: AbortSignal): Promise<CheckpointDocumentV1> {
-    throwIfAborted(signal);
-    await this.#inspectRoot(signal);
-    const directory = dirname(this.#file);
-    let directoryDetails;
-    try {
-      directoryDetails = await lstat(directory);
-    } catch (error) {
-      if (signal.aborted) throw abortReason(signal);
-      if (filesystemCode(error) === "ENOENT") return { ...EMPTY_DOCUMENT };
-      throw error;
-    }
-    throwIfAborted(signal);
-    if (directoryDetails.isSymbolicLink()) raise("CHECKPOINT_SYMLINK_NOT_ALLOWED", "Checkpoint directory must not be a symlink");
-    if (!directoryDetails.isDirectory()) raise("CHECKPOINT_FILE_INVALID", "Checkpoint path is not a directory");
-
-    let fileDetails;
-    try {
-      fileDetails = await lstat(this.#file);
-    } catch (error) {
-      if (signal.aborted) throw abortReason(signal);
-      if (filesystemCode(error) === "ENOENT") return { ...EMPTY_DOCUMENT };
-      throw error;
-    }
-    throwIfAborted(signal);
-    if (fileDetails.isSymbolicLink()) raise("CHECKPOINT_SYMLINK_NOT_ALLOWED", "Checkpoint file must not be a symlink");
-    if (!fileDetails.isFile()) raise("CHECKPOINT_FILE_INVALID", "Checkpoint path is not a regular file");
-    if (fileDetails.size > CHECKPOINT_FILE_MAX_BYTES) {
-      raise("CHECKPOINT_TOO_LARGE", `Checkpoint file exceeds the ${CHECKPOINT_FILE_MAX_BYTES}-byte limit`);
-    }
-    const text = await readFile(this.#file, "utf8");
-    throwIfAborted(signal);
-    let value: unknown;
-    try {
-      value = JSON.parse(text) as unknown;
-    } catch {
-      raise("CHECKPOINT_FILE_INVALID", "Checkpoint file must contain valid JSON");
-    }
-    return validateCheckpointDocument(value);
+    } catch (error) { return errorResult(error, signal, true); }
   }
 
   async #inspectRoot(signal: AbortSignal): Promise<void> {
@@ -551,15 +350,40 @@ export class WorkspaceCheckpointStoreImpl implements WorkspaceCheckpointStore {
     if (!details.isDirectory()) raise("CHECKPOINT_READ_FAILED", "Workspace is not a directory");
   }
 
+  async #load(signal: AbortSignal): Promise<CheckpointDocumentV1> {
+    await this.#inspectRoot(signal);
+    const lstatOrNull = async (target: string) => {
+      try { return await lstat(target); }
+      catch (error) {
+        if (signal.aborted) throw abortReason(signal);
+        if (isRecord(error) && error.code === "ENOENT") return null;
+        throw error;
+      }
+    };
+    const directoryDetails = await lstatOrNull(dirname(this.#file));
+    throwIfAborted(signal);
+    if (!directoryDetails) return { ...EMPTY_DOCUMENT };
+    if (directoryDetails.isSymbolicLink()) raise("CHECKPOINT_SYMLINK_NOT_ALLOWED", "Checkpoint directory must not be a symlink");
+    if (!directoryDetails.isDirectory()) raise("CHECKPOINT_FILE_INVALID", "Checkpoint path is not a directory");
+
+    const fileDetails = await lstatOrNull(this.#file);
+    throwIfAborted(signal);
+    if (!fileDetails) return { ...EMPTY_DOCUMENT };
+    if (fileDetails.isSymbolicLink()) raise("CHECKPOINT_SYMLINK_NOT_ALLOWED", "Checkpoint file must not be a symlink");
+    if (!fileDetails.isFile()) raise("CHECKPOINT_FILE_INVALID", "Checkpoint path is not a regular file");
+    if (fileDetails.size > CHECKPOINT_FILE_MAX_BYTES) raise("CHECKPOINT_TOO_LARGE", `Checkpoint file exceeds the ${CHECKPOINT_FILE_MAX_BYTES}-byte limit`);
+
+    const text = await readFile(this.#file, "utf8");
+    throwIfAborted(signal);
+    let value: unknown;
+    try { value = JSON.parse(text) as unknown; } catch { raise("CHECKPOINT_FILE_INVALID", "Checkpoint file must contain valid JSON"); }
+    return validateCheckpointDocument(value);
+  }
+
   async #ensureDirectory(signal: AbortSignal): Promise<void> {
     await this.#inspectRoot(signal);
     const directory = dirname(this.#file);
-    try {
-      await mkdir(directory, { recursive: true });
-    } catch (error) {
-      if (signal.aborted) throw abortReason(signal);
-      throw error;
-    }
+    await mkdir(directory, { recursive: true }).catch(error => { if (signal.aborted) throw abortReason(signal); throw error; });
     throwIfAborted(signal);
     const details = await lstat(directory);
     if (details.isSymbolicLink()) raise("CHECKPOINT_SYMLINK_NOT_ALLOWED", "Checkpoint directory must not be a symlink");
@@ -577,11 +401,7 @@ export class WorkspaceCheckpointStoreImpl implements WorkspaceCheckpointStore {
     let created = false;
     let renamed = false;
     try {
-      handle = await open(
-        temporary,
-        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
-        0o600,
-      );
+      handle = await open(temporary, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600);
       created = true;
       throwIfAborted(signal);
       await handle.writeFile(serialized, "utf8");
@@ -593,8 +413,8 @@ export class WorkspaceCheckpointStoreImpl implements WorkspaceCheckpointStore {
       renamed = true;
       created = false;
       if (process.platform !== "win32") {
-        const handle = await open(directory, "r");
-        try { await handle.sync(); } finally { await handle.close(); }
+        const dirHandle = await open(directory, "r");
+        try { await dirHandle.sync(); } finally { await dirHandle.close(); }
       }
     } catch (error) {
       if (handle) await handle.close().catch(() => undefined);

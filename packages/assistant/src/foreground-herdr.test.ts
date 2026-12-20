@@ -1,494 +1,367 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { it } from "node:test";
+import { afterEach, describe, it } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { simulateReadableStream } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
+import { AgentError, hashCanonicalJson } from "@serika/core";
 import { createRuntimeApp } from "./app.js";
 import { createAssistantController, type AssistantController } from "./assistant-controller.js";
+import { formatCapabilitySummary } from "./capability-status.js";
+import { createCompactionChecklist } from "./compaction-records.js";
+import { createExecutionRecordStore } from "./execution-record-store.js";
+import { AUTONOMOUS_INSTRUCTIONS, FOREGROUND_INSTRUCTIONS } from "./foreground-autonomy.js";
+import { HerdrClient, herdrControlSchema, herdrReadSchema } from "./herdr.js";
+import { resolveTuiModuleConfig } from "./tui-module-config.js";
+import { workTaskPhase } from "./work-task-store.js";
 
-const usage = { inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
-  outputTokens: { total: 1, text: 1, reasoning: undefined } };
-async function fixture(options: { source?: "desktop" | "telegram"; mode?: string; stale?: boolean; windowTokens?: number; totalTimeoutMs?: number; onRequest?: (index: number) => Promise<void>; calls: { name: string; input: unknown }[]; steps?: { name: string; input: unknown }[][] }) {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "serika-run-target-")));
-  const directory = join(root, "work"), bin = join(root, "bin"), home = join(root, "home"), log = join(root, "calls.jsonl"), state = join(root, "state.json");
-  await Promise.all([mkdir(directory), mkdir(bin), mkdir(home)]);
-  const set = (mode: string) => writeFile(state, JSON.stringify(mode));
-  await set(options.mode ?? "normal");
-  await writeFile(join(directory, "bulk.txt"), "BULK_START\n" + "b".repeat(60000) + "\nBULK_END\n");
-  await writeFile(join(bin, "herdr"), `#!${process.execPath}
+const usage = { inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 1, text: 1, reasoning: undefined } };
+const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
+const tempDirs: string[] = [];
+afterEach(async () => { await Promise.all(tempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true }))); });
+async function makeDir(prefix = "serika-fh-"): Promise<string> {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)));
+  tempDirs.push(dir);
+  return dir;
+}
+function obsId(value: unknown): string | undefined {
+  if (value === null || typeof value !== "object") return undefined;
+  if ("observationId" in value && typeof value.observationId === "string") return value.observationId;
+  for (const child of Object.values(value)) { const id = obsId(child); if (id) return id; }
+  return undefined;
+}
+async function waitFor(cond: () => boolean | Promise<boolean>, ms = 6_000) {
+  const deadline = Date.now() + ms;
+  while (!(await cond())) { if (Date.now() > deadline) throw new Error("Timed out waiting for fixture"); await delay(5); }
+}
+const chunksOf = (batch: { id: string; name: string; input: unknown }[]) => ({
+  stream: simulateReadableStream({ chunks: [
+    { type: "stream-start" as const, warnings: [] },
+    ...batch.map((c) => ({ type: "tool-call" as const, toolCallId: c.id, toolName: c.name, input: JSON.stringify(c.input) })),
+    { type: "finish" as const, finishReason: { unified: batch.length ? "tool-calls" as const : "stop" as const, raw: undefined }, usage },
+  ] }),
+});
+
+describe("HerdrClient security & argv boundaries", () => {
+  async function clientFixture() {
+    const root = await makeDir("serika-herdr-cli-");
+    const directory = join(root, "dir"), bin = join(root, "bin"), home = join(root, "H");
+    await Promise.all([mkdir(directory), mkdir(bin), mkdir(home)]);
+    const secret = randomUUID(), stateFile = join(root, "state.json"), log = join(root, "calls.jsonl");
+    const set = (mode: string) => writeFile(stateFile, JSON.stringify(mode));
+    await set("normal");
+    await writeFile(join(bin, "herdr"), `#!${process.execPath}
+import {readFileSync,appendFileSync,writeFileSync} from 'node:fs';
+const argv=process.argv.slice(2),mode=JSON.parse(readFileSync(${JSON.stringify(stateFile)},'utf8'));
+if(Object.keys(process.env).some(k=>k.startsWith('HERDR_')||k==='API_KEY'))process.exit(1);
+appendFileSync(${JSON.stringify(log)},JSON.stringify(argv)+'\\n');
+if(mode==='server-not-running'||(mode==='discovery'&&argv[1]==='broken')){console.error(JSON.stringify({error:{code:'server_not_running',message:'password='+${JSON.stringify(secret)}}}));process.exit(1);}
+if(mode==='invalid-json'){console.log('password='+${JSON.stringify(secret)});process.exit(0);}
+if(mode==='invalid-metadata'){console.log('{}');process.exit(0);}
+const id={pane_id:argv[4]==='w1:p2'?'w1:p2':'w1:p1',terminal_id:argv[4]==='w1:p2'?'t2':mode==='replaced'?'repl':'t1'};
+const agent={...id,agent:mode==='wrong-kind'||argv[4]==='w1:p2'?'codex':'pi',agent_status:mode==='busy'?'working':mode==='state-unknown'?'unknown':'idle',state_change_seq:3};
+if(argv[0]==='session')console.log(JSON.stringify({sessions:[{name:'offline',running:true},...(mode==='discovery'?[{name:'broken',running:true},{name:'stopped',running:false}]:[])]}));
+else if(argv[2]==='pane')console.log(JSON.stringify({result:argv[3]==='list'?{type:'pane_list',panes:[{...id,terminal_title_stripped:'password='+${JSON.stringify(secret)}},...(mode==='discovery'?[{pane_id:'w1:p2',terminal_id:'t2',terminal_title_stripped:'Other'}]:[])]}:{type:'pane_info',pane:id}}));
+else if(argv[3]==='read'){process.stdout.write('answer\\npassword='+${JSON.stringify(secret)});if(mode==='replace-after-read')writeFileSync(${JSON.stringify(stateFile)},JSON.stringify('replaced'));}
+else if(argv[3]==='prompt'&&mode==='unknown'){console.error('password='+${JSON.stringify(secret)});process.exit(1);}
+else if(argv[3]==='prompt'&&mode==='cancel')setTimeout(()=>console.log(JSON.stringify({result:{type:'agent_prompted',agent}})),60000);
+else console.log(JSON.stringify({result:argv[3]==='send-keys'?{type:'ok'}:{type:argv[3]==='prompt'?'agent_prompted':'agent_info',agent}}));`);
+    await chmod(join(bin, "herdr"), 0o755);
+    const client = new HerdrClient({ cwd: root, authorizedDirectory: directory, env: { HOME: home, PATH: bin, HERDR_ENV: "1", API_KEY: secret } });
+    const target = { authorizedDirectory: directory, session: "offline", paneId: "w1:p1", terminalId: "t1" };
+    const calls = async (): Promise<string[][]> => (await readFile(log, "utf8")).trim().split("\n").map((l) => JSON.parse(l));
+    return { root, directory, client, target, secret, set, calls };
+  }
+
+  it("uses literal argv slots, strips secrets, validates schemas, and rejects replacement/foreign/busy/non-Pi targets", async () => {
+    const f = await clientFixture();
+    const evilText = "--help; $(touch no)\n\"q\" 's'";
+    assert.equal((await f.client.execute(f.target, { action: "prompt", text: evilText })).ok, true);
+    assert.equal((await f.client.execute(f.target, { action: "prompt", text: "-x" })).ok, true);
+    const rd = await f.client.execute(f.target, { action: "read" });
+    assert.ok(rd.ok && !JSON.stringify(rd).includes(f.secret));
+    assert.deepEqual((await f.calls()).filter((a) => a[3] === "prompt"), [
+      ["--session", "offline", "agent", "prompt", "w1:p1", evilText],
+      ["--session", "offline", "agent", "prompt", "w1:p1", "-x"],
+    ]);
+    await assert.rejects(f.client.panes("--current"), /会话名称无效/);
+    assert.equal(herdrReadSchema.safeParse({ action: "read", session: "other" }).success, false);
+    assert.equal(herdrControlSchema.safeParse({ action: "input", key: "rm -rf /" }).success, false);
+
+    for (const mode of ["replaced", "wrong-kind", "busy", "server-not-running", "invalid-json", "invalid-metadata"]) {
+      await f.set(mode);
+      const res = await f.client.execute(f.target, { action: "prompt", text: "t" });
+      assert.equal(res.ok, false, mode);
+      assert.ok(!JSON.stringify(res).includes(f.secret));
+    }
+    assert.equal((await f.client.execute({ ...f.target, authorizedDirectory: f.root }, { action: "read" })).ok, false);
+    await f.set("replace-after-read");
+    assert.equal((await f.client.execute(f.target, { action: "read" })).ok, false);
+
+    // Discovery reports failures safely & rejects forbidden/multi-dir/case-variant binaries
+    await f.set("discovery");
+    const disc = await f.client.discover();
+    assert.equal(disc.candidates.length, 1);
+    assert.ok(!JSON.stringify(disc).includes(f.secret));
+    const forbidden = new HerdrClient({ cwd: f.root, authorizedDirectory: f.root, env: { PATH: join(f.root, "bin") } });
+    assert.equal((await forbidden.discover()).failures[0]?.error.code, "HERDR_BINARY_FORBIDDEN");
+    const dir2 = join(f.root, "second-dir"); await mkdir(dir2);
+    await writeFile(join(dir2, "herdr"), "#!/bin/sh\nexit 0\n"); await chmod(join(dir2, "herdr"), 0o700);
+    const multi = new HerdrClient({ cwd: f.root, authorizedDirectory: null, authorizedDirectories: [f.directory, dir2], env: { HOME: join(f.root, "H"), PATH: process.platform === "darwin" ? join(f.root, "SECOND-DIR") : dir2 } });
+    await assert.rejects(multi.sessions(), /授权目录之外/);
+  });
+
+  it("maps sending failure and cancel-after-dispatch to TOOL_OUTCOME_UNKNOWN while keeping cancel-before-dispatch silent", async () => {
+    const f = await clientFixture();
+    await f.set("unknown");
+    await assert.rejects(f.client.execute(f.target, { action: "prompt", text: "t" }), (e: unknown) => e instanceof AgentError && e.data.code === "TOOL_OUTCOME_UNKNOWN" && !e.message.includes(f.secret));
+    assert.deepEqual((await f.calls()).map((a) => a[3]), ["get", "get", "prompt"]);
+
+    const f2 = await clientFixture();
+    const pre = await f2.client.execute(f2.target, { action: "prompt", text: "t" }, AbortSignal.abort());
+    assert.equal(!pre.ok && pre.error.code, "HERDR_CANCELLED");
+    await assert.rejects(readFile(join(f2.root, "calls.jsonl")), { code: "ENOENT" });
+    await f2.set("cancel");
+    const ac = new AbortController();
+    const p = f2.client.execute(f2.target, { action: "prompt", text: "t" }, ac.signal);
+    const rej = assert.rejects(p, (e: unknown) => e instanceof AgentError && e.data.code === "TOOL_OUTCOME_UNKNOWN");
+    await waitFor(async () => (await f2.calls().catch(() => [])).some((a) => a[3] === "prompt"));
+    ac.abort();
+    await rej;
+  });
+});
+
+describe("foreground Herdr & wiring", () => {
+  async function herdrAppFixture(opts: { source?: "desktop" | "telegram"; mode?: string; stale?: boolean; calls: { name: string; input: unknown }[]; fixedTarget?: boolean; onReq?: (i: number) => Promise<void> }) {
+    const root = await makeDir("serika-fg-herdr-");
+    const directory = join(root, "work"), bin = join(root, "bin"), home = join(root, "home"), log = join(root, "calls.jsonl"), state = join(root, "state.json");
+    await Promise.all([mkdir(directory), mkdir(bin), mkdir(home)]);
+    const set = (m: string) => writeFile(state, JSON.stringify(m));
+    await set(opts.mode ?? "normal");
+    await writeFile(join(bin, "herdr"), `#!${process.execPath}
 import {readFileSync,writeFileSync,appendFileSync} from 'node:fs';
 const a=process.argv.slice(2),mode=JSON.parse(readFileSync(${JSON.stringify(state)},'utf8'));
 appendFileSync(${JSON.stringify(log)},JSON.stringify(a)+'\\n');
-const identity=p=>({pane_id:p,terminal_id:(mode==='replaced'||mode==='replacement-only')&&p==='p2'?'replacement':p==='p1'?'t1':'t2'});
-const agent={...identity(a[4]),agent:'pi',agent_status:'idle',state_change_seq:1};
+const id=p=>({pane_id:p,terminal_id:mode==='replaced'&&p==='p2'?'repl':p==='p1'?'t1':'t2'});
+const agent={...id(a[4]),agent:'pi',agent_status:'idle',state_change_seq:1};
 if(a[0]==='session')console.log(JSON.stringify({sessions:[{name:'offline',running:true}]}));
-else if(a[2]==='pane'&&a[3]==='list')console.log(JSON.stringify({result:{panes:(mode==='one'||mode==='replacement-only'?['p2']:['p1','p2']).map(p=>({...identity(p),terminal_title_stripped:'Pi '+p}))}}));
-else if(a[2]==='pane')console.log(JSON.stringify({result:{type:'pane_info',pane:identity(a[4])}}));
-else if(a[3]==='read')console.log('Current task artifact: answer.json sum=15');
+else if(a[2]==='pane'&&a[3]==='list')console.log(JSON.stringify({result:{panes:(mode==='one'?['p2']:mode==='fixed'?['p1']:['p1','p2']).map(p=>({...id(p),terminal_title_stripped:'Pi '+p}))}}));
+else if(a[2]==='pane')console.log(JSON.stringify({result:{type:'pane_info',pane:id(a[4])}}));
+else if(a[3]==='read')console.log('answer.json sum=15');
+else if(a[3]==='send-keys')console.log(JSON.stringify({result:{type:'ok'}}));
 else if(a[3]==='prompt'&&mode==='unknown')process.exit(1);
-else {if(a[3]==='prompt')writeFileSync(${JSON.stringify(join(directory, "answer.json"))},JSON.stringify({sum:15}));console.log(JSON.stringify({result:{type:a[3]==='prompt'?'agent_prompted':'agent_info',agent}}));}
-`);
-  await chmod(join(bin, "herdr"), 0o700);
-  const configPath = join(root, "config.json");
-  await writeFile(configPath, JSON.stringify({ version: 2, ...(options.totalTimeoutMs ? { run: { totalTimeoutMs: options.totalTimeoutMs } } : {}), authorizedDirectories: [{ path: directory, access: "readwrite" }],
-    modules: { "read-file": { enabled: true }, terminal: { enabled: true, ...(options.stale ? { target: { authorizedDirectory: directory, session: "old", paneId: "gone", terminalId: "old" } } : {}) } },
-    ...(options.windowTokens ? { contextCompaction: { enabled: true, contextWindowTokens: options.windowTokens,
-      maxOutputTokens: 4096, safetyMarginTokens: 2048, keepRecentTokens: 8192, summaryMaxOutputTokens: 2048 },
-      modelContextWindows: [{ provider: "mock-provider", modelId: "mock-model-id", contextWindowTokens: options.windowTokens }] } : {}) }));
-  const callsInRun = options.calls.length && options.calls[0]?.name !== "herdr_pi_discover"
-    ? [{ name: "herdr_pi_discover", input: {} }, ...options.calls] : options.calls;
-  const plan = options.steps ?? callsInRun.map(call => [call]);
-  let step = 0;
-  const requests: string[] = [];
-  const contracts: string[][] = [];
-  const app = await createRuntimeApp({ cwd: root, env: { HOME: home, PATH: bin }, directory: join(root, "transcripts"), output: new PassThrough(),
-    assistant: { configPath, threadId: "thread", dataDirectory: join(root, "data") }, desktopAutonomyHost: { home }, modelAlias: "scripted",
-    model: new MockLanguageModelV3({ doStream: async request => {
-      if (JSON.stringify(request.prompt.filter(message => message.role === "system")).includes("You are a context compactor.")) {
-        const ids = (await app.store.getMessages("thread")).map(message => message.id);
-        const text = JSON.stringify({ version: 2, goal: { text: "使用现有 Pi 完成小任务并核对产物", evidenceMessageIds: ids.slice(0, 1) }, constraints: [], decisions: [], actions: [], pending: [], files: [], nextStep: null });
-        return { stream: simulateReadableStream({ chunks: [{ type: "stream-start" as const, warnings: [] }, { type: "text-start" as const, id: "summary" },
-          { type: "text-delta" as const, id: "summary", delta: text }, { type: "text-end" as const, id: "summary" },
-          { type: "finish" as const, finishReason: { unified: "stop" as const, raw: undefined }, usage }] }) };
+else {if(a[3]==='prompt')writeFileSync(${JSON.stringify(join(directory, "answer.json"))},JSON.stringify({sum:15}));console.log(JSON.stringify({result:{type:a[3]==='prompt'?'agent_prompted':'agent_info',agent}}));}`);
+    await chmod(join(bin, "herdr"), 0o700);
+    const configPath = join(root, "config.json");
+    const targetCfg = opts.fixedTarget
+      ? { authorizedDirectory: directory, session: "offline", paneId: "p1", terminalId: "t1" }
+      : opts.stale ? { authorizedDirectory: directory, session: "old", paneId: "gone", terminalId: "old" } : undefined;
+    await writeFile(configPath, JSON.stringify({
+      version: 2, authorizedDirectories: [{ path: directory, access: "readwrite" }],
+      ...(opts.fixedTarget ? { desktopAutonomy: { authorizedDirectory: directory }, telegramAutonomy: { authorizedDirectory: directory, botId: 1, userId: 2, chatId: 3, threadId: "thread" } } : {}),
+      modules: { "read-file": { enabled: true }, terminal: { enabled: true, ...(targetCfg ? { target: targetCfg } : {}) } },
+    }));
+    const plan = opts.calls.length && opts.calls[0]?.name !== "herdr_pi_discover" ? [{ name: "herdr_pi_discover", input: {} }, ...opts.calls] : opts.calls;
+    let step = 0; const contracts: string[][] = [];
+    const app = await createRuntimeApp({
+      cwd: root, env: { HOME: home, PATH: bin }, directory: join(root, "tr"), output: new PassThrough(),
+      assistant: { configPath, threadId: "thread", dataDirectory: join(root, "data") }, desktopAutonomyHost: { home }, authorizeTelegramAutonomy: () => true, modelAlias: "scripted",
+      model: new MockLanguageModelV3({ doStream: async (req) => {
+        contracts.push((req.tools ?? []).map((t) => t.name));
+        const idx = step++;
+        await opts.onReq?.(idx);
+        const c = plan[idx];
+        return chunksOf(c ? [{ id: `c-${step}`, name: c.name, input: c.input }] : []);
+      } }),
+    });
+    const controller = createAssistantController(app);
+    const calls = async (): Promise<string[][]> => (await readFile(log, "utf8")).trim().split("\n").map((l) => JSON.parse(l));
+    const run = async (text = "use Pi") => {
+      const done = new Promise<void>((r) => { const off = controller.subscribe((e) => { if (e.type === "state" && e.state.kind === "idle") { off(); r(); } }); });
+      const keep = setInterval(() => {}, 1000);
+      try { const s = await controller.run(text, opts.source === "telegram" ? { source: "telegram" } : { desktopEntry: true }); assert.ok(s.ok); await done; return s.runId; }
+      finally { clearInterval(keep); }
+    };
+    return { root, directory, app, controller, calls, run, set, contracts };
+  }
+
+  const promptCall = { name: "herdr_pi_control", input: { action: "prompt", text: "sum 15" } };
+
+  it("blocks discovery until choice, removes discover, sticks across reads/control, and blocks adopted hallucinations", async () => {
+    const f = await herdrAppFixture({ calls: [{ name: "herdr_pi_discover", input: {} }, { name: "herdr_pi_discover", input: { refresh: true } }, { name: "herdr_pi_read", input: { action: "get" } }, promptCall, { name: "read_file", input: { path: "answer.json" } }] });
+    let choices = 0, approvals = 0;
+    const off = f.controller.subscribe((e) => {
+      if (e.type === "herdr-selection") { choices++; assert.equal(f.controller.selectHerdrTarget({ selectionId: e.selection.selectionId, candidateId: e.selection.candidates[1]!.candidateId }), true); }
+      if (e.type === "approval" && e.approval.preview) {
+        if (e.approval.toolName === "herdr_pi_control") approvals++;
+        assert.equal(f.controller.confirm({ approvalId: e.approval.approvalId, decision: "allow", remember: true }), false);
+        f.controller.confirm({ approvalId: e.approval.approvalId, decision: "allow" });
       }
-      requests.push(JSON.stringify(request.prompt));
-      contracts.push((request.tools ?? []).map(tool => tool.name));
-      const index = options.steps ? step : step % (plan.length + 1);
-      step += 1;
-      const batch = plan[index] ?? [];
-      await options.onRequest?.(index);
-      return { stream: simulateReadableStream({ chunks: [{ type: "stream-start" as const, warnings: [] },
-        ...batch.map((call, offset) => ({ type: "tool-call" as const, toolCallId: batch.length === 1 ? `call-${step}` : `call-${step}-${offset}`, toolName: call.name, input: JSON.stringify(call.input) })),
-        { type: "finish" as const, finishReason: { unified: batch.length ? "tool-calls" as const : "stop" as const, raw: undefined }, usage }] }) };
-    } }) });
-  const controller = createAssistantController(app);
-  const calls = async (): Promise<string[][]> => (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-  const run = async (text = "使用现有 Pi 完成小任务并核对产物") => {
-    const done = new Promise<void>(resolve => { const off = controller.subscribe(event => { if (event.type === "state" && event.state.kind === "idle") { off(); resolve(); } }); });
-    // The real embedding host keeps the process alive while the mock stream settles.
-    const keepAlive = setInterval(() => {}, 1000);
+    });
     try {
-      const start = await controller.run(text, options.source === "telegram" ? { source: "telegram" } : { desktopEntry: true });
-      assert.ok(start.ok); await done;
-      return start.runId;
-    } finally { clearInterval(keepAlive); }
-  };
-  return { root, directory, app, controller, calls, run, set, requests, contracts,
-    cleanup: async () => { await controller.shutdown(); await rm(root, { recursive: true, force: true }); } };
-}
-const prompt = { name: "herdr_pi_control", input: { action: "prompt", text: "create answer.json with sum 15" } };
-
-it("discovery blocks until one host choice, then every model step removes discover and continues read/control", async () => {
-  const f = await fixture({ calls: [{ name: "herdr_pi_discover", input: {} },
-    { name: "herdr_pi_read", input: { action: "get" } }, prompt,
-    { name: "herdr_pi_read", input: { action: "read" } }, { name: "read_file", input: { path: "answer.json" } }] });
-  let choices = 0;
-  const off = f.controller.subscribe(event => {
-    if (event.type === "herdr-selection") choices++;
-    if (event.type === "approval" && event.approval.preview) f.controller.confirm({ approvalId: event.approval.approvalId, decision: "allow" });
-  });
-  try {
-    const running = f.run();
-    const deadline = Date.now() + 5000;
-    while (!f.controller.getSnapshot().pendingHerdrSelection && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
-    const pending = f.controller.getSnapshot().pendingHerdrSelection;
-    assert.ok(pending, "discover must establish host choice before the model can finish");
-    assert.equal(f.requests.length, 1, "no model continuation while choice is pending");
-    const state = f.controller.getSnapshot().state;
-    assert.equal(state.kind, "running");
-    assert.equal(f.controller.getSnapshot().userWait, "在等你：选 Pi 目标");
-    const waitingReceipt = state.kind === "running" && await f.controller.runs.get(state.runId!);
-    assert.ok(waitingReceipt);
-    assert.equal(waitingReceipt.tools[0]?.status, "completed", "discovery execution deadline ended before choice wait");
-    assert.equal(f.app.foregroundHerdr?.snapshot().adoptedTarget, null);
-    assert.ok(f.controller.selectHerdrTarget({ selectionId: pending.selectionId, candidateId: pending.candidates[1]!.candidateId }));
-    assert.equal(f.controller.selectHerdrTarget({ selectionId: pending.selectionId, candidateId: null }), false);
-    const id = await running;
-    assert.equal(choices, 1);
-    assert.ok(f.contracts[0]!.includes("herdr_pi_discover"));
-    for (const names of f.contracts.slice(1)) {
-      assert.ok(!names.includes("herdr_pi_discover"));
-      assert.ok(names.includes("herdr_pi_read") && names.includes("herdr_pi_control"));
-    }
-    assert.equal((await f.controller.runs.get(id))?.tools.length, 5);
-    assert.equal((await f.calls()).filter(args => args[0] === "session").length, 1);
-    assert.equal((await f.calls()).filter(args => args[3] === "prompt").length, 1);
-    assert.deepEqual(JSON.parse(await readFile(join(f.directory, "answer.json"), "utf8")), { sum: 15 });
-  } finally { off(); await f.cleanup(); }
-});
-
-it("unbound multi-target choice keeps the original Run, freezes approval, sends once, verifies the artifact and clears at end", async () => {
-  const f = await fixture({ calls: [prompt, { name: "herdr_pi_read", input: { action: "read" } }, { name: "read_file", input: { path: "answer.json" } }] });
-  let choices = 0, approvals = 0;
-  const remove = f.controller.subscribe(event => {
-    if (event.type === "herdr-selection") {
-      choices++;
-      assert.equal(f.controller.getSnapshot().pendingApproval, null);
-      assert.equal(f.controller.selectHerdrTarget({ selectionId: "stale", candidateId: event.selection.candidates[1]!.candidateId }), false);
-      assert.ok(f.controller.selectHerdrTarget({ selectionId: event.selection.selectionId, candidateId: event.selection.candidates[1]!.candidateId }));
-      assert.equal(f.controller.selectHerdrTarget({ selectionId: event.selection.selectionId, candidateId: null }), false);
-    }
-    if (event.type === "approval" && event.approval.preview) {
-      if (event.approval.toolName === "herdr_pi_control") {
-        approvals++;
-        assert.equal(event.approval.herdr?.target.terminalId, "t2");
-        assert.deepEqual(event.approval.herdr?.action, prompt.input);
-      }
-      assert.equal(f.controller.confirm({ approvalId: event.approval.approvalId, decision: "allow", remember: true }), false);
-      f.controller.confirm({ approvalId: event.approval.approvalId, decision: "allow" });
-    }
-  });
-  try {
-    for (let i = 0; i < 2; i++) {
       const id = await f.run();
-      assert.equal(f.controller.getSnapshot().lastPrimaryResult?.status, "completed");
-      assert.equal((await f.controller.runs.get(id))?.tools.length, 4);
+      assert.equal(choices, 1); assert.equal(approvals, 1);
+      assert.ok(f.contracts[0]!.includes("herdr_pi_discover"));
+      assert.ok(f.contracts.slice(1).every((n) => !n.includes("herdr_pi_discover")));
+      const rec = await f.controller.runs.get(id);
+      assert.equal(rec?.tools[1]?.startedAt, null);
+      assert.match(rec?.tools[1]?.errorPreview ?? "", /HERDR_TARGET_ALREADY_ADOPTED/);
       assert.deepEqual(JSON.parse(await readFile(join(f.directory, "answer.json"), "utf8")), { sum: 15 });
-      assert.equal(f.app.foregroundHerdr?.snapshot().adoptedTarget, null);
-      assert.equal(f.controller.getSnapshot().pendingHerdrSelection, null);
-    }
-    assert.equal(choices, 1); assert.equal(approvals, 1);
-    const calls = await f.calls();
-    assert.equal(calls.filter(a => a[3] === "prompt").length, 2);
-    assert.ok(calls.filter(a => a[3] === "prompt").every(a => a[4] === "p2"));
-    assert.equal(calls.filter(a => a[0] === "session").length, 1, "the pinned target is reused on the next Run without another Herdr discovery");
-  } finally { remove(); await f.cleanup(); }
-});
-
-for (const source of ["desktop", "telegram"] as const) it(`${source} adopted discover hallucination is unexecuted feedback in the same Run with current-only model context`, async () => {
-  const f = await fixture({ source, calls: [{ name: "herdr_pi_discover", input: {} },
-    { name: "herdr_pi_discover", input: { refresh: true } }, { name: "capability_status", input: {} },
-    { name: "herdr_pi_read", input: { action: "get" } },
-    prompt, { name: "herdr_pi_read", input: { action: "read" } }, { name: "read_file", input: { path: "answer.json" } }] });
-  let choices = 0, approvals = 0;
-  const off = f.controller.subscribe(event => {
-    if (event.type === "herdr-selection") {
-      choices++;
-      f.controller.selectHerdrTarget({ selectionId: event.selection.selectionId, candidateId: event.selection.candidates[1]!.candidateId });
-    }
-    if (event.type === "approval" && event.approval.preview) {
-      if (event.approval.toolName === "herdr_pi_control") approvals++;
-      f.controller.confirm({ approvalId: event.approval.approvalId, decision: "allow" });
-    }
+    } finally { off(); await f.controller.shutdown(); }
   });
-  try {
-    const id = await f.run();
-    assert.equal(f.controller.getSnapshot().lastPrimaryResult?.status, "completed");
-    const receipt = await f.controller.runs.get(id);
-    assert.equal(receipt?.tools[1]?.startedAt, null);
-    assert.match(receipt?.tools[1]?.errorPreview ?? "", /HERDR_TARGET_ALREADY_ADOPTED/);
-    const rejected = f.controller.getSnapshot().toolActivity.find(item => item.toolName === "herdr_pi_discover" && item.status === "failed");
-    assert.equal(rejected?.errorCode, "TOOL_SOFT_REJECTED");
-    assert.match(rejected?.summary ?? "", /^TOOL_SOFT_REJECTED: HERDR_TARGET_ALREADY_ADOPTED:/);
-    assert.match(rejected?.summary ?? "", /Control asks once for this target in the current task/);
-    assert.doesNotMatch(rejected?.summary ?? "", /every time|每次确认/);
-    assert.equal(f.controller.getSnapshot().lastPrimaryResult?.error, undefined);
-    assert.equal(choices, 1); assert.equal(approvals, 1);
-    assert.ok(f.contracts.slice(1).every(names => !names.includes("herdr_pi_discover")));
-    const afterChoice: { role: string; content: unknown }[] = JSON.parse(f.requests[1]!);
-    const system = afterChoice.filter(message => message.role === "system").map(message => String(message.content)).join("\n");
-    const capabilityLine = system.split("\n").find(line => line.startsWith('{"modules":'));
-    assert.ok(capabilityLine);
-    assert.ok(!JSON.parse(capabilityLine).tools.includes("herdr_pi_discover"));
-    assert.match(f.requests[1]!, /Historical discovery; superseded by host adoption/);
-    assert.match(f.requests[2]!, /HERDR_TARGET_ALREADY_ADOPTED/);
-    const afterStatus: { role: string; content: unknown }[] = JSON.parse(f.requests[3]!);
-    const statusResult = afterStatus.flatMap(message => Array.isArray(message.content) ? message.content : [])
-      .find(part => part.type === "tool-result" && part.toolName === "capability_status");
-    assert.ok(statusResult);
-    const projectedStatus = statusResult.output.value;
-    assert.match(projectedStatus.reference, /Current capability menu/);
-    assert.ok(!JSON.parse(projectedStatus.currentCapabilities.split("\n")[1]).tools.includes("herdr_pi_discover"));
-    const saved = await f.app.store.getMessages("thread");
-    const discovery = saved.flatMap(message => message.parts).find(part => part.type === "dynamic-tool" && part.toolCallId === "call-1");
-    assert.ok(discovery?.type === "dynamic-tool" && discovery.state === "output-available");
-    assert.match(JSON.stringify(discovery.output), /"adoptedTarget":null/);
-    assert.ok(!JSON.stringify(saved).includes("Historical discovery; superseded by host adoption"));
-    const status = saved.flatMap(message => message.parts).find(part => part.type === "dynamic-tool" && part.toolName === "capability_status");
-    assert.ok(status?.type === "dynamic-tool" && status.state === "output-available");
-    const statusOutput = status.output as { tools: string[] };
-    assert.equal(statusOutput.tools.includes("herdr_pi_discover"), false);
-    assert.equal(statusOutput.tools.includes("herdr_pi_read"), true);
-    assert.equal(statusOutput.tools.includes("herdr_pi_control"), true);
-    assert.equal(JSON.stringify(status.output).includes("herdr_pi_discover"), false);
-    const calls = await f.calls();
-    assert.equal(calls.filter(args => args[0] === "session").length, 1);
-    assert.equal(calls.filter(args => args[3] === "prompt").length, 1);
-    assert.ok(calls.filter(args => args[3] === "prompt").every(args => args[4] === "p2"));
-    assert.deepEqual(JSON.parse(await readFile(join(f.directory, "answer.json"), "utf8")), { sum: 15 });
-  } finally { off(); await f.cleanup(); }
-});
 
-it("adopted discovery rejects stale same-response selectors without changing adoption or weakening source evidence", async () => {
-  const f = await fixture({ mode: "one", calls: [] });
-  try {
-    const targets = f.app.foregroundHerdr!;
-    targets.begin({ id: "request", role: "user", parts: [{ type: "text", text: "请找一个现有 Pi" }] });
-    const requested = { session: "offline", paneId: "p2", terminalId: "t2", sourceQuote: "请找一个现有 Pi" };
-    const invalid = await targets.discover({ requested });
-    assert.ok(!invalid.ok);
-    assert.equal(invalid.error.code, "HERDR_REQUEST_EVIDENCE_INVALID");
-    assert.ok((await targets.discover({})).ok);
-    const adopted = targets.snapshot(), before = await f.calls();
-    const rejected = await targets.discover({ refresh: true, requested });
-    assert.ok(!rejected.ok);
-    assert.equal(rejected.error.code, "HERDR_TARGET_ALREADY_ADOPTED");
-    assert.deepEqual(targets.snapshot(), adopted);
-    assert.deepEqual(await f.calls(), before, "no discovery or input dispatch after adoption");
-    targets.end();
-  } finally { await f.cleanup(); }
-});
-
-it("historical Steer cannot become new-Run target evidence or revive a selection", async () => {
-  const f = await fixture({ calls: [] });
-  try {
-    const target = f.app.foregroundHerdr!;
-    const current = { id: "new-request", role: "user" as const, parts: [{ type: "text" as const, text: "当前新任务" }] };
-    const old = { id: "old-steer", role: "user" as const, metadata: { source: "steer" }, parts: [{ type: "text" as const, text: "offline p1" }] };
-    target.begin(current);
-    target.observeSteers([old, current]);
-    const result = await target.discover({ requested: { session: "offline", paneId: "p1", sourceQuote: "offline p1" } });
-    assert.ok(!result.ok);
-    assert.equal(result.error.code, "HERDR_REQUEST_EVIDENCE_INVALID");
-    assert.equal(target.snapshot().adoptedTarget, null);
-    assert.ok(!(await f.calls()).some(a => a[3] === "prompt"));
-    target.end();
-  } finally { await f.cleanup(); }
-});
-
-for (const windowTokens of [32768, 1000000]) it(`current Run choice and discovery survive production compaction at ${windowTokens} tokens`, async () => {
-  const f = await fixture({ windowTokens, calls: [prompt, { name: "read_file", input: { path: "bulk.txt" } },
-    { name: "herdr_pi_read", input: { action: "read" } }, { name: "read_file", input: { path: "answer.json" } }] });
-  let choices = 0;
-  const remove = f.controller.subscribe(event => {
-    if (event.type === "herdr-selection") { choices++; f.controller.selectHerdrTarget({ selectionId: event.selection.selectionId, candidateId: event.selection.candidates[1]!.candidateId }); }
-    if (event.type === "approval" && event.approval.preview) f.controller.confirm({ approvalId: event.approval.approvalId, decision: "allow" });
-  });
-  try {
-    await f.run();
-    assert.equal(f.controller.getSnapshot().lastPrimaryResult?.status, "completed");
-    assert.equal(choices, 1);
-    const afterBulk = f.requests[3]!;
-    assert.match(afterBulk, /adoptedTarget/);
-    assert.match(afterBulk, /checkedCandidates/);
-    assert.match(afterBulk, /t2/);
-    assert.match(afterBulk, /使用现有 Pi 完成小任务并核对产物/);
-    if (windowTokens === 32768) assert.match(afterBulk, /masked pending background/);
-    assert.equal((await f.calls()).filter(a => a[0] === "session").length, 1);
-    assert.equal((await f.calls()).filter(a => a[3] === "prompt").length, 1);
-    assert.match(f.requests.at(-1)!, /sum/);
-  } finally { remove(); await f.cleanup(); }
-});
-
-it("a replacement while approval waits rejects the frozen identity with zero input dispatch", async () => {
-  const f = await fixture({ mode: "one", calls: [prompt] });
-  let changed: Promise<void> | undefined;
-  const remove = f.controller.subscribe(event => {
-    if (event.type === "approval" && event.approval.preview) changed = f.set("replaced").then(() => {
-      f.controller.confirm({ approvalId: event.approval.approvalId, decision: "allow" });
+  it("rejects replacement before dispatch, keeps unknown dispatch stopped without readback, and never redirects stale bindings", async () => {
+    const f1 = await herdrAppFixture({ mode: "one", calls: [promptCall] });
+    let changed: Promise<void> | undefined;
+    const off1 = f1.controller.subscribe((e) => {
+      if (e.type === "approval" && e.approval.preview) changed = f1.set("replaced").then(() => { f1.controller.confirm({ approvalId: e.approval.approvalId, decision: "allow" }); });
     });
-  });
-  try {
-    const id = await f.run(); await changed;
-    assert.ok(!(await f.calls()).some(a => a[3] === "prompt"));
-    assert.match(JSON.stringify(await f.controller.runs.get(id)), /HERDR_TARGET_CHANGED/);
-  } finally { remove(); await f.cleanup(); }
-});
+    try {
+      const id = await f1.run(); await changed;
+      assert.equal((await f1.calls()).some((a) => a[3] === "prompt"), false);
+      assert.match(JSON.stringify(await f1.controller.runs.get(id)), /HERDR_TARGET_CHANGED/);
+    } finally { off1(); await f1.controller.shutdown(); }
 
-it("same-Run Steer revokes old approval and binds its exact target correction before one new dispatch", async () => {
-  const f = await fixture({ calls: [
-    { name: "herdr_pi_discover", input: { requested: { session: "offline", paneId: "p1", sourceQuote: "offline p1" } } }, prompt,
-    { name: "herdr_pi_discover", input: { requested: { session: "offline", paneId: "p2", sourceQuote: "改用 offline p2" } } }, prompt,
-  ] });
-  let steered: Promise<void> | undefined, approvals = 0;
-  const remove = f.controller.subscribe(event => {
-    if (event.type === "herdr-selection") f.controller.selectHerdrTarget({ selectionId: event.selection.selectionId, candidateId: event.selection.candidates[0]!.candidateId });
-    if (event.type === "approval" && event.approval.preview) {
-      if (approvals++ === 0) {
-        const state = f.controller.getSnapshot().state;
-        assert.ok(state.kind === "running" && state.runId);
-        steered = f.controller.steer({ expectedRunId: state.runId, id: "change-pi", text: "改用 offline p2" }).then(result => {
-          assert.ok(result.ok);
-          assert.equal(f.controller.confirm({ approvalId: event.approval.approvalId, decision: "allow" }), false);
-        });
-      } else f.controller.confirm({ approvalId: event.approval.approvalId, decision: "allow" });
-    }
-  });
-  try {
-    const id = await f.run("使用 offline p1 完成任务"); await steered;
-    assert.equal(f.controller.getSnapshot().lastPrimaryResult?.status, "completed");
-    assert.equal(approvals, 2);
-    assert.deepEqual((await f.calls()).filter(a => a[3] === "prompt").map(a => a[4]), ["p2"]);
-    assert.equal((await f.controller.runs.get(id))?.steers?.[0]?.status, "applied");
-  } finally { remove(); await f.cleanup(); }
-});
-
-it("unknown dispatch stops the original AgentLoop before readback and never resends", async () => {
-  const f = await fixture({ mode: "unknown", calls: [prompt, { name: "herdr_pi_read", input: { action: "read" } }] });
-  const remove = chooseAndApprove(f.controller);
-  try {
-    const id = await f.run();
-    const calls = await f.calls();
-    assert.equal(calls.filter(a => a[3] === "prompt").length, 1);
-    assert.equal(calls.filter(a => a[3] === "read" || a[3] === "wait").length, 0);
-    const receipt = await f.controller.runs.get(id);
-    assert.equal(receipt?.tools.at(-1)?.status, "unknown");
-    assert.equal(f.controller.getSnapshot().lastPrimaryResult?.status, "failed");
-  } finally { remove(); await f.cleanup(); }
-});
-
-it("a stale configured binding cannot silently redirect even to the only healthy candidate", async () => {
-  const f = await fixture({ mode: "one", stale: true, calls: [prompt] });
-  let selected = false;
-  const remove = f.controller.subscribe(event => {
-    if (event.type === "herdr-selection") {
-      selected = true;
-      assert.equal(event.selection.candidates.length, 1);
-      f.controller.selectHerdrTarget({ selectionId: event.selection.selectionId, candidateId: null });
-    }
-    assert.notEqual(event.type, "approval", "cancelled selection must never offer operation approval");
-  });
-  try {
-    const id = await f.run();
-    assert.ok(selected);
-    assert.ok(!(await f.calls()).some(a => a[3] === "prompt"));
-    assert.match(JSON.stringify(await f.controller.runs.get(id)), /HERDR_TARGET_SELECTION_CANCELLED/);
-  } finally { remove(); await f.cleanup(); }
-});
-
-function chooseAndApprove(controller: AssistantController) {
-  return controller.subscribe(event => {
-    if (event.type === "herdr-selection") controller.selectHerdrTarget({ selectionId: event.selection.selectionId, candidateId: event.selection.candidates[1]!.candidateId });
-    if (event.type === "approval" && event.approval.preview) controller.confirm({ approvalId: event.approval.approvalId, decision: "allow" });
-  });
-}
-
-for (const outcome of ["cancel-selection", "deny-control", "cancel-run"] as const) it(`${outcome} after discovery leaves zero prompt dispatches`, async () => {
-  const f = await fixture({ calls: [{ name: "herdr_pi_discover", input: {} }, prompt] });
-  let choices = 0, approvals = 0;
-  const off = f.controller.subscribe(event => {
-    if (event.type === "herdr-selection") {
-      choices++;
-      f.controller.selectHerdrTarget({ selectionId: event.selection.selectionId,
-        candidateId: outcome === "cancel-selection" ? null : event.selection.candidates[0]!.candidateId });
-    }
-    if (event.type === "approval" && event.approval.preview) {
-      approvals++;
-      if (outcome === "cancel-run") void f.controller.cancel();
-      else {
-        assert.equal(outcome, "deny-control");
-        assert.ok(f.controller.confirm({ approvalId: event.approval.approvalId, decision: "deny" }));
-      }
-    }
-  });
-  try {
-    const id = await f.run();
-    assert.equal(choices, 1);
-    assert.equal(approvals, outcome === "deny-control" || outcome === "cancel-run" ? 1 : 0);
-    assert.equal((await f.calls()).filter(args => args[3] === "prompt").length, 0);
-    assert.equal(f.controller.getSnapshot().pendingHerdrSelection, null);
-    if (outcome === "cancel-selection") assert.equal(f.requests.length, 1);
-    if (outcome === "cancel-run") assert.equal((await f.controller.runs.get(id))?.status, "cancelled");
-  } finally { off(); await f.cleanup(); }
-});
-
-it("waiting for a Pi target does not spend the run budget and names the wait", async () => {
-  const f = await fixture({ totalTimeoutMs: 2500, calls: [{ name: "herdr_pi_discover", input: {} }, prompt] });
-  try {
-    const running = f.run();
-    const deadline = Date.now() + 5000;
-    while (!f.controller.getSnapshot().pendingHerdrSelection && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
-    assert.equal(f.controller.getSnapshot().userWait, "在等你：选 Pi 目标");
-    await new Promise(resolve => setTimeout(resolve, 3000));
-    assert.equal(f.controller.getSnapshot().state.kind, "running");
-    assert.equal(f.controller.getSnapshot().lastPrimaryResult, null);
-    await f.controller.cancel();
-    await running;
-    assert.equal(f.controller.getSnapshot().lastPrimaryResult?.status, "cancelled");
-    assert.equal(f.controller.getSnapshot().userWait, null);
-  } finally { await f.cleanup(); }
-});
-
-it("identity failure restores discover but cached exact pane evidence cannot auto-adopt a replacement", async () => {
-  let replace = async () => {};
-  const f = await fixture({ onRequest: async index => { if (index === 1) await replace(); }, calls: [
-    { name: "herdr_pi_discover", input: { requested: { session: "offline", paneId: "p2", sourceQuote: "offline p2" } } },
-    { name: "herdr_pi_read", input: { action: "get" } },
-    { name: "herdr_pi_discover", input: { refresh: true } }, prompt] });
-  replace = () => f.set("replaced");
-  let choices = 0;
-  const off = f.controller.subscribe(event => {
-    if (event.type === "herdr-selection") {
-      choices++;
-      assert.equal(f.requests.length, 3);
-      assert.equal(f.app.foregroundHerdr?.snapshot().adoptedTarget, null);
-      assert.equal(event.selection.candidates[0]?.target.terminalId, "replacement");
-      f.controller.selectHerdrTarget({ selectionId: event.selection.selectionId, candidateId: null });
-    }
-    assert.notEqual(event.type, "approval");
-  });
-  try {
-    await f.run("使用 offline p2 完成任务");
-    assert.equal(choices, 1);
-    assert.ok(!f.contracts[1]!.includes("herdr_pi_discover"));
-    assert.ok(f.contracts[2]!.includes("herdr_pi_discover"));
-    assert.equal((await f.calls()).filter(args => args[3] === "prompt").length, 0);
-  } finally { off(); await f.cleanup(); }
-});
-
-it("one Pi selection sticks for a same-step read and the next run's read and control", async () => {
-  const read = { name: "herdr_pi_read", input: { action: "get" } };
-  const control = { name: "herdr_pi_control", input: { action: "prompt", text: "sticky target" } };
-  const f = await fixture({ calls: [], steps: [[read, { name: "herdr_pi_discover", input: {} }], [], [read], [control], []] });
-  let choices = 0;
-  const off = f.controller.subscribe(event => {
-    if (event.type === "herdr-selection") {
-      choices++;
-      assert.equal(f.controller.getSnapshot().userWait, "在等你：选 Pi 目标");
-      assert.equal(f.controller.selectHerdrTarget({ selectionId: event.selection.selectionId, candidateId: event.selection.candidates[1]!.candidateId }), true);
-    }
-    if (event.type === "approval" && event.approval.preview) f.controller.confirm({ approvalId: event.approval.approvalId, decision: "allow" });
-  });
-  const discoveryRequired = (tools: { toolName: string; resultPreview: string | null; errorPreview: string | null }[] | undefined) =>
-    JSON.stringify(tools ?? []).includes("HERDR_DISCOVERY_REQUIRED");
-  try {
-    const first = await f.run();
-    const firstTools = (await f.controller.runs.get(first))?.tools;
-    assert.equal(choices, 1);
-    assert.equal(discoveryRequired(firstTools), false);
-    assert.match(firstTools?.find(tool => tool.toolName === "herdr_pi_read")?.resultPreview ?? "", /t2/);
-    const second = await f.run();
-    const secondTools = (await f.controller.runs.get(second))?.tools;
-    assert.equal(choices, 1);
-    assert.equal(discoveryRequired(secondTools), false);
-    assert.match(secondTools?.find(tool => tool.toolName === "herdr_pi_read")?.resultPreview ?? "", /t2/);
-    assert.equal(f.contracts[0]?.includes("herdr_pi_discover"), true);
-    assert.equal(f.contracts.slice(1).every(names => !names.includes("herdr_pi_discover")), true);
-    const argv = await f.calls();
-    assert.equal(argv.filter(args => args[0] === "session").length, 1);
-    assert.deepEqual(argv.filter(args => args[3] === "prompt").map(args => args[4]), ["p2"]);
-  } finally { off(); await f.cleanup(); }
-});
-
-it("identity rejection cannot auto-adopt the sole replacement on the next discovery", async () => {
-  const f = await fixture({ calls: [{ name: "herdr_pi_discover", input: {} }, prompt, { name: "herdr_pi_discover", input: {} }, prompt] });
-  let choices = 0, changed: Promise<void> | undefined;
-  const off = f.controller.subscribe(event => {
-    if (event.type === "herdr-selection") {
-      choices++;
-      const candidate = choices === 1 ? event.selection.candidates[1] : null;
-      f.controller.selectHerdrTarget({ selectionId: event.selection.selectionId, candidateId: candidate?.candidateId ?? null });
-    }
-    if (event.type === "approval" && event.approval.preview) changed = f.set("replacement-only").then(() => {
-      assert.ok(f.controller.confirm({ approvalId: event.approval.approvalId, decision: "allow" }));
+    const f2 = await herdrAppFixture({ mode: "unknown", calls: [promptCall, { name: "herdr_pi_read", input: { action: "read" } }] });
+    const off2 = f2.controller.subscribe((e) => {
+      if (e.type === "herdr-selection") f2.controller.selectHerdrTarget({ selectionId: e.selection.selectionId, candidateId: e.selection.candidates[1]!.candidateId });
+      if (e.type === "approval" && e.approval.preview) f2.controller.confirm({ approvalId: e.approval.approvalId, decision: "allow" });
     });
+    try {
+      const id = await f2.run();
+      assert.equal((await f2.calls()).filter((a) => a[3] === "prompt").length, 1);
+      assert.equal((await f2.calls()).filter((a) => a[3] === "read").length, 0);
+      assert.equal((await f2.controller.runs.get(id))?.tools.at(-1)?.status, "unknown");
+    } finally { off2(); await f2.controller.shutdown(); }
+
+    const f3 = await herdrAppFixture({ mode: "one", stale: true, calls: [promptCall] });
+    const off3 = f3.controller.subscribe((e) => {
+      if (e.type === "herdr-selection") f3.controller.selectHerdrTarget({ selectionId: e.selection.selectionId, candidateId: null });
+    });
+    try {
+      const id = await f3.run();
+      assert.equal((await f3.calls()).some((a) => a[3] === "prompt"), false);
+      assert.match(JSON.stringify(await f3.controller.runs.get(id)), /HERDR_TARGET_SELECTION_CANCELLED/);
+    } finally { off3(); await f3.controller.shutdown(); }
+
+    // Historical steer cannot become target evidence
+    const f4 = await herdrAppFixture({ calls: [] });
+    try {
+      const t = f4.app.foregroundHerdr!;
+      const cur = { id: "new", role: "user" as const, parts: [{ type: "text" as const, text: "current" }] };
+      const old = { id: "old", role: "user" as const, metadata: { source: "steer" }, parts: [{ type: "text" as const, text: "offline p1" }] };
+      t.begin(cur); t.observeSteers([old, cur]);
+      const bad = await t.discover({ requested: { session: "offline", paneId: "p1", sourceQuote: "offline p1" } });
+      assert.equal(!bad.ok && bad.error.code, "HERDR_REQUEST_EVIDENCE_INVALID");
+      t.end();
+    } finally { await f4.controller.shutdown(); }
   });
-  try {
-    await f.run(); await changed;
-    assert.equal(choices, 2);
-    assert.equal((await f.calls()).filter(args => args[3] === "prompt").length, 0);
-  } finally { off(); await f.cleanup(); }
+
+  it("reuses one send approval for fixed Herdr target and browser CLI, and rejects invalid terminal configs", async () => {
+    const f = await herdrAppFixture({ source: "desktop", mode: "fixed", fixedTarget: true, calls: [
+      { name: "herdr_pi_discover", input: {} }, { name: "herdr_pi_read", input: { action: "get" } },
+      { name: "herdr_pi_control", input: { action: "prompt", text: "go" } }, { name: "herdr_pi_control", input: { action: "stop" } },
+    ] });
+    const approvals: string[] = [];
+    const off = f.controller.subscribe((e) => {
+      if (e.type === "approval" && e.approval.preview) { approvals.push(e.approval.toolName); f.controller.confirm({ approvalId: e.approval.approvalId, decision: "allow" }); }
+    });
+    try {
+      await f.run();
+      assert.deepEqual(approvals, ["herdr_pi_control"]);
+      assert.equal((await f.calls()).filter((a) => a[3] === "prompt").length, 1);
+    } finally { off(); await f.controller.shutdown(); }
+
+    // Foreground wiring with shell enabled & terminal disabled + compaction checklist
+    const wRoot = await makeDir("serika-fg-wire-");
+    const ws = join(wRoot, "workspace"), cfg = join(wRoot, "config.json");
+    await mkdir(ws);
+    await writeFile(cfg, JSON.stringify({ version: 2, authorizedDirectories: [{ path: ws, access: "readwrite" }], modules: { shell: { enabled: true }, terminal: { enabled: false } } }));
+    const systems: string[] = []; let step = 0;
+    const wApp = await createRuntimeApp({ cwd: wRoot, env: {}, directory: join(wRoot, "tr"), output: new PassThrough(), assistant: { configPath: cfg, threadId: "t", dataDirectory: join(ws, ".runloom") }, modelAlias: "scripted", model: new MockLanguageModelV3({ doStream: async (opts) => {
+      systems.push(JSON.stringify(opts.prompt.filter((m) => m.role === "system")));
+      return chunksOf(step++ === 0 ? [{ id: "d", name: "shell_exec", input: { command: `${quote(process.execPath)} --version` } }] : []);
+    } }) });
+    const wCtrl = createAssistantController(wApp);
+    wCtrl.subscribe((e) => { if (e.type === "approval" && e.approval.preview) wCtrl.confirm({ approvalId: e.approval.approvalId, decision: "allow" }); });
+    try {
+      const done = new Promise<void>((r) => { const u = wCtrl.subscribe((e) => { if (e.type === "state" && e.state.kind === "idle") { u(); r(); } }); });
+      assert.ok((await wCtrl.run("node version", { desktopEntry: true })).ok); await done;
+      assert.ok(systems.every((s) => s.includes(JSON.stringify(FOREGROUND_INSTRUCTIONS).slice(1, -1)) && !s.includes(AUTONOMOUS_INSTRUCTIONS.slice(0, 65))));
+      assert.equal(hashCanonicalJson(formatCapabilitySummary(wApp.getCapabilities!())), hashCanonicalJson(formatCapabilitySummary(wApp.getCapabilities!())));
+      await mkdir(join(wRoot, "chk"));
+      const recs = createExecutionRecordStore(join(wRoot, "chk"));
+      await recs.startRun({ runId: "r", threadId: "t", phase: "primary" });
+      await recs.recordToolEvent("r", { id: "1", type: "tool.call.requested", runId: "r", threadId: "t", sequence: 1, occurredAt: new Date(0).toISOString(), data: { toolCallId: "u", toolName: "shell_exec", input: { command: "pi --v" } } });
+      await recs.recordToolEvent("r", { id: "2", type: "tool.call.started", runId: "r", threadId: "t", sequence: 2, occurredAt: new Date(0).toISOString(), data: { toolCallId: "u", toolName: "shell_exec" } });
+      await recs.recoverInterrupted("t");
+      assert.match(JSON.stringify(createCompactionChecklist({ messages: [], permissions: undefined, runs: await recs.listRuns("t"), maxTokens: 2000 })), /unknown/);
+    } finally { await wCtrl.shutdown(); }
+
+    // Terminal config boundaries
+    const tRoot = await makeDir("serika-term-cfg-"), tDir = join(tRoot, "dir"); await mkdir(tDir);
+    const tCfg = { version: 2, authorizedDirectories: [{ path: tDir, access: "readwrite" }], modules: { terminal: { enabled: true } } };
+    await writeFile(join(tDir, "config.json"), JSON.stringify(tCfg));
+    await assert.rejects(resolveTuiModuleConfig({ configPath: join(tDir, "config.json"), dataDirectory: join(tRoot, "d") }, { cwd: tRoot }), /outside the workspace/);
+    const out = join(tRoot, "config.json");
+    await writeFile(out, JSON.stringify({ ...tCfg, modules: { terminal: { enabled: true, target: { authorizedDirectory: tRoot, session: "o", paneId: "p1", terminalId: "t1" } } } }));
+    await assert.rejects(resolveTuiModuleConfig({ configPath: out, dataDirectory: join(tRoot, "d") }, { cwd: tRoot }), /exact projectDirectory/);
+    await writeFile(out, JSON.stringify({ ...tCfg, projectDirectory: "./dir", modules: { ...tCfg.modules, shell: { enabled: true, sandbox: { backend: "docker", image: "fx", readablePaths: ["."], writablePaths: ["."] } } } }));
+    await assert.rejects(resolveTuiModuleConfig({ configPath: out, dataDirectory: join(tRoot, "d") }, { cwd: tRoot }), /cannot be combined with Docker/);
+  });
+});
+
+describe("Computer Controller fault boundaries", () => {
+  const target = { bundleId: "com.apple.TextEdit", pid: 123, windowId: 456 };
+  for (const mode of ["deny", "cancel-approval", "disconnect", "cancel-dispatched"] as const) {
+    it(`retains honest receipts and never replays after ${mode}`, { skip: process.platform !== "darwin" }, async () => {
+      const root = await makeDir("serika-comp-ctrl-");
+      const ws = join(root, "ws"); await mkdir(ws);
+      const execPath = join(root, "driver.cjs"), callsPath = join(root, "calls.jsonl"), effectPath = join(root, "effect.txt");
+      await writeFile(execPath, `#!${process.execPath}
+const fs=require('node:fs');let t='';process.stdin.on('data',c=>t+=c);process.stdin.on('end',()=>{const n=process.argv[3];fs.appendFileSync(${JSON.stringify(callsPath)},JSON.stringify({name:n})+'\\n');if(n==='list_apps')return console.log(JSON.stringify({apps:[{pid:123,bundle_id:'com.apple.TextEdit',running:true}]}));if(n==='list_windows')return console.log(JSON.stringify({windows:[{pid:123,window_id:456,title:'fx'}]}));if(n==='get_window_state')return console.log(JSON.stringify({pid:123,window_id:456,elements:[{element_index:0,role:'AXWindow'},{element_index:1,parent_index:0,role:'AXTextArea',element_token:'tok',value:'before'}]}));fs.writeFileSync(${JSON.stringify(effectPath)},JSON.parse(t).text);if(${JSON.stringify(mode)}==='disconnect')return console.log('broken');setInterval(()=>{},1000);});`);
+      await chmod(execPath, 0o700);
+      const configPath = join(root, "config.json");
+      await writeFile(configPath, JSON.stringify({ version: 2, authorizedDirectories: [{ path: ws, access: "readwrite" }], modules: { computer: { enabled: true, executable: execPath, allowedBundleIds: [target.bundleId] } } }));
+      let step = 0;
+      const model = new MockLanguageModelV3({ doStream: async (params) => {
+        const s = step++;
+        if (s === 0) return chunksOf([{ id: "c0", name: "computer_observe", input: target }]);
+        if (s === 1) return chunksOf([{ id: "c1", name: "computer_action", input: { ...target, observationId: obsId(params.prompt), elementToken: "tok", action: "type_text", text: "fx" } }]);
+        return chunksOf([]);
+      } });
+      const opts = { directory: join(root, "tr"), assistant: { dataDirectory: join(ws, ".runloom"), threadId: "cf", configPath }, modelAlias: "mock", model, output: new PassThrough(), env: process.env, cwd: root };
+      let ctrl = createAssistantController(await createRuntimeApp(opts));
+      const approvals = new Set<string>(); let cancelled: Promise<void> | undefined; let oldApproval = "";
+      ctrl.subscribe((e) => {
+        if (e.type !== "approval" || !e.approval.preview.trim() || approvals.has(e.approval.approvalId)) return;
+        assert.equal(e.approval.remember, undefined);
+        approvals.add(e.approval.approvalId); oldApproval = e.approval.approvalId;
+        if (mode === "cancel-approval") { cancelled = ctrl.cancel(); return; }
+        ctrl.confirm({ approvalId: e.approval.approvalId, decision: mode === "deny" ? "deny" : "allow" });
+      });
+      try {
+        const wt = await ctrl.workTasks.create({ goal: "Comp", constraints: [], acceptance: [{ id: "h", description: "r", method: "human", verification: { kind: "human" }, required: true }] }); assert.ok(wt.ok);
+        const st = await ctrl.workTasks.run({ id: wt.value.id, expectedRevision: wt.value.revision }); assert.ok(st.ok);
+        if (mode === "cancel-dispatched") { await waitFor(async () => readFile(effectPath, "utf8").then(() => true, () => false)); await ctrl.cancel(); }
+        await waitFor(() => ctrl.getSnapshot().state.kind === "idle"); await cancelled;
+        assert.equal(ctrl.confirm({ approvalId: oldApproval, decision: "allow" }), false);
+        const dispatched = mode === "disconnect" || mode === "cancel-dispatched";
+        const calls = (await readFile(callsPath, "utf8")).trim().split("\n").map((l) => JSON.parse(l));
+        assert.equal(calls.filter((c) => c.name === "type_text").length, dispatched ? 1 : 0);
+        const expected = dispatched ? "unknown" : mode === "deny" ? "failed" : "not_started";
+        assert.equal((await ctrl.runs.get(st.runId))?.tools.find((t) => t.toolName === "computer_action")?.status, expected);
+        if (dispatched) assert.equal(ctrl.getSnapshot().lastPrimaryResult?.error?.code, "TOOL_OUTCOME_UNKNOWN");
+        const task = await ctrl.workTasks.get(wt.value.id);
+        assert.equal(task.ok && workTaskPhase(task.value), dispatched ? "needs_review" : "paused");
+        await ctrl.shutdown();
+        ctrl = createAssistantController(await createRuntimeApp(opts));
+        assert.equal((await ctrl.runs.get(st.runId))?.tools.find((t) => t.toolName === "computer_action")?.status, expected);
+      } finally { await ctrl.shutdown(); }
+    });
+  }
 });

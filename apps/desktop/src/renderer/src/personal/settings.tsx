@@ -1,37 +1,108 @@
-import React, { useEffect, useRef, useState, type ReactNode } from "react";
-import type { ContextBudgetConfig } from "@serika/assistant";
-import type { AppInfo } from "../../../shared/ui-contract.js";
-import type { ResidentServiceState } from "../../../shared/resident-service.js";
-import { PageHeader } from "./page-header.js";
-import { NavigationRows, RowGroup } from "./settings-rows.js";
-import { BuildIdentityPanel } from "../build-identity-panel.js";
-import { BackupPanel } from "../backup-panel.js";
-import { ResidentServicePanel } from "../resident-service-panel.js";
-import { DailyAutomation } from "../daily-automation-panel.js";
-import { ModelPresetSetting } from "../model-preset-picker.js";
-import { readWhenHostReady, settingsBackTarget, settingsCopy, SETTINGS_CONNECTION_ROWS, SETTINGS_OTHER_ROWS, takeHostRead, type HostReadResult, type SettingsListTarget, type SettingsRoute } from "./settings-model.js";
+import type { AutomationOverview, CapabilityStatus } from "@serika/assistant";
+import { contextBudgetThresholds } from "@serika/assistant/browser";
+import { ChevronRight } from "lucide-react";
+import React, { Fragment, useCallback, useEffect, useReducer, useRef, useState, type ReactNode } from "react";
+import { buildStatus, workerBuildStatus, type AppBuildInfo, type DesktopBuildManifest, type SourceRevision } from "../../../shared/build-identity.js";
+import {
+  contextErrorText, contextInputBudget, contextOverview, contextPanelReducer, contextUsageLabel,
+  humanFacingTitle, initialContextPanel, preparationLabel,
+  type AppInfo, type ComputerConnectionCheck, type ComputerConnectionView, type DirectoryAuthorization,
+  type HerdrPane, type HerdrSession, type InspectedModelPreset, type ModelThinkingMode,
+  type NotificationReadinessStatus, type PendingHerdrSelection, type ResidentServiceState,
+  type RestorePreview, type RestoreResult, type RssWorkerResponse, type TelegramStatus,
+} from "../../../shared/ui-contract.js";
+import { settingsRefreshNeedsRemount } from "../app/runtime-store.js";
+import { SerikaMark } from "../icons.js";
+import { NotificationSettingsButton } from "../work-tasks.js";
+import { FailureAlert } from "./conversation.js";
+import { PageHeader } from "./today.js";
+
+export { settingsRefreshNeedsRemount };
+
+export const SETTINGS_ROUTES = [
+  "home", "connectors", "devices", "shell", "skills", "channels", "memory",
+  "advanced", "files", "general", "notifications", "shortcuts", "about", "context",
+] as const;
+
+export type SettingsRoute = (typeof SETTINGS_ROUTES)[number];
+export type SettingsListTarget = SettingsRoute | "records";
+
+const SETTINGS_MODULE_ROUTES: Partial<Record<SettingsRoute, readonly string[]>> = {
+  connectors: ["todoist"], files: ["read-file", "web"], devices: ["computer"],
+  shell: ["shell", "terminal"], memory: ["memory"], notifications: ["task"],
+};
+
+export function settingsRouteForModule(id: string): SettingsRoute {
+  for (const [route, ids] of Object.entries(SETTINGS_MODULE_ROUTES)) {
+    if (ids.includes(id)) return route as SettingsRoute;
+  }
+  return "advanced";
+}
+
+export const modulesForSettingsRoute = <Module extends { id: string }>(route: SettingsRoute, modules: readonly Module[] | undefined): Module[] =>
+  (modules ?? []).filter((module) => settingsRouteForModule(module.id) === route);
+
+export function settingsRouteForInitial(initial: false | "modules" | "context" | "directories" | "models"): SettingsRoute {
+  return initial === "context" ? "context" : initial === "directories" ? "files" : initial === "modules" ? "advanced" : initial === "models" ? "general" : "home";
+}
+
+export const settingsBackTarget = (route: SettingsRoute): "hand" | "home" => route === "home" ? "hand" : "home";
+
+const ROUTE_COPY: Record<SettingsRoute, { title: string; description: string }> = {
+  home: { title: "设置", description: "外观、偏好和应用信息" },
+  connectors: { title: "连接应用", description: "连接 Todoist 等外部服务与静态 MCP 扩展。" },
+  devices: { title: "电脑控制", description: "查看允许控制的应用、驱动与实际注册的工具。" },
+  shell: { title: "命令与终端", description: "命令执行、本机终端目标与本机自主执行的授权。" },
+  skills: { title: "技能", description: "使用已加载的文本技能、命令配方和已审核的经验。" },
+  channels: { title: "Telegram", description: "连接手机私聊，接收回复、确认操作和提醒结果。" },
+  memory: { title: "记忆设置", description: "设置日常聊天中的自动记忆。" },
+  advanced: { title: "高级", description: "数据位置、上下文、内置功能与执行诊断。" },
+  files: { title: "文件与网页", description: "访问工作区文件、公开网页、搜索和 RSS 来源。" },
+  general: { title: "通用", description: "切换浅色或深色外观与主对话模型预设。" },
+  notifications: { title: "通知与后台", description: "检查系统通知、后台提醒和常驻助手的运行状态。" },
+  shortcuts: { title: "快捷键", description: "搜索、发送和显示窗口。" },
+  about: { title: "关于", description: "查看实际加载版本，导出或恢复本机数据。" },
+  context: { title: "上下文与压缩", description: "长对话由系统自动管理，通常不需要你操作。" },
+};
+
+export const settingsCopy = (route: SettingsRoute) => ROUTE_COPY[route];
+const rowsFor = <R extends SettingsRoute>(routes: readonly R[]) => routes.map((route) => ({ route, ...ROUTE_COPY[route] }));
+export const SETTINGS_CONNECTION_ROWS = rowsFor(["connectors", "files", "devices", "shell", "skills", "channels"] as const);
+export const SETTINGS_OTHER_ROWS = rowsFor(["general", "memory", "notifications", "shortcuts", "advanced", "about"] as const);
+
+export function RowGroup({ children, label }: { children: ReactNode; label?: string }) {
+  return <div className="settings-group" {...(label ? { role: "group", "aria-label": label } : {})}>{children}</div>;
+}
+
+export function NavigationRow({ title, description, disabled = false, onOpen }: { title: string; description: string; disabled?: boolean; onOpen: () => void }) {
+  return <button type="button" className="settings-row" disabled={disabled} onClick={onOpen}>
+    <span className="settings-row-copy"><strong>{title}</strong><small>{description}</small></span>
+    <ChevronRight size={16} aria-hidden="true" />
+  </button>;
+}
+
+export function NavigationRows<Route extends string>({ rows, disabled = false, onOpen }: {
+  rows: readonly { route: Route; title: string; description: string }[]; disabled?: boolean; onOpen: (route: Route) => void;
+}) {
+  return <RowGroup>{rows.map((row) => <NavigationRow key={row.route} title={row.title} description={row.description} disabled={disabled} onOpen={() => onOpen(row.route)} />)}</RowGroup>;
+}
 
 export function SettingsFrame({ route, onBack, children }: { route: SettingsRoute; onBack: () => void; children: ReactNode }) {
   const copy = settingsCopy(route);
-  const back = settingsBackTarget(route);
   const bodyRef = useRef<HTMLDivElement>(null);
   const scrollPositions = useRef(new Map<SettingsRoute, number>());
   useEffect(() => {
     if (bodyRef.current) bodyRef.current.scrollTop = scrollPositions.current.get(route) ?? 0;
   }, [route]);
   return <div className="personal-settings">
-    <PageHeader key={route} title={copy.title} description={copy.description} back={{ label: back === "hand" ? "回到手札" : "返回设置", onBack }} />
-    <div ref={bodyRef} className="personal-settings-body" onScroll={() => { if (bodyRef.current) scrollPositions.current.set(route, bodyRef.current.scrollTop); }}>
-      {children}
-    </div>
+    <PageHeader key={route} title={copy.title} description={copy.description} back={{ label: settingsBackTarget(route) === "hand" ? "回到手札" : "返回设置", onBack }} />
+    <div ref={bodyRef} className="personal-settings-body" onScroll={() => {
+      if (bodyRef.current) scrollPositions.current.set(route, bodyRef.current.scrollTop);
+    }}>{children}</div>
   </div>;
 }
 
-export function SettingsHome({ info, busy, onOpen }: {
-  info: AppInfo | null;
-  busy: boolean;
-  onOpen: (route: SettingsListTarget) => void;
-}) {
+export function SettingsHome({ onOpen }: { info?: AppInfo | null; busy?: boolean; onOpen: (route: SettingsListTarget) => void }) {
   return <>
     <h2 className="settings-section">能力与连接</h2>
     <NavigationRows rows={SETTINGS_CONNECTION_ROWS} onOpen={onOpen} />
@@ -40,10 +111,117 @@ export function SettingsHome({ info, busy, onOpen }: {
   </>;
 }
 
+export function SettingPaths({ children, label }: { children: ReactNode; label?: string }) {
+  return <div className="setting-paths" {...(label ? { role: "group", "aria-label": label } : {})}>{children}</div>;
+}
+
+export function SettingSaveBar({ changed, unsaved, error, save, secondary }: {
+  changed: boolean; unsaved: string; error: string | null;
+  save: { label: string; disabled: boolean; onSave: () => void }; secondary?: ReactNode;
+}) {
+  return <>
+    <div className="setting-save-bar">
+      {secondary ? <div className="setting-save-secondary">{secondary}</div> : null}
+      {changed ? <span className="setting-save-state" role="status">{unsaved}</span> : null}
+      <button type="button" className="btn-primary" disabled={save.disabled} onClick={save.onSave}>{save.label}</button>
+    </div>
+    {error ? <p role="alert" className="error">{error}</p> : null}
+  </>;
+}
+
+export function thinkingModeLabel(mode: ModelThinkingMode): string {
+  switch (mode) {
+    case "off": return "思考：关";
+    case "on": return "思考：开";
+    case "low": return "思考：低";
+    case "medium": return "思考：中";
+    case "high": return "思考：高";
+  }
+}
+
+export function formatContextWindowLabel(tokens: number): string {
+  if (tokens >= 1000 && tokens % 1000 === 0) return `${tokens / 1000}K 窗口`;
+  if (tokens >= 1024 && tokens % 1024 === 0) return `${tokens / 1024}K 窗口`;
+  return `${tokens.toLocaleString("en-US")} tokens`;
+}
+
+export function presetOptionLabel(preset: InspectedModelPreset): string {
+  const parts = [preset.label];
+  if (preset.thinking !== "off") parts.push(thinkingModeLabel(preset.thinking));
+  if (preset.credential === "missing") parts.push("未配置密钥");
+  return parts.join(" · ");
+}
+
+function useModelPresetSwitch(info: AppInfo | null, busy: boolean, onFailure: (message: string) => void) {
+  const [savingId, setSavingId] = useState<string | null>(null);
+  const locked = !info || busy || savingId !== null || !!info.runtimeRecovery || typeof window === "undefined" || !window.runloom.setModelPreset;
+  const selectPreset = async (presetId: string) => {
+    const expectedPresetId = info?.models?.activePreset ?? null;
+    if (!presetId || presetId === expectedPresetId || locked) return;
+    setSavingId(presetId);
+    try {
+      await window.runloom.setModelPreset!({ presetId, expectedPresetId });
+    } catch (cause) {
+      onFailure(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setSavingId(null);
+    }
+  };
+  return { locked, savingId, selectPreset };
+}
+
+export function ModelPresetBadge({ info, busy, onError }: { info: AppInfo | null; busy: boolean; onError: (message: string) => void }) {
+  const { locked, savingId, selectPreset } = useModelPresetSwitch(info, busy, (message) => onError(`模型预设未切换：${message}`));
+  const presets = info?.models?.presets;
+  if (!info || !presets || presets.length === 0) {
+    return <span className="serika-model-name" title="当前配置的模型；不代表本轮已联网验证">{info?.modelId ?? info?.modelAlias ?? "连接中"}</span>;
+  }
+  const activeId = info.models?.activePreset ?? "";
+  const active = presets.find((item) => item.id === activeId);
+  const title = busy || savingId !== null
+    ? "当前正在执行或等待确认，空闲后可切换模型预设"
+    : active ? `${active.label} · ${formatContextWindowLabel(active.contextWindowTokens)} · ${thinkingModeLabel(active.thinking)}` : "当前使用默认模型；空闲时可选择模型预设";
+  return <select className="serika-model-select" aria-label="主对话模型预设" value={activeId} disabled={locked} title={title} onChange={(e) => void selectPreset(e.target.value)}>
+    {activeId === "" ? <option value="" disabled>选择模型预设…</option> : null}
+    {presets.map((preset) => <option key={preset.id} value={preset.id} disabled={preset.credential === "missing"}>{presetOptionLabel(preset)}</option>)}
+  </select>;
+}
+
+export function ModelPresetSetting({ info, busy }: { info: AppInfo; busy: boolean }) {
+  const [error, setError] = useState<string | null>(null);
+  const { locked, savingId, selectPreset } = useModelPresetSwitch(info, busy, (message) => setError(`未切换：${message}`));
+  const models = info.models;
+  if (!models || models.presets.length === 0) return null;
+  return <>
+    <h2 className="settings-section">主对话模型预设</h2>
+    {busy ? <p className="settings-note" role="status">当前正在执行或整理，空闲后可切换主对话模型预设。</p> : null}
+    <RowGroup label="主对话模型预设">
+      {models.presets.map((preset) => {
+        const active = models.activePreset === preset.id;
+        const missingKey = preset.credential === "missing";
+        return <div className="settings-row" role="group" key={preset.id}>
+          <span className="settings-row-copy">
+            <strong>{preset.label}</strong>
+            <small>{formatContextWindowLabel(preset.contextWindowTokens)} · {thinkingModeLabel(preset.thinking)} · {missingKey ? "未在可信环境文件配置密钥" : "密钥已就绪"}</small>
+            <details className="capability-technical"><summary>技术详情</summary><p><code>{preset.provider} · {preset.modelId}</code></p></details>
+          </span>
+          <button type="button" className="btn-secondary" disabled={locked || active || missingKey} aria-pressed={active} aria-label={active ? `当前使用 ${preset.label}` : `切换为 ${preset.label}`} onClick={() => {
+            setError(null);
+            void selectPreset(preset.id);
+          }}>{savingId === preset.id ? "正在切换…" : active ? "当前使用" : missingKey ? "缺少密钥" : "使用此预设"}</button>
+        </div>;
+      })}
+    </RowGroup>
+    {error ? <FailureAlert text={error} /> : null}
+    <p className="settings-note">API 密钥仅从本地可信环境文件读取，不会写入配置文件；后台压缩与记忆整理固定关闭思考。</p>
+  </>;
+}
+
 export function SettingsGeneral({ info = null, appearance, busy, onAppearance }: { info?: AppInfo | null; appearance: "dark" | "light"; busy: boolean; onAppearance: () => void }) {
   return <section className="settings-detail" aria-label="通用">
     <RowGroup>
-      <div className="settings-row" role="group"><span className="settings-row-copy"><strong>外观</strong><small>{appearance === "dark" ? "深色" : "浅色"}</small></span>
+      <div className="settings-row" role="group">
+        <span className="settings-row-copy"><strong>外观</strong><small>{appearance === "dark" ? "深色" : "浅色"}</small></span>
         <button type="button" className="btn-secondary" aria-label={appearance === "dark" ? "切换为浅色外观" : "切换为深色外观"} onClick={onAppearance}>{appearance === "dark" ? "浅色" : "深色"}</button>
       </div>
     </RowGroup>
@@ -51,7 +229,516 @@ export function SettingsGeneral({ info = null, appearance, busy, onAppearance }:
   </section>;
 }
 
-export function ResidentSettings({ busy }: { busy: boolean }) {
+export const memoryAutomationLabel = (m: { enabled: boolean; autoConsolidate: boolean }) => `记忆自动整理：${m.enabled && m.autoConsolidate ? "开" : "关"}`;
+
+const CAPABILITY_LABELS: Record<string, [string, string]> = {
+  pomodoro: ["番茄钟", "开始、查看和取消专注计时。"],
+  "read-file": ["工作区文件", "读取、创建和编辑已授权目录内的文件。"],
+  memory: ["长期记忆", "记住你的偏好与事实，在之后的对话中按需引用。"],
+  checkpoint: ["项目快照", "保存工作意图，通过 /resume 核对 Git 现状。"],
+  task: ["定时任务", "创建提醒与定期安排，由后台服务处理到期事项。"],
+  todoist: ["Todoist", "查询外部待办任务。"],
+  terminal: ["本地终端控制", "连接本机 CLI 与固定 Herdr 终端会话，按任务范围授权操作。"],
+  shell: ["命令执行", "运行工作区命令，展示实时进度与执行回执。"],
+  web: ["网页与信息来源", "获取公开网页正文，可配合搜索与 RSS 使用。"],
+  computer: ["本机应用控制", "控制已配置允许的桌面应用界面。"],
+};
+
+export function CapabilitiesPanel({ info, modules, busy = false, initialError = null }: {
+  info: AppInfo; modules: NonNullable<AppInfo["modules"]> | undefined; busy?: boolean; initialError?: string | null;
+}) {
+  const unavailable = info.runtimeRecovery !== undefined;
+  const [selection, setSelection] = useState<{ id: string; enabled: boolean } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(initialError ? `未应用：${initialError}` : null);
+  const apply = async () => {
+    if (!selection || busy || unavailable || saving || !window.runloom.setModuleEnabled) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await window.runloom.setModuleEnabled({ ...selection, expectedEnabled: !selection.enabled });
+    } catch (cause) {
+      setError(`未应用：${cause instanceof Error ? cause.message : String(cause)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return <section className="capability-page" aria-label="能力开关">
+    {busy ? <p className="hint" role="status">当前正在处理，结束后才能更改能力。</p> : null}
+    {unavailable ? <p className="error" role="status">连接未恢复。以下是上次连接的配置，不能当作当前生效状态；重新连接后再更改能力。</p> : null}
+    {error ? <p className="error" role="alert">{error}</p> : null}
+    {selection ? <div className="capability-confirm" role="group" aria-label="确认能力变更">
+      <strong>{selection.enabled ? "开启" : "关闭"}{CAPABILITY_LABELS[selection.id]?.[0] ?? "这项能力"}？</strong>
+      {selection.id !== "pomodoro" ? <p className="hint">空闲时重新加载助手能力。番茄钟和已有后台安排继续，当前对话和未发送草稿保留。</p> : null}
+      <p>{selection.id === "task" ? "只更改助手创建和查询安排的能力；已保存的安排和后台服务继续运行。暂停安排请到任务页的定时安排中操作。"
+        : selection.id === "memory" ? "关闭后不再引用记忆或整理记忆，已保存的记忆和候选不会删除。重新开启沿用原来的写入策略。"
+        : selection.id === "pomodoro" ? (selection.enabled ? "重新开启计时能力，不恢复之前已经结束的计时。" : "关闭并结束当前计时；重新开启不会恢复原计时。")
+        : selection.id === "todoist" && selection.enabled ? "开启前需在可信环境文件中设置 TODOIST_API_TOKEN；应用不会替你创建凭据，下一次对话将使用新的能力配置。"
+        : selection.id === "computer" && selection.enabled ? "开启能力不会自动安装驱动、增添允许应用或申请 macOS 系统权限；实际操作仍按当前授权确认。"
+        : "下一次对话将使用新的能力配置。开启能力不等于免确认执行，已保存的数据保留，操作按当前授权执行。"}</p>
+      <div className="actions">
+        <button type="button" className="btn-primary" disabled={busy || unavailable || saving} onClick={() => void apply()}>{saving ? "正在应用…" : "保存并应用"}</button>
+        <button type="button" className="btn-secondary" disabled={saving} onClick={() => {
+          setSelection(null);
+          setError(null);
+        }}>取消</button>
+      </div>
+    </div> : null}
+    <div className="capability-list">{modules === undefined ? <p>未收到模块配置，请重新连接。</p> : modules.length === 0 ? <p>这一页没有可开关的能力。</p> : modules.map((module) => {
+      const [name, description] = CAPABILITY_LABELS[module.id] ?? ["这项能力", "当前配置里的一项能力。"];
+      const switchDisabled = busy || unavailable || saving || !info.configPath || typeof window === "undefined" || !window.runloom.setModuleEnabled;
+      return <div className="capability-row" key={module.id}>
+        <div>
+          <strong>{name}</strong>
+          <p>{description}</p>
+          {module.id === "memory" ? <small>{memoryAutomationLabel(info.memory)}</small> : null}
+          {module.id === "web" && module.enabled ? <small>搜索：{info.moduleOptions?.webSearch ? "已开启" : "未开启"} · RSS：{info.moduleOptions?.webFeed ? "已开启" : "未开启"}</small> : null}
+          {module.id === "task" ? <small>关窗后执行需在上方「后台提醒」单独启用。</small> : null}
+          {module.id === "todoist" && !module.enabled ? <small>需先在可信环境文件中配置 TODOIST_API_TOKEN。</small> : null}
+          {module.id === "computer" ? <small>已配置允许应用 {info.computer.allowedBundleIds.length} 个 · 需配合上方驱动连接与 macOS 权限使用</small> : null}
+          <details className="capability-technical"><summary>技术详情</summary>
+            <p><code>{module.id}</code></p>
+            {info.capabilities ? <p>当前注册：{info.capabilities.modules.find((item) => item.id === module.id)?.registeredTools.join("、") || "未注册对话工具"}</p> : null}
+            {module.id === "terminal" ? <p>本机 CLI 在当前任务内按工作目录批准一次后沿用。固定 Herdr 目标的 get/read/wait 免逐条确认；同一目标的 prompt/input/stop 批准一次后沿用，直到身份变化或任务结束。</p> : null}
+            {module.id === "computer" ? <p>驱动连接和系统权限尚未实际检查；不会自动启动驱动、申请权限或读取其他应用。</p> : null}
+            {module.id === "shell" && info.capabilities ? <p>{info.capabilities.shell.warning} 命令配方可通过 /recipes 查看，执行仍需本次批准。</p> : null}
+          </details>
+        </div>
+        <div className="capability-control">
+          <span className={`capability-status${module.enabled ? " enabled" : ""}`}>{module.enabled ? "已开启" : "已关闭"}</span>
+          <button type="button" role="switch" aria-checked={module.enabled} aria-label={`${module.enabled ? "关闭" : "开启"}${name}`} className={`capability-switch${module.enabled ? " is-on" : ""}`} disabled={switchDisabled} onClick={() => {
+            setSelection({ id: module.id, enabled: !module.enabled });
+            setError(null);
+          }}><span className="capability-switch-thumb" aria-hidden="true" /></button>
+        </div>
+      </div>;
+    })}</div>
+  </section>;
+}
+
+type McpCapability = CapabilityStatus["mcp"];
+type McpServerView = Extract<McpCapability, { servers: unknown }>["servers"][number];
+
+export function describeMcpFailure(raw: string | undefined): string {
+  if (!raw || !raw.trim()) return "启动或工具发现失败；请检查工作区外可信配置与服务进程。";
+  if (/^MCP (?:initialize|tools\/list) RPC error:/i.test(raw) || /\bRPC error:/i.test(raw)) return "外部服务返回协议错误（已隐藏外部诊断原文）；请在本机独立检查该服务日志与凭据配置。";
+  if (/^MCP (?:initialize|tools\/list) timed out\b/i.test(raw) || /\btimed out\b/i.test(raw)) return "连接或工具发现超时；请检查工作区外可信配置中的超时设置与服务响应。";
+  if (/^(?:Unable to spawn MCP server|MCP server [A-Za-z0-9_-]+ process error:)/i.test(raw)) {
+    if (/\bENOENT\b/i.test(raw)) return "未找到服务可执行文件；请核对工作区外可信配置中的命令路径。";
+    if (/\b(?:EACCES|EPERM)\b/i.test(raw)) return "服务可执行文件缺少运行权限；请检查工作区外可信配置与文件权限。";
+    return "服务进程启动失败；请检查工作区外可信配置中的命令与运行环境。";
+  }
+  if (/exited \(|connection closed|stream failed|transport write failed/i.test(raw)) return "服务进程已退出或连接中断；请检查外部服务运行状态与可信环境配置。";
+  if (/JSON-RPC|jsonrpc|stdout frame exceeds|invalid (?:initialize|tools\/list) result|response missing result|duplicate nextCursor|duplicate tool names/i.test(raw)) {
+    return "外部服务响应不符合 MCP 协议或工具定义无效；请检查该服务版本与输出格式。";
+  }
+  return "启动或工具发现失败（已隐藏外部诊断原文）；请检查工作区外可信配置与服务进程。";
+}
+
+function serverStatePresentation(server: McpServerView): { label: string; className: string; emptyToolsText: string } {
+  if (!server.enabled || server.state === "disabled") return { label: "未启用", className: "capability-status", emptyToolsText: "未启用，未注册对话工具。" };
+  if (server.state === "failed") return { label: "已启用 · 启动/发现失败", className: "capability-status mcp-status-failed", emptyToolsText: "启动或工具发现失败，未注册对话工具。" };
+  if (server.state === "registered") return { label: "已启用 · 已注册", className: "capability-status enabled", emptyToolsText: "已注册对话工具。" };
+  return { label: "已启用 · 未注册工具", className: "capability-status", emptyToolsText: "已启用，但未发现匹配白名单的可用工具。" };
+}
+
+export function McpStatusPanel({ info }: { info: AppInfo }) {
+  const mcp = info.capabilities?.mcp;
+  const unavailable = info.runtimeRecovery !== undefined;
+  if (!mcp) {
+    return <section className="setting-block" aria-label="静态 MCP 扩展">
+      <div className="setting-head"><strong>静态 MCP 扩展</strong><span className="capability-status">未就绪</span></div>
+      {unavailable ? <p className="error" role="status">连接未恢复。以下状态来自上次连接，不能当作当前生效状态。</p> : null}
+      <p className="hint">未收到宿主能力状态，请重新连接后再查看静态 MCP 扩展。</p>
+    </section>;
+  }
+  const servers = mcp.state === "unsupported_dynamic_registration" ? [] : mcp.servers;
+  const enabledCount = servers.filter((server) => server.enabled).length;
+  const summaryLabel = servers.length === 0 ? "未配置" : enabledCount > 0 ? `只读 · 已启用 ${enabledCount}/${servers.length}` : "只读 · 全部未启用";
+  return <section className="setting-block" aria-label="静态 MCP 扩展">
+    <div className="setting-head"><strong>静态 MCP 扩展</strong><span className={`capability-status${enabledCount > 0 ? " enabled" : ""}`}>{summaryLabel}</span></div>
+    {unavailable ? <p className="error" role="status">连接未恢复。以下状态来自上次连接，不能当作当前生效状态。</p> : null}
+    {servers.length === 0 ? <>
+      <p className="hint">当前未配置静态 MCP 扩展。如需接入本地 stdio MCP，请在工作区外的可信配置文件中静态声明；界面只读展示，不暴露密钥，也不提供动态添加或启用入口。</p>
+      <small>其他应用安装的 MCP 不会自动继承；每次工具调用均须人工确认且不记忆。</small>
+    </> : <>
+      <p className="hint">仅按工作区外可信配置文件静态声明装配本地 stdio MCP，每次工具调用须逐次人工确认且不记忆；界面只读展示，不暴露密钥，不提供动态添加入口。</p>
+      <div className="mcp-server-list" role="list" aria-label="已配置的静态 MCP Server">
+        {servers.map((server) => {
+          const presentation = serverStatePresentation(server);
+          const showDiagnostic = server.state === "failed" || Boolean(server.error?.trim());
+          return <div className="capability-row mcp-server-row" role="listitem" key={server.id}>
+            <div>
+              <div className="mcp-server-head"><code className="mcp-server-id">{server.id}</code><span className={presentation.className}>{presentation.label}</span></div>
+              {server.registeredTools.length > 0
+                ? <p className="mcp-server-tools">已注册工具（{server.registeredTools.length}）：{server.registeredTools.map((tool, index) => <Fragment key={tool}>{index > 0 ? "、" : ""}<code>{tool}</code></Fragment>)}</p>
+                : <p className="hint">{presentation.emptyToolsText}</p>}
+              {showDiagnostic ? <p className="error mcp-server-diagnostic" role="status">诊断：{describeMcpFailure(server.error)}</p> : null}
+              {server.configuredAllowlist !== null ? <small>静态白名单：{server.configuredAllowlist.length > 0 ? server.configuredAllowlist.join("、") : "空（拒绝全部工具）"}</small> : null}
+            </div>
+          </div>;
+        })}
+      </div>
+      <small>配置与工具注册不证明外部服务健康；修改配置需在工作区外可信配置文件中完成并重新加载。</small>
+    </>}
+  </section>;
+}
+
+export function DirectorySettings({ info, busy }: { info: AppInfo; busy: boolean }) {
+  const [directories, setDirectories] = useState<DirectoryAuthorization[]>(() => info.authorizedDirectories.map((item) => ({ ...item })));
+  const [saving, setSaving] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const canPick = typeof window !== "undefined" && typeof window.runloom.pickDirectory === "function";
+  const locked = busy || saving || picking || !!info.runtimeRecovery || !info.configPath || typeof window === "undefined" || !window.runloom.setAuthorizedDirectories;
+  const changed = JSON.stringify(directories) !== JSON.stringify(info.authorizedDirectories);
+  const pickForRow = async (index: number | null) => {
+    if (!canPick || locked) return;
+    setPicking(true);
+    setError(null);
+    try {
+      const currentPath = index !== null ? directories[index]?.path.trim() : "";
+      const selected = await window.runloom.pickDirectory!({ title: "选择要授权的文件夹", ...(currentPath ? { defaultPath: currentPath } : {}) });
+      if (!selected) return;
+      if (index === null) setDirectories((current) => [...current, { path: selected, access: "read" }]);
+      else setDirectories((current) => current.map((entry, position) => position === index ? { ...entry, path: selected } : entry));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setPicking(false);
+    }
+  };
+  const apply = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      await window.runloom.setAuthorizedDirectories!({ directories, expectedDirectories: info.authorizedDirectories });
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setSaving(false);
+    }
+  };
+  return <section className="setting-block" aria-label="持久目录授权">
+    <strong>持久目录授权</strong>
+    <p className="hint">文件和沙箱命令仅可访问以下授权目录，保存后立即生效。</p>
+    <SettingPaths label="已授权目录">
+      {directories.length === 0 ? <p className="hint">未授权任何目录。</p> : null}
+      {directories.map((item, index) => <div className="setting-path-row" key={index}>
+        <input aria-label={`目录 ${index + 1} 路径`} placeholder="绝对目录路径" value={item.path} disabled={locked} onChange={(e) => setDirectories((current) => current.map((entry, position) => position === index ? { ...entry, path: e.target.value } : entry))} />
+        {canPick ? <button type="button" className="btn-secondary" disabled={locked} aria-label={`浏览目录 ${index + 1}`} onClick={() => void pickForRow(index)}>浏览…</button> : null}
+        <select aria-label={`目录 ${index + 1} 权限`} value={item.access} disabled={locked} onChange={(e) => {
+          const access = e.target.value === "read" ? "read" : "readwrite";
+          setDirectories((current) => current.map((entry, position) => position === index ? { ...entry, access } : entry));
+        }}><option value="read">读</option><option value="readwrite">读写</option></select>
+        <button type="button" className="btn-danger" disabled={locked} aria-label={`删除目录 ${index + 1}`} onClick={() => setDirectories((current) => current.filter((_, position) => position !== index))}>删除</button>
+      </div>)}
+    </SettingPaths>
+    <details className="capability-technical"><summary>技术详情</summary><p className="hint">嵌套目录采用最深层权限，受保护的控制文件始终不可修改；单次工具批准不能扩大目录范围，更改在重启后保留。</p></details>
+    <SettingSaveBar
+      changed={changed} unsaved="有未保存的目录更改。" error={error}
+      secondary={<>{canPick ? <button type="button" className="btn-secondary" disabled={locked} onClick={() => void pickForRow(null)}>{picking ? "选择中…" : "选择文件夹…"}</button> : null}<button type="button" className="btn-secondary" disabled={locked} onClick={() => setDirectories((current) => [...current, { path: "", access: "read" }])}>手动添加路径</button></>}
+      save={{ label: saving ? "正在应用…" : "保存目录授权", disabled: locked || !changed, onSave: () => void apply() }}
+    />
+  </section>;
+}
+
+export function AutonomySetting({ info, busy }: { info: AppInfo; busy: boolean }) {
+  const [confirming, setConfirming] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (!info.autonomy || typeof window === "undefined" || !window.runloom.setAutonomyEnabled) return null;
+  const enabled = info.autonomy.enabled;
+  const locked = busy || saving || !!info.runtimeRecovery || !info.autonomy.directory;
+  return <section className="setting-block" aria-label="本机自主执行">
+    <div className="setting-head">
+      <strong>本机自主执行 · {enabled ? "已开启" : "已关闭"}</strong>
+      {!confirming ? <button type="button" className={enabled ? "btn-danger" : "btn-secondary"} disabled={locked} onClick={() => {
+        setConfirming(true);
+        setError(null);
+      }}>{enabled ? "关闭自主执行" : "开启自主执行"}</button> : null}
+    </div>
+    <p className="hint">桌面对话与任务可在 Seatbelt 沙箱内连续操作授权目录。</p>
+    <small>当前工作区：{info.autonomy.directory ?? "未选择"}</small>
+    {confirming ? <div className="capability-confirm" role="group" aria-label="确认自主执行变更">
+      <strong>{enabled ? "关闭本机自主执行？" : "信任此工作区并开启本机自主执行？"}</strong>
+      <p>Seatbelt 默认断网，仅读写授权目录和私密临时目录可写，运行时依赖只读，敏感路径不可访问。后端不可用会拒绝执行。需要联网或不支持的命令，请关闭自主执行，改用按工作目录批准一次后沿用的 host Shell。</p>
+      <p>授权重启后仍有效，直到关闭。仅空闲时可更改；执行中可先停止。Telegram 和后台任务不继承此授权，其他工具保留原权限。</p>
+      <p>开启后每轮最多 128 步、30 分钟，单条命令最长 10 分钟。未启用的工具不会自动开启。</p>
+      <div className="actions">
+        <button type="button" className="btn-primary" disabled={locked} onClick={() => {
+          setSaving(true);
+          setError(null);
+          void window.runloom.setAutonomyEnabled!({ enabled: !enabled, expectedEnabled: enabled })
+            .then(() => setConfirming(false))
+            .catch((cause) => setError(cause instanceof Error ? cause.message : String(cause)))
+            .finally(() => setSaving(false));
+        }}>{saving ? "正在应用…" : enabled ? "关闭并恢复按目录确认" : "信任并开启"}</button>
+        <button type="button" className="btn-secondary" disabled={saving} onClick={() => setConfirming(false)}>取消</button>
+      </div>
+    </div> : null}
+    {busy ? <p className="hint">执行结束或停止后才能更改授权。</p> : null}
+    {error ? <p role="alert" className="error">{error}</p> : null}
+  </section>;
+}
+
+export function ProjectSelection({ info, busy }: { info: AppInfo; busy: boolean }) {
+  const [directory, setDirectory] = useState(info.project?.directory ?? "");
+  const [saving, setSaving] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const canPick = typeof window !== "undefined" && typeof window.runloom.pickDirectory === "function";
+  const locked = busy || saving || picking || !!info.runtimeRecovery || typeof window === "undefined" || !window.runloom.selectProject;
+  const changed = directory.trim() !== (info.project?.directory ?? "");
+  return <section className="setting-block" aria-label="当前项目">
+    <strong>当前项目</strong>
+    <p className="setting-status">{info.project ? `${info.project.name} · ${info.project.directory}` : "无项目"}</p>
+    <p className="hint">切换当前工作项目目录；文件读写范围仍以「持久目录授权」为准。</p>
+    <SettingPaths>
+      <div className="setting-path-row">
+        <input aria-label="项目目录" placeholder="绝对目录路径，留空表示无项目" value={directory} disabled={locked} onChange={(e) => setDirectory(e.target.value)} />
+        {canPick ? <button type="button" className="btn-secondary" disabled={locked} onClick={() => {
+          if (!canPick || locked) return;
+          setPicking(true);
+          setError(null);
+          void window.runloom.pickDirectory!({ title: "选择项目文件夹", ...(directory.trim() ? { defaultPath: directory.trim() } : {}) })
+            .then((selected) => { if (selected) setDirectory(selected); })
+            .catch((cause) => setError(cause instanceof Error ? cause.message : String(cause)))
+            .finally(() => setPicking(false));
+        }}>{picking ? "选择中…" : "选择文件夹…"}</button> : null}
+      </div>
+    </SettingPaths>
+    <details className="capability-technical"><summary>技术详情</summary><p className="hint">按选中目录的最近 Git 根识别，普通文件夹直接作为项目。移动项目目录后请按提示离线重绑。</p></details>
+    <SettingSaveBar changed={changed} unsaved="有未保存的项目更改。" error={error} save={{
+      label: saving ? "正在切换…" : "选择项目", disabled: locked || !changed,
+      onSave: () => {
+        setSaving(true);
+        setError(null);
+        void window.runloom.selectProject!(directory.trim() || null)
+          .catch((cause) => setError(cause instanceof Error ? cause.message : String(cause)))
+          .finally(() => setSaving(false));
+      },
+    }} />
+  </section>;
+}
+
+export function ContextPanel({ refreshToken, initialError = null }: { controllerIdle: boolean; refreshToken: number; initialError?: string | null }) {
+  const [state, dispatch] = useReducer(contextPanelReducer, initialContextPanel);
+  const [commandError] = useState<string | null>(initialError ? contextErrorText({ message: initialError }) : null);
+  const sequence = useRef(0);
+  const refresh = useCallback(async () => {
+    const request = ++sequence.current;
+    dispatch({ type: "start", request });
+    try {
+      dispatch({ type: "result", request, result: await window.runloom.getContextDiagnostics() });
+    } catch (cause: unknown) {
+      dispatch({ type: "result", request, result: { ok: false, error: { code: "IPC_FAILED", message: String(cause) } } });
+    }
+  }, []);
+  useEffect(() => { void refresh(); }, [refresh, refreshToken]);
+  const value = state.value;
+  const latest = value?.latestValidCompaction;
+  const preparation = value?.lastPreparation;
+  const overview = value ? contextOverview(value) : null;
+  return <section className="context-page">
+    <div className="context-status-head"><h2>{state.error ? "对话状态暂时不可用" : overview?.title ?? "正在读取对话状态…"}</h2><button type="button" className="btn-secondary" disabled={state.loading} onClick={() => void refresh()}>刷新状态</button></div>
+    {state.error ? <div className="error">读取失败：{state.error}{value ? "（以下为上次成功读取，可能已过时）" : ""}</div> : null}
+    {overview ? <p className="context-explanation">{overview.description}</p> : null}
+    {preparation?.error ? <div className="error" role="alert">{contextErrorText(preparation.error)}</div> : null}
+    {value?.enabled && preparation?.estimatedInputTokens != null && preparation.outcome !== "failed" ? <div className="context-usage">
+      <span>上次发送前的输入估算 · {contextUsageLabel(value)}</span><strong>{preparation.estimatedInputTokens.toLocaleString()} / {contextInputBudget(value.budget).toLocaleString()} tokens</strong>
+      <p className="hint">包含提示词、工具、记忆和对话。这是估算，不是当前实时用量；回复与安全余量另行预留。</p>
+    </div> : null}
+    {value ? <div className="context-history-note">{latest ? `最近保存的上下文摘要：${new Date(latest.createdAt).toLocaleString()}。历史记录不代表这轮已经使用。` : "这段对话还没有生成上下文摘要。"}</div> : null}
+    {commandError ? <div className="error" role="alert">{commandError}</div> : null}
+    {value ? <>
+      <dl className="session-facts context-budget">
+        <dt>窗口</dt><dd>{value.budget.contextWindowTokens.toLocaleString()} tokens</dd>
+        <dt>输入上限</dt><dd>{contextInputBudget(value.budget).toLocaleString()} tokens</dd>
+        <dt>输出预留</dt><dd>{value.budget.maxOutputTokens.toLocaleString()} tokens</dd>
+        <dt>安全余量</dt><dd>{value.budget.safetyMarginTokens.toLocaleString()} tokens</dd>
+        <dt>保留近期</dt><dd>{value.budget.keepRecentTokens.toLocaleString()} tokens</dd>
+        <dt>正常触发</dt><dd>{contextBudgetThresholds(value.budget).triggerTokens.toLocaleString()} tokens</dd>
+        <dt>摘要分块</dt><dd>{(value.budget.summaryInputChunkTokens ?? value.budget.keepRecentTokens).toLocaleString()} tokens · 摘要输出上限 {value.budget.summaryMaxOutputTokens.toLocaleString()}</dd>
+        <dt>预测增长预留</dt><dd>{contextBudgetThresholds(value.budget).predictedGrowthTokens.toLocaleString()} tokens</dd>
+        <dt>估算方式</dt><dd>{value.estimatorVersion}</dd>
+      </dl>
+      {!value.enabled ? <p className="hint">完整原文保留；本配置未启用摘要压缩。</p> : null}
+      <details><summary>压缩记录与本次准备</summary>
+        <div className="home-body">
+          {latest ? <>
+            <div>最近有效上下文摘要</div>
+            <div className="hint">{latest.createdAt} · {latest.modelId}</div>
+            <div>保留边界：从第 {latest.firstKeptMessageIndex + 1} 条消息开始保留原文</div>
+            <div>估算输入 {latest.metrics.estimatedInputBefore} → {latest.metrics.estimatedInputAfter} tokens</div>
+            <div>耗时 {latest.metrics.durationMs} ms · 尝试 {latest.metrics.attempts} 次</div>
+            <div>实际模型用量：{latest.metrics.usage ? `输入 ${latest.metrics.usage.inputTokens ?? "未报告"} · 输出 ${latest.metrics.usage.outputTokens ?? "未报告"} · 总计 ${latest.metrics.usage.totalTokens ?? "未报告"}` : "未报告"}</div>
+            <div className="hint">历史有效记录不等于本进程已使用，也不证明工具成功或当前磁盘事实。</div>
+          </> : <div>没有有效压缩记录</div>}
+          {preparation ? <>
+            <div>本进程最近准备：{preparationLabel(preparation.outcome)}</div>
+            <div className="hint">{preparation.at} · 记录 {preparation.compactionId ?? "无"} · 估算输入 {preparation.estimatedInputTokens ?? "未报告"}</div>
+            {preparation.error ? <div className="error">{contextErrorText(preparation.error)}</div> : null}
+          </> : <div className="hint">本进程尚无上下文准备结果（重启不会沿用上一进程的结果）。</div>}
+        </div>
+      </details>
+    </> : <p className="muted" role="status">{state.loading ? "正在读取…" : "上下文诊断不可用"}</p>}
+  </section>;
+}
+
+export function residentServiceLabel(state: ResidentServiceState | null): string {
+  if (!state) return "尚未查询";
+  if (!state.ok) return "状态未确认";
+  if (!state.registered) return "未启用 · 退出桌面会结束助手";
+  if (!state.compatible) return "配置不匹配 · 请处理后再使用";
+  return state.running ? "常驻进程运行中" : "已注册 · 当前进程未运行";
+}
+
+export function ResidentServicePanel({ status, busy, refresh, setEnabled }: {
+  status: ResidentServiceState | null; busy: boolean;
+  refresh: () => Promise<ResidentServiceState>; setEnabled: (enabled: boolean) => Promise<ResidentServiceState>;
+}) {
+  const [working, setWorking] = useState(false);
+  const [preview, setPreview] = useState<boolean | null>(null);
+  const [notice, setNotice] = useState("");
+  const inFlight = useRef(false);
+  const act = async (enabled?: boolean) => {
+    if (inFlight.current || (enabled !== undefined && busy)) return;
+    inFlight.current = true;
+    setWorking(true);
+    setNotice("");
+    try {
+      const result = enabled === undefined ? await refresh() : await setEnabled(enabled);
+      setNotice(result.ok
+        ? enabled === undefined ? "状态已刷新。" : enabled ? "已请求启用；进程状态与助手连接就绪分别核对。" : "常驻助手已停止。任务、对话和记忆保留；独立后台提醒不受影响。"
+        : result.message ?? "操作未确认，请刷新状态。");
+      if (result.ok) setPreview(null);
+    } catch {
+      setNotice("操作结果未确认，请刷新状态；不会自动重试。");
+    } finally {
+      inFlight.current = false;
+      setWorking(false);
+    }
+  };
+  const registered = status?.ok === true && status.registered;
+  return <section className="card" aria-label="退出桌面后继续工作">
+    <div className="card-head"><span>常驻助手</span><button type="button" className="btn-secondary" disabled={working} onClick={() => void act()}>刷新状态</button></div>
+    <p role="status">{residentServiceLabel(status)}</p>
+    {status?.message ? <><p className="hint">{status.ok && !status.compatible ? "运行配置尚未就绪，请查看配置诊断。" : "请查看配置诊断，核对当前状态。"}</p><details className="capability-technical"><summary>配置诊断</summary><p className="hint">{status.message}</p></details></> : null}
+    <p className="hint">退出桌面窗口后继续在后台处理对话与 Telegram 连接。</p>
+    <details className="capability-technical"><summary>运行条件</summary><p className="hint">Mac 需保持运行与联网。工具按当前入口的授权执行；切换或停止前请先结束番茄钟，不会自动结束或转移计时。不保证崩溃后计时恢复或睡眠期间准点提醒。与上方后台提醒服务分别控制。</p></details>
+    <div className="memory-actions">
+      <button type="button" className="btn-secondary" disabled={busy || working || status?.ok !== true || registered || !status.compatible} onClick={() => setPreview(true)}>启用常驻助手…</button>
+      <button type="button" className="btn-danger" disabled={busy || working || !registered} onClick={() => setPreview(false)}>停止常驻助手…</button>
+    </div>
+    {busy ? <p className="hint">请先结束当前执行、确认或整理，再切换常驻模式。</p> : null}
+    {preview !== null ? <div className="memory-setup-preview" role="group" aria-label="常驻助手授权预览">
+      <strong>{preview ? "启用当前工作区的常驻助手" : "停止当前工作区的常驻助手"}</strong>
+      <p>{preview ? "请先结束当前番茄钟。允许助手退出桌面后继续运行，并由 macOS 登录服务启动。已有模型、工具权限和预算保持不变，网络与模型使用可能产生费用。不会自动注册 Telegram 或更改后台提醒服务。" : "请先结束当前番茄钟和执行，再停止常驻助手；不会替你结束计时。停止成功后界面恢复桌面内运行。未知副作用不会自动重做，任务、历史、记忆和独立后台安排不会删除。"}</p>
+      <div className="actions"><button type="button" className="btn-primary" disabled={busy || working} onClick={() => void act(preview)}>确认{preview ? "启用" : "停止"}</button><button type="button" className="btn-secondary" disabled={working} onClick={() => setPreview(null)}>取消</button></div>
+    </div> : null}
+    {notice ? <p role="status">{notice}</p> : null}
+  </section>;
+}
+
+export function backgroundServiceLabel(worker: RssWorkerResponse | null): string {
+  if (!worker) return "正在查询…";
+  if (!worker.ok) return "状态不可用；请刷新或查看配置诊断，暂不能依赖提醒";
+  if (worker.setupReady === false) return "后台服务配置未就绪；请查看配置诊断，暂不能依赖提醒";
+  if (!worker.registered) return "未启用；关窗口后不会执行提醒";
+  if (!worker.running) return "已注册，但当前未报告运行进程；暂不能依赖提醒";
+  if (worker.notifyEnabled !== true) return "进程运行中，但未确认通知配置";
+  return worker.notificationRoutingEnabled !== true ? "进程运行中，但未配置点击通知打开结果" : "后台服务运行中；已配置系统通知和结果跳转";
+}
+
+export const backgroundActionAllowed = (action: "test" | "enable" | "disable", enabled: boolean, busy: boolean, working: boolean): boolean =>
+  !busy && !working && (action !== "enable" || enabled);
+
+export function notificationPermissionLabel(status: NotificationReadinessStatus | null): string {
+  if (!status) return "正在查询…";
+  if (!status.helperConfigured) return "Serika 通知未就绪";
+  switch (status.authorization) {
+    case "authorized": return "系统已允许通知";
+    case "not_requested": return "尚未申请；请发送一次测试通知";
+    case "denied": return "系统已拒绝；请在系统设置中允许通知";
+    case "unknown": return "权限状态未确认";
+  }
+}
+
+export function DailyAutomation({ enabled, busy }: { enabled: boolean; busy: boolean }) {
+  const [worker, setWorker] = useState<RssWorkerResponse | null>(null);
+  const [permission, setPermission] = useState<NotificationReadinessStatus | null>(null);
+  const [working, setWorking] = useState(false);
+  const [preview, setPreview] = useState<boolean | null>(null);
+  const [notice, setNotice] = useState("");
+  const generation = useRef(0);
+  const refresh = async () => {
+    const request = ++generation.current;
+    const [service, notifications] = await Promise.all([
+      window.runloom.rssWorkerStatus().catch(() => ({ ok: false as const, message: "后台服务查询失败，不代表服务不存在。" })),
+      window.runloom.notificationStatus().catch(() => ({ helperConfigured: false, authorization: "unknown" as const, message: "通知状态查询失败。" })),
+    ]);
+    if (request !== generation.current) return;
+    setWorker(service);
+    setPermission(notifications);
+  };
+  useEffect(() => {
+    void refresh();
+    return () => { generation.current += 1; };
+  }, []);
+  const act = async (action: "test" | "enable" | "disable") => {
+    if (!backgroundActionAllowed(action, enabled, busy, working)) return;
+    setWorking(true);
+    setNotice("");
+    try {
+      if (action === "test") {
+        setNotice((await window.runloom.testNotification()).message);
+      } else {
+        const result = await window.runloom.setRssWorkerEnabled(action === "enable");
+        setNotice(result.ok ? (action === "enable" ? "已请求启用；以刷新后的后台状态为准。" : "后台服务已停用，已有结果保留。") : result.message);
+      }
+      setPreview(null);
+      await refresh();
+    } catch {
+      setNotice("操作结果未确认，请刷新状态；不会自动重试或重建服务。");
+    } finally {
+      setWorking(false);
+    }
+  };
+  return <>
+    <section className="card" aria-label="系统通知">
+      <div className="card-head"><span>系统通知</span><button type="button" className="btn-secondary" disabled={working} onClick={() => void refresh()}>刷新状态</button></div>
+      <p role="status">{notificationPermissionLabel(permission)}</p>
+      <div className="memory-actions">
+        <button type="button" className="btn-secondary" disabled={busy || working || permission?.helperConfigured !== true} onClick={() => void act("test")}>{working ? "正在处理…" : "发送测试通知"}</button>
+        <NotificationSettingsButton />
+      </div>
+      {permission && permission.authorization !== "authorized" ? <p className="hint">{permission.helperConfigured ? "可在 macOS 通知设置中核对权限；" : "通知组件尚未就绪；"}结果也可在「任务 → 提醒」查看。</p> : null}
+      {permission?.message && permission.authorization !== "authorized" ? <details className="capability-technical"><summary>通知配置诊断</summary><p className="hint">{permission.message}</p></details> : null}
+      <details className="capability-technical"><summary>收不到弹窗？</summary><p className="hint">检查 macOS 通知设置和专注模式。通知提交只表示系统接受请求，不能证明你已看到。</p></details>
+    </section>
+    <section className="card" aria-label="后台提醒">
+      <div className="card-head"><span>后台提醒</span></div>
+      <p role="status">{backgroundServiceLabel(worker)}</p>
+      <p className="hint">关闭窗口后继续处理到期提醒与定期安排（需保持 Mac 运行）。</p>
+      {worker?.ok && worker.setupReady === false ? <div className="background-recovery" role="status"><strong>定时提醒尚未就绪</strong><p>后台服务配置与当前应用不匹配，已保存的提醒、规划和 RSS 检查可能无法按时执行。</p><p className="hint">先点击“停用后台提醒”并确认，再重新启用；不会删除已有安排。</p></div> : null}
+      {worker && (!worker.ok || worker.configurationMessage) ? <details className="capability-technical"><summary>配置诊断</summary><p className="hint">{worker.ok ? worker.configurationMessage : worker.message}</p></details> : null}
+      <div className="memory-actions">
+        <button type="button" className="btn-secondary" disabled={busy || working || !enabled || worker?.ok !== true || worker.registered} onClick={() => setPreview(true)}>启用后台提醒…</button>
+        <button type="button" className="btn-danger" disabled={busy || working || worker?.ok !== true || !worker.registered} onClick={() => setPreview(false)}>停用后台提醒…</button>
+      </div>
+      {!enabled ? <p className="hint">定时任务模块已关闭，无法新建安排；已注册服务仍可在此停用。</p> : null}
+      {preview !== null ? <div className="memory-setup-preview" role="group" aria-label="后台提醒授权预览">
+        <strong>{preview ? "启用当前工作区的独立后台服务" : "停用当前工作区的后台服务"}</strong>
+        <p>{preview ? "允许它在关窗口或退出应用后处理当前工作区的到期任务并提交系统通知；已绑定的 RSS 和已配置的只读 Todoist 任务可能请求网络与模型、产生费用。不获得 Shell 或文件写入权限。" : "停止当前工作区的提醒、日报和 RSS 后台执行；已有结果不删除。"}</p>
+        <div className="actions"><button type="button" className="btn-primary" disabled={busy || working} onClick={() => void act(preview ? "enable" : "disable")}>确认{preview ? "启用" : "停用"}</button><button type="button" className="btn-secondary" disabled={working} onClick={() => setPreview(null)}>取消</button></div>
+      </div> : null}
+      {notice ? <p role="status">{notice}</p> : null}
+    </section>
+  </>;
+}
+
+function ResidentSettings({ busy }: { busy: boolean }) {
   const [resident, setResident] = useState<ResidentServiceState | null>(null);
   const available = typeof window !== "undefined" && !!window.runloom.residentStatus && !!window.runloom.setResidentEnabled;
   const refresh = async () => {
@@ -60,9 +747,11 @@ export function ResidentSettings({ busy }: { busy: boolean }) {
     setResident(value);
     return value;
   };
-  useEffect(() => { if (available) void refresh().catch(() => undefined); }, [available]);
+  useEffect(() => {
+    if (available) void refresh().catch(() => undefined);
+  }, [available]);
   if (!available) return <p className="settings-note">退出桌面后继续工作未配置。</p>;
-  return <ResidentServicePanel status={resident} busy={busy} refresh={refresh} setEnabled={async enabled => {
+  return <ResidentServicePanel status={resident} busy={busy} refresh={refresh} setEnabled={async (enabled) => {
     const value = await window.runloom.setResidentEnabled!(enabled);
     setResident(value);
     return value;
@@ -76,24 +765,556 @@ export function SettingsNotifications({ enabled, busy }: { enabled: boolean; bus
   </section>;
 }
 
-const SHORTCUTS = [
-  ["搜索", "⌘K 或 Ctrl+K"],
-  ["发送", "Enter"],
-  ["换行", "Shift + Enter"],
-  ["显示或隐藏窗口", "⌥Space"],
-  ["返回上一级", "Esc"],
-  ["收起侧栏", "未配置快捷键"],
-] as const;
+const SHORTCUTS = [["搜索", "⌘K 或 Ctrl+K"], ["发送", "Enter"], ["换行", "Shift + Enter"], ["显示或隐藏窗口", "⌥Space"], ["返回上一级", "Esc"], ["收起侧栏", "未配置快捷键"]] as const;
 
 export function SettingsShortcuts() {
-  return <ul className="settings-shortcuts" aria-label="快捷键">
-    {SHORTCUTS.map(([name, binding]) => <li key={name}><strong>{name}</strong><span>{binding}</span></li>)}
-  </ul>;
+  return <ul className="settings-shortcuts" aria-label="快捷键">{SHORTCUTS.map(([name, binding]) => <li key={name}><strong>{name}</strong><span>{binding}</span></li>)}</ul>;
+}
+
+declare const __SERIKA_BUILD__: DesktopBuildManifest | undefined;
+const rendererBuild = typeof __SERIKA_BUILD__ === "undefined" ? null : __SERIKA_BUILD__ ?? null;
+const formatRevision = (value: SourceRevision): string => value.revision ? `${value.revision.slice(0, 12)}${value.dirty ? "（含未提交修改）" : ""}` : "未记录";
+
+export function BuildIdentityPanel({ info, worker: initialWorker = null }: { info: AppBuildInfo | undefined; worker?: RssWorkerResponse | null }) {
+  const [current, setCurrent] = useState(info);
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [worker, setWorker] = useState(initialWorker);
+  useEffect(() => { setCurrent(info); }, [info]);
+  useEffect(() => {
+    let active = true;
+    void window.runloom.rssWorkerStatus()
+      .then((value) => { if (active) setWorker(value); })
+      .catch(() => { if (active) setWorker({ ok: false, message: "后台版本状态不可读取，不能确认已加载新码。" }); });
+    return () => { active = false; };
+  }, [info]);
+  const check = async () => {
+    setChecking(true);
+    setError(null);
+    try {
+      const [next, service] = await Promise.all([window.runloom.info(), window.runloom.rssWorkerStatus()]);
+      setCurrent(next.build);
+      setWorker(service);
+    } catch {
+      setError("版本核对失败，仍显示上次已加载信息。");
+    } finally {
+      setChecking(false);
+    }
+  };
+  if (!current) {
+    return <section className="setting-block build-identity" aria-label="当前版本">
+      <div className="setting-head"><strong><SerikaMark size={18} />Serika</strong></div>
+      <p className="hint">当前入口未提供构建标识，不能确认版本。</p>
+    </section>;
+  }
+  const status = buildStatus(current, rendererBuild);
+  const background = worker?.ok === true ? workerBuildStatus(worker, rendererBuild ?? current.loaded)
+    : worker?.ok === false ? { warning: true, text: `后台版本状态不可用：${worker.message.trimEnd().replace(/[。.]+$/, "")}。不能确认已加载新码；不会自动停止服务。` } : null;
+  const hasWarning = status.warning || background?.warning === true;
+  const workerSummary = worker?.ok === true ? (worker.running ? " · 后台提醒运行中" : " · 后台提醒未运行") : "";
+  return <section className="setting-block build-identity" aria-label="当前版本">
+    <div className="setting-head">
+      <strong><SerikaMark size={18} />{current.loaded ? `Serika ${current.loaded.version}` : "Serika"}{hasWarning ? " · 需要核对" : ""}</strong>
+      <button type="button" className="btn-secondary" disabled={checking} onClick={() => void check()}>{checking ? "正在核对…" : "核对构建"}</button>
+    </div>
+    {!hasWarning ? <p className="hint" role="status">{status.text.replace(/。$/, "")}{workerSummary}。</p> : <>
+      <p className={status.warning ? "error" : "hint"} role="status">{status.text}</p>
+      {background?.warning ? <p className="error" role="status">{background.text}</p> : null}
+    </>}
+    {current.loaded || (background && !background.warning) ? <details className="capability-technical"><summary>技术详情</summary>
+      {current.loaded ? <dl className="session-facts">
+        <dt>{current.host === "resident" ? "已加载常驻助手" : "已加载主进程"}</dt><dd>{current.loaded.version} · <code>{current.loaded.id}</code></dd>
+        <dt>构建时间</dt><dd>{current.loaded.builtAt}</dd>
+        <dt>桌面源码</dt><dd><code>{formatRevision(current.loaded.frontendSource)}</code></dd>
+        <dt>构建时后端源码参考</dt><dd><code>{formatRevision(current.loaded.backendSource)}</code>（不是已编译证明）</dd>
+        <dt>已加载页面</dt><dd><code>{rendererBuild?.id ?? "未标记"}</code></dd>
+        <dt>启动时后端产物</dt><dd><code>{current.backendDistAtStartup?.slice(0, 16) ?? "未读取"}</code></dd>
+        {current.diskBuild === "different" ? <><dt>磁盘桌面构建</dt><dd><code>{current.diskBuildId}</code>（上方始终显示已加载版本）</dd></> : null}
+      </dl> : null}
+      {background && !background.warning ? <p className="hint">{background.text}</p> : null}
+    </details> : null}
+    {error ? <p className="error" role="alert">{error}</p> : null}
+  </section>;
+}
+
+export function BackupPanel({ busy }: { busy: boolean }) {
+  const [working, setWorking] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<RestorePreview | null>(null);
+  const [restored, setRestored] = useState<RestoreResult | null>(null);
+  const [originalWorkspace, setOriginalWorkspace] = useState<string | null>(null);
+  const [activatePreview, setActivatePreview] = useState<"activate" | "return" | null>(null);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const readWorkspace = async () => {
+    try {
+      const info = await window.runloom.info();
+      setOriginalWorkspace(info.recoveryWorkspace?.originalWorkspace ?? null);
+      setWorkspaceError(null);
+    } catch {
+      setWorkspaceError("工作区状态读取失败，无法确认当前是否恢复工作区；「返回原工作区」暂时不可用。");
+    }
+  };
+  useEffect(() => { void readWorkspace(); }, []);
+  const perform = async (action: "backup" | "preview" | "restore" | "activate" | "return") => {
+    if (busy || working) return;
+    setWorking(true);
+    setError(null);
+    setMessage(null);
+    try {
+      if (action === "preview") {
+        if (!window.runloom.previewRestoreData) throw new Error("请重启应用加载恢复预览入口");
+        const next = await window.runloom.previewRestoreData();
+        if (next) {
+          setPreview(next);
+          setRestored(null);
+          setActivatePreview(null);
+        }
+      } else if (action === "activate" || action === "return") {
+        if (!window.runloom.activateRestoreData) throw new Error("恢复接回入口尚未加载，请重启");
+        const service = await window.runloom.residentStatus?.();
+        if (service && !service.ok) throw new Error(service.message ?? "常驻状态未确认，未切换");
+        if (service?.registered) {
+          const stopped = await window.runloom.setResidentEnabled!(false);
+          if (!stopped.ok || stopped.registered) throw new Error(stopped.message ?? "常驻助手尚未停止，未切换");
+        }
+        await window.runloom.activateRestoreData(action === "return" ? null : preview!.id);
+      } else {
+        const result = action === "restore" ? await window.runloom.restoreData(preview!.id) : await window.runloom.backupData();
+        if (result) {
+          if (action === "restore") setRestored(result as RestoreResult);
+          setMessage(`${action === "restore" ? "恢复副本已保存，原数据未覆盖、旧任务未启动" : "备份已保存"}：${result.path}（${result.threads} 个对话，${result.files} 个数据文件）`);
+        }
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "操作失败，未确认备份或恢复成功");
+    } finally {
+      setWorking(false);
+    }
+  };
+  return <section className="setting-block" aria-label="数据备份与恢复">
+    <strong>数据备份与恢复</strong>
+    <p className="hint">导出或恢复当前工作区的对话、记忆、任务与回执（不含密钥与项目文件）。</p>
+    {workspaceError ? <p className="error" role="alert">{workspaceError} <button type="button" className="btn-secondary" disabled={working} onClick={() => void readWorkspace()}>重新读取</button></p> : null}
+    {originalWorkspace ? <div className="memory-setup-preview">
+      <strong>当前是恢复工作区</strong>
+      <p>原工作区仍在：{originalWorkspace}。独立后台安排不会因界面切换自动停止；恢复区默认未接通后台服务和 Telegram。</p>
+      <div className="actions"><button type="button" className="btn-secondary" disabled={busy || working} onClick={() => setActivatePreview("return")}>返回原工作区…</button></div>
+    </div> : null}
+    <div className="memory-actions">
+      <button type="button" className="btn-secondary" disabled={busy || working} onClick={() => void perform("backup")}>导出备份</button>
+      <button type="button" className="btn-secondary" disabled={busy || working} onClick={() => void perform("preview")}>选择备份恢复…</button>
+    </div>
+    <details className="capability-technical"><summary>技术详情</summary><p className="hint">导出时锁住相关存储写入；若正在写入请稍后重试，不导出部分备份。备份正文仍可能含敏感对话，请保存在可信位置；项目文件需另行备份。</p></details>
+    {preview && !restored ? <div className="memory-setup-preview">
+      <strong>核对恢复范围</strong>
+      <p>来源工作区：{preview.originWorkspace}</p>
+      <p>{preview.createdAt} · {preview.threads} 个对话 · {preview.files} 个数据文件</p>
+      <p className="hint">包含：{preview.stores.map((name) => ({ "memory.json": "记忆", "tasks.json": "安排", "work-tasks.json": "工作任务", "checkpoint.json": "快照", "rss.json": "RSS", "dreaming.json": "经验方法" })[name] ?? name).join("、") || "已保存的对话与回执"}。创建独立副本、不覆盖原数据，也不带入凭据；旧单次排期取消、重复排期暂停，不恢复授权或连接。</p>
+      <div className="actions">
+        <button type="button" className="btn-primary" disabled={busy || working} onClick={() => void perform("restore")}>确认范围并选择保存位置</button>
+        <button type="button" className="btn-secondary" disabled={working} onClick={() => setPreview(null)}>取消</button>
+      </div>
+    </div> : null}
+    {restored ? <div className="memory-actions"><button type="button" className="btn-secondary" disabled={busy || working} onClick={() => setActivatePreview("activate")}>打开恢复工作区…</button></div> : null}
+    {activatePreview ? <div className="memory-setup-preview">
+      <strong>{activatePreview === "return" ? "返回原工作区？" : "接回恢复后的对话和记忆？"}</strong>
+      <p>当前主助手将停止并在所选工作区重新连接；若有番茄钟或执行则拒绝切换。已有独立后台 worker 不随此切换停止；恢复区不会自动连接 Telegram 或开启服务。原对话和已保存草稿保留。</p>
+      <div className="actions">
+        <button type="button" className="btn-primary" disabled={busy || working} onClick={() => void perform(activatePreview)}>{activatePreview === "return" ? "确认返回原工作区" : "确认停止主常驻助手并接回"}</button>
+        <button type="button" className="btn-secondary" disabled={working} onClick={() => setActivatePreview(null)}>取消</button>
+      </div>
+    </div> : null}
+    {working ? <p role="status">正在处理，请勿退出…</p> : null}
+    {message ? <p role="status">{message}</p> : null}
+    {error ? <p className="error" role="alert">{error}</p> : null}
+  </section>;
 }
 
 export function SettingsAbout({ info, busy }: { info: AppInfo; busy: boolean }) {
   return <section className="settings-detail" aria-label="关于">
     <BuildIdentityPanel info={info.build} />
     <BackupPanel busy={busy} />
+  </section>;
+}
+
+export function ComputerConnectionSetting({ info, busy }: { info: AppInfo; busy: boolean }) {
+  const [view, setView] = useState<ComputerConnectionView | null>(null);
+  const [path, setPath] = useState("");
+  const [bundleIds, setBundleIds] = useState("");
+  const [drivers, setDrivers] = useState<string[]>([]);
+  const [health, setHealth] = useState<ComputerConnectionCheck | null>(null);
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (typeof window === "undefined" || !window.runloom.getComputerConnection || !window.runloom.findComputerDrivers || !window.runloom.checkComputerConnection || !window.runloom.saveComputerConnection) return null;
+  const locked = busy || working || !!info.runtimeRecovery;
+  const perform = async (operation: () => Promise<void>) => {
+    setWorking(true);
+    setError(null);
+    try {
+      await operation();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setWorking(false);
+    }
+  };
+  const load = async () => {
+    const current = await window.runloom.getComputerConnection!();
+    setView(current);
+    setPath(current.executable);
+    setBundleIds(current.allowedBundleIds.join("\n"));
+    setHealth(null);
+  };
+  return <section className="setting-block" aria-label="电脑控制连接">
+    <div className="setting-head">
+      <strong>电脑控制连接 · {info.computer.enabled ? "已开启" : "未启用"}</strong>
+      <button type="button" className="btn-secondary" disabled={locked} onClick={() => void perform(load)}>{view ? "刷新连接设置" : "设置连接"}</button>
+    </div>
+    <p className="hint">配置 Cua 驱动程序与允许控制的应用名单。</p>
+    {view ? <div className="setting-form-stack">
+      <div className="capability-confirm" role="group" aria-label="电脑控制授权说明"><p>明确填写允许控制的应用 Bundle ID，驱动必须在授权目录之外。连接检查只读取运行应用列表；观察已授权应用免逐条确认，同一应用的操作在当前任务内批准一次后沿用。不会自动安装驱动或启动服务，系统辅助功能权限需在 macOS 中由你设置。</p></div>
+      <label>驱动程序绝对路径<input disabled={locked} value={path} placeholder="/usr/local/bin/cua-driver" onChange={(e) => {
+        setPath(e.target.value);
+        setHealth(null);
+      }} /></label>
+      <div className="memory-actions">
+        <button type="button" className="btn-secondary" disabled={locked} onClick={() => void perform(async () => setDrivers(await window.runloom.findComputerDrivers!()))}>查找已安装驱动</button>
+        <button type="button" className="btn-secondary" disabled={locked || !path} onClick={() => void perform(async () => setHealth(await window.runloom.checkComputerConnection!(path)))}>确认检查连接与运行应用</button>
+      </div>
+      {drivers.length ? <select aria-label="已安装驱动" disabled={locked} value="" onChange={(e) => {
+        setPath(e.target.value);
+        setHealth(null);
+      }}><option value="">选择程序</option>{drivers.map((driver) => <option key={driver} value={driver}>{driver}</option>)}</select> : null}
+      {health ? <div className="memory-setup-preview" role="status">{health.ok ? <><p>连接可达；辅助功能权限尚未检查。</p><p className="hint">运行应用：{health.apps.join("、") || "无"}</p></> : <p className="error">{health.error.message}</p>}</div> : null}
+      <label>允许控制的应用 Bundle ID（每行一个，最多 16 个）<textarea disabled={locked} value={bundleIds} onChange={(e) => setBundleIds(e.target.value)} placeholder="com.apple.TextEdit" /></label>
+      <div className="actions">
+        {view.enabled ? <button type="button" className="btn-danger" disabled={locked} onClick={() => void perform(async () => {
+          await window.runloom.saveComputerConnection!({ enabled: false, executable: view.executable, allowedBundleIds: view.allowedBundleIds, expectedRevision: view.revision });
+          await load();
+        })}>停用电脑控制</button> : null}
+        <button type="button" className="btn-primary" disabled={locked || !path || !bundleIds.trim()} onClick={() => void perform(async () => {
+          await window.runloom.saveComputerConnection!({ enabled: true, executable: path, allowedBundleIds: bundleIds.split(/\s+/).filter(Boolean), expectedRevision: view.revision });
+          await load();
+        })}>确认允许这些应用并启用</button>
+      </div>
+    </div> : null}
+    {working ? <p role="status">正在处理连接设置…</p> : null}
+    {error ? <p role="alert" className="error">{error}</p> : null}
+  </section>;
+}
+
+export function herdrEmptyNotices(state: { searched: boolean; loading: boolean; sessions: number; session: string; panes: number }) {
+  return {
+    sessions: state.searched && !state.loading && state.sessions === 0 ? "没有找到 Herdr 会话。不会自动启动 Herdr；请先在终端里启动会话，再重新查找。" : null,
+    panes: state.session !== "" && !state.loading && state.panes === 0 ? "这个会话里没有可用终端。换一个会话，或在该会话中打开终端后重新查找。" : null,
+  };
+}
+
+export function HerdrTargetSetting({ info, busy }: { info: AppInfo; busy: boolean }) {
+  const [sessions, setSessions] = useState<HerdrSession[]>([]);
+  const [panes, setPanes] = useState<HerdrPane[]>([]);
+  const [session, setSession] = useState("");
+  const [paneId, setPaneId] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [searched, setSearched] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (typeof window === "undefined" || !window.runloom.listHerdrSessions || !window.runloom.listHerdrPanes || !window.runloom.setHerdrTarget) return null;
+  const locked = busy || loading || !!info.runtimeRecovery || !info.projectDirectory;
+  const perform = async (action: () => Promise<void>) => {
+    setLoading(true);
+    setError(null);
+    try {
+      await action();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setLoading(false);
+    }
+  };
+  const pane = panes.find((item) => item.paneId === paneId);
+  const notices = herdrEmptyNotices({ searched, loading, sessions: sessions.length, session, panes: panes.length });
+  return <section className="setting-block" aria-label="Herdr 终端目标">
+    <div className="setting-head">
+      <strong>Herdr 终端目标</strong>
+      <div className="memory-actions">
+        <button type="button" className="btn-secondary" disabled={locked} onClick={() => void perform(async () => {
+          setSession("");
+          setPaneId("");
+          setPanes([]);
+          setSessions([]);
+          setSessions(await window.runloom.listHerdrSessions!());
+          setSearched(true);
+        })}>查找会话</button>
+        {info.terminalTarget ? <button type="button" className="btn-danger" disabled={locked} onClick={() => void perform(() => window.runloom.setHerdrTarget!({ target: null, expected: info.terminalTarget! }))}>解除目标</button> : null}
+      </div>
+    </div>
+    <p className="setting-status">{info.terminalTarget ? `已选择：${info.terminalTarget.session} / ${info.terminalTarget.paneId}` : "尚未选择终端"}</p>
+    <p className="hint">绑定一个运行中的 Herdr 终端，供桌面与 Telegram 读写协作。</p>
+    <details className="capability-technical"><summary>技术详情</summary><p className="hint">桌面和 Telegram 的结构化 get、read、wait 免逐条确认，每次先核对终端身份；不匹配就停下要求重选。同一目标的 prompt、input、stop 在当前任务内批准一次后沿用。通用本机 CLI 按工作目录批准一次后沿用。不会自动启动 Herdr，也不会使用聚焦终端。</p></details>
+    {notices.sessions ? <p role="status">{notices.sessions}</p> : null}
+    {sessions.length ? <label>会话<select aria-label="Herdr 会话" disabled={locked} value={session} onChange={(e) => {
+      const name = e.target.value;
+      setSession(name);
+      setPaneId("");
+      setPanes([]);
+      if (name) void perform(async () => setPanes(await window.runloom.listHerdrPanes!(name)));
+    }}><option value="">请选择会话</option>{sessions.map((item) => <option key={item.name} value={item.name} disabled={!item.running}>{item.name}{item.running ? "" : "（未运行）"}</option>)}</select></label> : null}
+    {session && !loading ? <label>终端<select aria-label="Herdr 终端" disabled={locked} value={paneId} onChange={(e) => setPaneId(e.target.value)}>
+      <option value="">请选择终端</option>{panes.map((item) => <option key={item.paneId} value={item.paneId}>{item.paneId}{item.title ? ` · ${item.title}` : ""}</option>)}
+    </select></label> : null}
+    {notices.panes ? <p role="status">{notices.panes}</p> : null}
+    {pane ? <div className="actions"><button type="button" className="btn-primary" disabled={locked} onClick={() => void perform(() => window.runloom.setHerdrTarget!({ target: { session, paneId: pane.paneId, terminalId: pane.terminalId }, expected: info.terminalTarget ?? null }))}>确认选择此终端</button></div> : null}
+    {loading ? <p role="status">正在读取终端目标…</p> : null}
+    {error ? <p role="alert" className="error">{error}</p> : null}
+  </section>;
+}
+
+const HERDR_CANDIDATE_STATUS = { idle: "空闲", working: "正在执行", blocked: "等待答复", done: "上次执行已结束" };
+
+export function HerdrSelectionCard({ selection, onError }: { selection: PendingHerdrSelection; onError: (message: string | null) => void }) {
+  const inFlight = useRef<string | null>(null);
+  const [decidingId, setDecidingId] = useState<string | null>(null);
+  const deciding = decidingId === selection.selectionId;
+  const choose = async (candidateId: string | null) => {
+    const id = selection.selectionId;
+    if (inFlight.current === id) return;
+    inFlight.current = id;
+    setDecidingId(id);
+    onError(null);
+    try {
+      const result = await window.runloom.selectHerdrTarget({ selectionId: id, candidateId });
+      if (!result.accepted) onError("这次目标选择已失效。请核对当前候选，本次点击未发送输入。");
+    } catch {
+      onError("目标选择结果未收到。请查看当前选择卡，不会自动重试。");
+    } finally {
+      if (inFlight.current === id) inFlight.current = null;
+      setDecidingId((current) => current === id ? null : current);
+    }
+  };
+  return <section className="card approval" aria-label="本轮 Pi 目标选择" aria-live="polite" data-selection-id={selection.selectionId}>
+    <div className="card-head"><strong>在等你：选 Pi 目标</strong><span className="hint">本任务内沿用</span></div>
+    <p className="hint">候选刚核对，尚未采用。选中后在当前任务内沿用，直到身份变化或任务结束。第一次发送输入仍需确认。</p>
+    <p className="hint">临时句柄不是真实身份；刷新句柄不表示目标消失。</p>
+    <div className="approval-content">{selection.candidates.map((candidate) => <div key={candidate.candidateId}>
+      <h3>{candidate.title || candidate.target.session}</h3>
+      <p>{candidate.target.session} · {HERDR_CANDIDATE_STATUS[candidate.status]}</p>
+      <details><summary>目标详情</summary><dl className="approval-target">
+        <dt>会话</dt><dd>{candidate.target.session}</dd>
+        <dt>Pane</dt><dd>{candidate.target.paneId}</dd>
+        <dt>终端</dt><dd>{candidate.target.terminalId}</dd>
+        <dt>目录</dt><dd>{candidate.target.authorizedDirectory}</dd>
+      </dl></details>
+      <button type="button" className="allow" data-candidate-id={candidate.candidateId} disabled={deciding} onClick={() => void choose(candidate.candidateId)}>{deciding ? "正在提交选择…" : "本轮使用"}</button>
+    </div>)}</div>
+    <div className="actions"><button type="button" className="deny" disabled={deciding} onClick={() => void choose(null)}>取消选择</button></div>
+  </section>;
+}
+
+export function telegramConnectionLabel(status: TelegramStatus | null) {
+  return !status ? "正在读取连接状态…" : !status.available ? "请先启用常驻助手" : status.lastError && !status.enabled ? "Telegram 状态需核对"
+    : !status.enabled ? "Telegram 未开启" : status.connection === "online" ? "Telegram 已连接" : status.connection === "connecting" ? "正在连接 Telegram" : "Telegram 连接失败";
+}
+
+export function telegramOwnerSummary(status: TelegramStatus): string {
+  if (!status.owner) return "";
+  const title = status.activeThread ? humanFacingTitle(status.activeThread.title, "当前对话") : "";
+  return `已绑定：${status.owner.name}${title ? ` · 当前对话：${title}` : ""}`;
+}
+
+export function TelegramPanel({ busy, initialStatus = null }: { busy: boolean; initialStatus?: TelegramStatus | null }) {
+  const [status, setStatus] = useState<TelegramStatus | null>(initialStatus);
+  const [error, setError] = useState("");
+  const [working, setWorking] = useState(false);
+  const [autonomyPreview, setAutonomyPreview] = useState(false);
+  const [enablePreview, setEnablePreview] = useState(false);
+  const [review, setReview] = useState<{ key: string; note: string } | null>(null);
+  const [deliveryReview, setDeliveryReview] = useState<{ key: string; note: string } | null>(null);
+  const [cancelDelivery, setCancelDelivery] = useState<string | null>(null);
+  const [arrangements, setArrangements] = useState<AutomationOverview | null>(null);
+  const [routePreview, setRoutePreview] = useState<{ id: string; kind: "once" | "recurring"; label: string } | null>(null);
+  const [workerState, setWorkerState] = useState("");
+  const inFlight = useRef(false);
+  const deliveryDetails = useRef<HTMLDetailsElement>(null);
+
+  const act = async (action: () => Promise<TelegramStatus>) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setWorking(true);
+    setError("");
+    try {
+      setStatus(await action());
+      setEnablePreview(false);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Telegram 状态未确认，请刷新核对。");
+    } finally {
+      inFlight.current = false;
+      setWorking(false);
+    }
+  };
+  useEffect(() => {
+    if (window.runloom.telegramStatus) void act(() => window.runloom.telegramStatus!());
+  }, []);
+  const loadArrangements = async () => {
+    setError("");
+    try {
+      const value = await window.runloom.getAutomationOverview();
+      if (!value.ok) throw new Error(value.error.message);
+      setArrangements(value.value);
+      const worker = await window.runloom.rssWorkerStatus();
+      setWorkerState(worker.ok ? worker.running ? "后台任务服务正在运行" : worker.registered ? "后台任务服务已注册，当前未运行" : "后台任务服务未启用；仅连接 Telegram 不会执行到点提醒" : "后台任务服务状态未确认");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "安排读取失败");
+    }
+  };
+  if (!window.runloom.telegramStatus) return null;
+  const label = error && !status ? "Telegram 状态未确认" : telegramConnectionLabel(status);
+  return <section className="card" aria-label="Telegram 私聊入口">
+    <div className="card-head"><span>从 Telegram 使用 Serika</span><button type="button" className="btn-secondary" disabled={working} onClick={() => void act(() => window.runloom.telegramStatus!())}>刷新状态</button></div>
+    <p role="status">{label}{status?.botUsername ? ` · @${status.botUsername}` : ""}</p>
+    {status?.lastError ? <p className="hint">{status.lastError}</p> : null}
+    {status?.capacity?.blocked ? <p className="error" role="alert">容量已满，请处理待核对或明确发送失败的项后重新连接。</p> : null}
+    {status?.available && !status.tokenConfigured ? <p className="hint">在常驻助手使用的外部环境文件中添加 <code>TELEGRAM_BOT_TOKEN</code>，重启服务后再连接；不要把 Token 发到对话里。</p> : null}
+    <p className="hint">在手机私聊中交办事项（需保持 Mac 与常驻助手运行联网）。</p>
+    {status?.owner ? <div className="telegram-owner-row"><strong>{telegramOwnerSummary(status)}</strong><button type="button" className="btn-secondary" disabled={busy || working} onClick={() => void act(async () => {
+      await window.runloom.selectThread(status.activeThread?.threadId ?? status.owner!.threadId);
+      return window.runloom.telegramStatus!();
+    })}>打开 Telegram 对话</button></div> : null}
+    {status?.owner && window.runloom.setTelegramAutonomyEnabled ? <div className="telegram-autonomy">
+      <div className="setting-head">
+        <strong>私聊自主执行 · {status.autonomyPaused ? "已暂停" : status.autonomyEnabled ? "已开启" : "未开启"}</strong>
+        <div className="actions">
+          {status.autonomyEnabled && status.autonomyThreadBound ? <button type="button" className="btn-secondary" disabled={busy || working} onClick={() => setAutonomyPreview(true)}>升级为切换对话通用…</button> : null}
+          <button type="button" className={status.autonomyEnabled ? "btn-danger" : "btn-secondary"} disabled={busy || working} onClick={() => status.autonomyEnabled
+            ? void act(() => window.runloom.setTelegramAutonomyEnabled!({ enabled: false, expectedEnabled: true, expectedOwner: { userId: status.owner!.userId, chatId: status.owner!.chatId } }))
+            : setAutonomyPreview(true)}>{status.autonomyEnabled ? "关闭私聊自主执行" : "开启私聊自主执行…"}</button>
+        </div>
+      </div>
+      <p className="hint">允许绑定私聊在当前工作区下切换到的对话中，于授权目录内连续执行操作，与桌面授权独立。</p>
+      {status.autonomyThreadBound ? <p className="hint">{status.autonomyEnabled ? "当前旧授权仅限原单条对话；切换到其他对话不会沿用，请点击上方重新确认后即可跨对话通用。" : "当前旧授权仅限原单条对话；重新开启并确认后，在当前工作区切换对话即可通用。"}</p> : null}
+      {autonomyPreview ? <div className="memory-setup-preview">
+        <strong>允许 {status.owner.name} 从当前绑定私聊在工作区切换对话时自主执行？</strong>
+        <p>该私聊在当前工作区下切换到的对话内，可连续读取和修改授权目录内的文件，Shell 复用桌面 Seatbelt，默认断网、不可用时拒绝执行。联网的本机 Shell、Computer 操作、通用本机 CLI 和 Herdr 发送在当前任务内各批准一次后沿用；授权目录或允许名单外会直接拒绝、不会执行。固定目标的 Herdr get/read/wait 按只读规则免逐条确认，每次核对终端身份。后台和定时任务不继承此授权。</p>
+        <p className="hint">更改在新执行中生效。“停止”会取消当前执行并暂停免确认；手机发送“恢复自主执行”或在此重新授权可恢复。</p>
+        <div className="actions">
+          <button type="button" className="btn-primary" disabled={busy || working} onClick={() => void act(async () => {
+            const next = await window.runloom.setTelegramAutonomyEnabled!({ enabled: true, expectedEnabled: status.autonomyEnabled === true, expectedOwner: { userId: status.owner!.userId, chatId: status.owner!.chatId } });
+            setAutonomyPreview(false);
+            return next;
+          })}>确认授权当前私聊</button>
+          <button type="button" className="btn-secondary" onClick={() => setAutonomyPreview(false)}>取消</button>
+        </div>
+      </div> : null}
+    </div> : null}
+    <details className="capability-technical"><summary>连接诊断</summary>
+      {status?.owner ? <p className="hint">账号 {status.owner.userId} · 私聊 {status.owner.chatId}</p> : null}
+      {status?.capacity ? <p className="hint">活动入站 {status.capacity.inputs}/{status.capacity.inputLimit} · 活动投递 {status.capacity.deliveries}/{status.capacity.deliveryLimit}。已结束记录保留归档去重标记。</p> : null}
+      <p className="hint">共享当前工作区记忆，与桌面共用当前活跃对话。普通聊天忙时拒绝，不排队；确认、拒绝和停止优先处理。文件和命令是否逐次确认，取决于私聊独立授权；其他工具沿用原权限。</p>
+    </details>
+    {status?.pairing ? <div className="memory-setup-preview">
+      <strong>在机器人私聊发送：<code>/start {status.pairing.code}</code></strong>
+      <p className="hint">有效至 {new Date(status.pairing.expiresAt).toLocaleTimeString()}。发送后点击刷新，再核对账号。</p>
+      {status.pairing.proposed ? <><p>待绑定：{status.pairing.proposed.name} · 账号 {status.pairing.proposed.userId} · 私聊 {status.pairing.proposed.chatId}</p><div className="actions"><button type="button" className="btn-primary" disabled={busy || working} onClick={() => void act(() => window.runloom.confirmTelegramPairing!(status.pairing!.code))}>确认这是我的账号并绑定</button></div></> : null}
+    </div> : null}
+    <div className="memory-actions">
+      {!status?.enabled ? <button type="button" className="btn-secondary" disabled={busy || working || !status?.available || !status.tokenConfigured} onClick={() => setEnablePreview(true)}>连接 Telegram…</button> : <button type="button" className="btn-danger" disabled={busy || working} onClick={() => void act(() => window.runloom.setTelegramEnabled!(false))}>关闭 Telegram 连接</button>}
+      {status?.connection === "failed" && status.enabled ? <button type="button" className="btn-secondary" disabled={busy || working} onClick={() => void act(() => window.runloom.setTelegramEnabled!(true))}>重新连接</button> : null}
+      {status?.connection === "online" && !status.owner ? <button type="button" className="btn-secondary" disabled={busy || working} onClick={() => void act(() => window.runloom.beginTelegramPairing!())}>生成一次性绑定码</button> : null}
+    </div>
+    {enablePreview ? <div className="memory-setup-preview">
+      <strong>允许当前工作区连接你的 Telegram 机器人？</strong>
+      <p>绑定前不接收任务；绑定后仅向该私聊发送你交办的回复和工具确认。不会外发旧桌面对话、自动转发全部提醒或扩大权限。</p>
+      <div className="actions"><button type="button" className="btn-primary" disabled={busy || working} onClick={() => void act(() => window.runloom.setTelegramEnabled!(true))}>确认连接</button><button type="button" className="btn-secondary" disabled={working} onClick={() => setEnablePreview(false)}>取消</button></div>
+    </div> : null}
+    {status && (status.awaitingReview || status.failedDeliveries || status.unknownDeliveries) ? <div className="memory-setup-preview" role="status">
+      <p className="error">效果待核对 {status.awaitingReview} · 发送失败 {status.failedDeliveries} · 发送结果未知 {status.unknownDeliveries}。</p>
+      <p className="hint">投递失败不重做任务；未知投递不自动重发。</p>
+      <div className="actions"><button type="button" className="btn-secondary" onClick={() => {
+        if (!deliveryDetails.current) return;
+        deliveryDetails.current.open = true;
+        deliveryDetails.current.scrollIntoView({ block: "nearest" });
+      }}>查看并核对</button></div>
+    </div> : null}
+    {status?.owner ? <details ref={deliveryDetails}><summary>提醒投递设置与回执 · 已选择 {status.routes.length} 项 · 待发送 {status.pendingDeliveries}</summary>
+      <p className="hint">在 Telegram 新建的完整安排发送到这个私聊；桌面旧安排必须逐项选择。执行、平台接收和你已阅读是不同状态。</p>
+      <div className="memory-actions"><button type="button" className="btn-secondary" disabled={working} onClick={() => void loadArrangements()}>查看可选择的已有安排</button></div>
+      {workerState ? <p className="hint">{workerState}</p> : null}
+      {arrangements && !arrangements.tasksEnabled ? <p className="hint">当前任务能力已关闭，无法在这里选择新安排；已选定的后台投递不因此停止。</p> : null}
+      {arrangements?.truncated ? <p className="hint">只显示最近的部分安排；未显示的安排不会自动选择。</p> : null}
+      {arrangements ? [
+        ...arrangements.scheduled.filter((x) => x.arrangement && !x.recurringTaskId).map((x) => ({ id: x.id, kind: "once" as const, label: x.promptPreview })),
+        ...arrangements.recurring.filter((x) => x.arrangement && x.status === "active").map((x) => ({ id: x.id, kind: "recurring" as const, label: x.promptPreview })),
+      ].filter((x) => !status.routes.some((route) => route.id === x.id && route.kind === x.kind)).map((item) => <div className="capability-row" key={`${item.kind}:${item.id}`}><span>{item.label}</span><button type="button" className="btn-secondary" disabled={working || !status.enabled} onClick={() => setRoutePreview(item)}>发送到 Telegram…</button></div>) : null}
+      {status.routes.map((item) => <div className="capability-row" key={`${item.kind}:${item.id}`}><span>{item.kind === "recurring" ? "定期安排（仅选择后的新结果）" : "一次性安排"} <code>{item.id}</code></span><button type="button" className="btn-danger" disabled={working} onClick={() => void act(() => window.runloom.setTelegramTaskRoute!({ ...item, enabled: false }))}>停止此项 Telegram 投递</button></div>)}
+      {routePreview ? <div className="memory-setup-preview">
+        <strong>将这项安排的结果发送给 {status.owner.name}？</strong>
+        <p>{routePreview.label}</p>
+        <p className="hint">结果正文将外发到绑定私聊；定期安排只发送选择之后的新结果。不改变执行权限，也不重做旧任务。</p>
+        <div className="actions">
+          <button type="button" className="btn-primary" disabled={working || !status.enabled} onClick={() => void act(async () => {
+            const next = await window.runloom.setTelegramTaskRoute!({ id: routePreview.id, kind: routePreview.kind, enabled: true });
+            setRoutePreview(null);
+            return next;
+          })}>确认投递目的地</button>
+          <button type="button" className="btn-secondary" onClick={() => setRoutePreview(null)}>取消</button>
+        </div>
+      </div> : null}
+      {status.deliveries.map((item) => <div key={item.key} className="capability-row">
+        <div>
+          <strong>{item.state === "submitted" ? "平台已接收（不代表已读）" : item.state === "failed" ? "明确发送失败" : item.state === "unknown" ? "发送结果未知，不重发" : "等待发送"}</strong>
+          <p className="hint">{item.preview}</p>
+          {item.error ? <p className="hint">{item.error}</p> : null}
+          {item.reviewReport ? <p className="hint">已记录观察：{item.reviewReport}（原结果仍未知）</p> : null}
+        </div>
+        <div className="memory-actions">
+          {item.retryAllowed ? <button type="button" className="btn-secondary" disabled={working} onClick={() => void act(() => window.runloom.retryTelegramDelivery!(item.key))}>只重试发送</button> : null}
+          {window.runloom.resolveTelegramDelivery && ["pending", "failed"].includes(item.state) ? <button type="button" className="btn-danger" disabled={working} onClick={() => setCancelDelivery(item.key)}>停止发送…</button> : null}
+          {window.runloom.resolveTelegramDelivery && item.state === "unknown" && !item.reviewReport ? <button type="button" className="btn-secondary" disabled={working} onClick={() => setDeliveryReview({ key: item.key, note: "" })}>记录投递核对…</button> : null}
+        </div>
+      </div>)}
+      {cancelDelivery ? <div className="memory-setup-preview">
+        <strong>停止这条消息的后续发送？</strong>
+        <p>保留原任务和执行回执；不会撤回已经提交的消息，也不会重做任务。</p>
+        <div className="actions">
+          <button type="button" className="btn-primary" disabled={working} onClick={() => void act(async () => {
+            const value = await window.runloom.resolveTelegramDelivery!({ key: cancelDelivery, action: "cancel" });
+            setCancelDelivery(null);
+            return value;
+          })}>确认停止发送</button>
+          <button type="button" className="btn-secondary" onClick={() => setCancelDelivery(null)}>返回</button>
+        </div>
+      </div> : null}
+      {deliveryReview ? <div className="memory-setup-preview">
+        <strong>记录手机上实际看到的投递情况</strong>
+        <p>原记录仍是未知，不会改成成功或重发；处理后允许归档其去重与核对记录。</p>
+        <textarea aria-label="投递核对观察" value={deliveryReview.note} maxLength={2000} onChange={(e) => setDeliveryReview({ ...deliveryReview, note: e.target.value })} />
+        <div className="actions">
+          <button type="button" className="btn-primary" disabled={working || !deliveryReview.note.trim()} onClick={() => void act(async () => {
+            const value = await window.runloom.resolveTelegramDelivery!({ ...deliveryReview, action: "review" });
+            setDeliveryReview(null);
+            return value;
+          })}>保存核对观察</button>
+          <button type="button" className="btn-secondary" onClick={() => setDeliveryReview(null)}>返回</button>
+        </div>
+      </div> : null}
+    </details> : null}
+    {status?.reviews.map((item) => <div key={item.key} className="capability-row">
+      <div><strong>需核对：{item.runId ?? "启动结果未确认"}</strong><p className="hint">{item.taskId ? "先在工作任务中核对未知效果，再报告已完成核对。" : "先打开 Telegram 对话，检查执行回执及实际文件或应用状态。"}</p></div>
+      <button type="button" className="btn-secondary" disabled={busy || working} onClick={() => setReview({ key: item.key, note: "" })}>记录核对观察…</button>
+    </div>)}
+    {review ? <div className="memory-setup-preview">
+      <strong>记录你实际观察到的效果</strong>
+      <p>这只解除通道的待核对提醒，不修改原回执，不证明成功，也不会重做或恢复授权。</p>
+      <textarea aria-label="Telegram 执行核对观察" value={review.note} maxLength={2000} onChange={(e) => setReview({ ...review, note: e.target.value })} />
+      <div className="actions">
+        <button type="button" className="btn-primary" disabled={busy || working || !review.note.trim()} onClick={() => void act(async () => {
+          const value = await window.runloom.reviewTelegramInput!(review);
+          setReview(null);
+          return value;
+        })}>确认已核对并保存观察</button>
+        <button type="button" className="btn-secondary" disabled={working} onClick={() => setReview(null)}>取消</button>
+      </div>
+    </div> : null}
+    {error ? <p className="error" role="alert">{error}</p> : null}
   </section>;
 }

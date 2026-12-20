@@ -7,19 +7,19 @@
 - 新增 `pnpm manual:cm6`，先构建当前实验分支；profile/home/config/workspace/transcripts 全部在同一个独立临时根目录，普通重开复用、`--fresh` 新建且保留旧档。预置 `notes/brief.txt`，真实模型固定 32K 档；优先使用终端或测试 env 的密钥，缺少时在终端隐藏输入、仅留内存，不复制日用数据。
 - 可选 `--fault-unknown-write=notes/uncertain-manual.txt` 复用原 SHA 的注入函数；拒绝旧 `notes/uncertain.txt`、已有文件、绝对路径、穿越及符号链接。关闭窗口真正退出测试进程。外部测试脚本观察原 preload/IPC，产品代码不改。
 - `pnpm manual:cm6:export` 在进程退出后导出原文、失败运行输入与工具回执、原始 transcript/摘要、过程诊断、记忆页全文、逐请求 token/计价与文件 hash；每次请求前和每 500ms 观察诊断。费用按 usage 与配置单价计算，未知记 null；不写项目费用账本。见 [9 步独立操作清单](cm6-manual-test.md)。
-- `cm-step6-offline-v5` 删除目标检查额外的“主项目”条件，摘要复用 `summaryChecks()`；四组 truth 各标准写法与三种正例，回答 128 项、摘要 128 项通过。旧答全扫改为核对冻结 v4 原件及成绩，未重评旧答。见 [冻结自检](evidence/cm-step6/offline-v5/self-check.json)。
+- `cm-step6-offline-v5` 删除目标检查额外的“主项目”条件，摘要复用 `summaryChecks()`；四组 truth 各标准写法与三种正例，回答 128 项、摘要 128 项通过。旧答全扫改为核对冻结 v4 原件及成绩，未重评旧答。见 冻结自检 (`evidence/cm-step6/offline-v5/self-check.json`)。
 - 探针只修测试加载：CommonJS require 的 import-only 导出错误，改用 Node 主 loader 动态 ESM；Playwright inspector 自身没有 import callback，因此经 `vm.compileFunction` 的主 loader 执行动态导入。注入函数保持原样，仍在实际 `node:fs/promises.open` 目标入口等待 1,800ms 后抛错，不调用目标的真实 open。
-- 零费用探针本地通过：macOS 真实 Electron 44.4.5 + 假模型一次，实际 AiSdkAgentLoop / write_file 链，命中 1、`TOOL_OUTCOME_UNKNOWN`、磁盘无目标文件。它证明注入与工具回执，不是一次真实模型对话验收。见 [探针回执](evidence/cm-step6/offline-v5/open-fault-probe.json)。产品代码 0 行变更。
+- 零费用探针本地通过：macOS 真实 Electron 44.4.5 + 假模型一次，实际 AiSdkAgentLoop / write_file 链，命中 1、`TOOL_OUTCOME_UNKNOWN`、磁盘无目标文件。它证明注入与工具回执，不是一次真实模型对话验收。见 探针回执 (`evidence/cm-step6/offline-v5/open-fault-probe.json`)。产品代码 0 行变更。
 
 ## 2. 逐条对照验收项
 
 | 本轮要求 | 状态与证据 |
 |---|---|
-| 上一检查点：只修加载/脚本错误；加载后 matched=0 即停 | 已做：首次直接动态 import 被 inspector 拒绝，记录 [加载错误](evidence/cm-step6/offline-v5/open-fault-esm-loader-error.log)；修复 loader 后 matched=1，未改注入方式 |
+| 上一检查点：只修加载/脚本错误；加载后 matched=0 即停 | 已做：首次直接动态 import 被 inspector 拒绝，记录 加载错误 (`evidence/cm-step6/offline-v5/open-fault-esm-loader-error.log`)；修复 loader 后 matched=1，未改注入方式 |
 | unknown 且无真实文件 | 已做：`tool.call.failed` 的 code 为 `TOOL_OUTCOME_UNKNOWN`、retryable=false；1,900ms 后文件仍不存在、目标 open 未委托；0 付费请求 |
-| 上一检查点三连统一验证 | 已做：同一源码 a6cee0ec 连续三次退出 0；每次两个时区各 1791 通过/0 失败/11 跳过，eval 101/101，临时干净检出冒烟 8/8。见 [三连索引](evidence/cm-step6/offline-v5/verification-three.json) |
-| 当前启动/故障/冷启动/导出 | 已做：真实 macOS Electron 44.4.5 + 本机 HTTP 假模型完整走通，10 项检查全过，13 个假模型请求；故障命中 1、目标真实 open 0、文件不存在。记录 5 条发布摘要，诊断观察到 4 个有效摘要 ID。见 [自测](evidence/cm-step6/manual-harness/selftest.json)、[完整假模型导出](evidence/cm-step6/manual-harness/offline-export/manifest.json) |
-| 初次原档保持 | 5 轮、12 请求、3 份摘要、压缩后问答；原 manifest 无差异；read_file 与 write_file 都成功，记忆页为空。见 [原文](evidence/cm-step6/spot-conversation/initial/dialogue.md)、[原始回执/诊断/记忆页](evidence/cm-step6/spot-conversation/initial/result.json) |
+| 上一检查点三连统一验证 | 已做：同一源码 a6cee0ec 连续三次退出 0；每次两个时区各 1791 通过/0 失败/11 跳过，eval 101/101，临时干净检出冒烟 8/8。见 三连索引 (`evidence/cm-step6/offline-v5/verification-three.json`) |
+| 当前启动/故障/冷启动/导出 | 已做：真实 macOS Electron 44.4.5 + 本机 HTTP 假模型完整走通，10 项检查全过，13 个假模型请求；故障命中 1、目标真实 open 0、文件不存在。记录 5 条发布摘要，诊断观察到 4 个有效摘要 ID。见 自测 (`evidence/cm-step6/manual-harness/selftest.json`)、完整假模型导出 (`evidence/cm-step6/manual-harness/offline-export/manifest.json`) |
+| 初次原档保持 | 5 轮、12 请求、3 份摘要、压缩后问答；原 manifest 无差异；read_file 与 write_file 都成功，记忆页为空。见 原文 (`evidence/cm-step6/spot-conversation/initial/dialogue.md`)、原始回执/诊断/记忆页 (`evidence/cm-step6/spot-conversation/initial/result.json`) |
 | 后续付费续补 | 用户已取消，不再运行真实模型。手动测试由用户独立进行，交整个导出文件夹给审核方，不陪测、不用检查器打分 |
 | 第 7 步及日用迁移 | 未开始；只保留本文末尾备份、数据副本演练、完整回滚及逐项核对方案；日用迁移另定门槛 |
 
@@ -40,19 +40,19 @@
 | `cm-step6-spot-audit.mjs` | +63/-0/+63 | 从原始回执导出原文、诊断、费用和文件 hash；初次档案由它生成。可在最终审核后退役，但会失去直接重建审计的入口，当前保留；续补前修原件保护及旧尾部预留读取 |
 | 合计 | +438/-15/+423 | 撤回 27 行未完成 cold-only 草稿，增加 11 行加载修复，当前 +422/-15，净 +407；产品 +0/-0 |
 
-[原 423 行明细](evidence/cm-step6/offline-v5/line-changes.json)和[当前明细](evidence/cm-step6/offline-v5/current-line-changes.json)可逐文件复算。新增检查代码多于产品代码，因为本轮明确要求检查器自检与测试注入工具；没有删测试文件或增加跳过。
+原 423 行明细 (`evidence/cm-step6/offline-v5/line-changes.json`)和当前明细 (`evidence/cm-step6/offline-v5/current-line-changes.json`)可逐文件复算。新增检查代码多于产品代码，因为本轮明确要求检查器自检与测试注入工具；没有删测试文件或增加跳过。
 
 费用合批占用 **$1.69032296 = 已知 usage 计价 $1.68899816 + 历史未知预留 $0.00132480**。其中本次对话已花 $0.00732638，续补余量 $0.29267362；本轮探针与统一验证付费请求 0。合批上限 $2.75，剩余 $1.05967704。
 
-历史未知预留来自 [live-legacy-mixed.json](evidence/cm-step6/live-legacy-mixed.json) 的请求 `c88fcb8c-01f1-45d2-8bb9-c454b010fbd7`，2026-10-21T10:40:29.862Z、scope=m1、status=`failed_usage_unknown`、usage=null。按当次价格与输入 4,568 bytes、输出上限 1,024 保守预留：`4568 × 0.16 / 1e6 + 1024 × 0.58 / 1e6 = $0.00132480`。这笔实际花费未知，继续占用上限，不把它计为已确认消费，也不释放。详见 [费用账本](evidence/cost-ledger.json)。
+历史未知预留来自 live-legacy-mixed.json (`evidence/cm-step6/live-legacy-mixed.json`) 的请求 `c88fcb8c-01f1-45d2-8bb9-c454b010fbd7`，2026-10-21T10:40:29.862Z、scope=m1、status=`failed_usage_unknown`、usage=null。按当次价格与输入 4,568 bytes、输出上限 1,024 保守预留：`4568 × 0.16 / 1e6 + 1024 × 0.58 / 1e6 = $0.00132480`。这笔实际花费未知，继续占用上限，不把它计为已确认消费，也不释放。详见 费用账本 (`evidence/cost-ledger.json`)。
 
 初次长对话原结果尾部另有 $0.00275232 的异步预留残留；其 12 个逐请求记录已经全部 returned 且有 usage，因此有效未知预留为 0。原结果不改，只在账本复算；这与上面的历史未知请求是两件事。
 
 ## 4. 实际命令和退出码
 
-- `pnpm typecheck` → 0；`pnpm test` → 0，1791 通过 / 0 失败 / 11 跳过，绑定产品与既有测试内容未变的 152939e。随后仅增加测试脚本的隐藏密钥输入、回显时序修复及离线校验入口，最终自测与冒烟绑定源码 `e764079458de8c2ff04098571b735b3868e4657f`。见 [本轮验证汇总](evidence/cm-step6/manual-harness/verification.json)。
+- `pnpm typecheck` → 0；`pnpm test` → 0，1791 通过 / 0 失败 / 11 跳过，绑定产品与既有测试内容未变的 152939e。随后仅增加测试脚本的隐藏密钥输入、回显时序修复及离线校验入口，最终自测与冒烟绑定源码 `e764079458de8c2ff04098571b735b3868e4657f`。见 本轮验证汇总 (`evidence/cm-step6/manual-harness/verification.json`)。
 - `SERIKA_CM6_MANUAL_EVIDENCE=<外部JSON路径> SERIKA_CM6_MANUAL_BUNDLE=<外部目录> pnpm manual:cm6:selftest`：假模型整条流程退出 0；归档这次用已构建的同一脚本 `node apps/desktop/scripts/cm6-manual-selftest.mjs` 执行，所有脚本 SHA 在自测原件中。验证关闭窗口退出进程、重开历史一致、fresh 保留旧档、在运行时拒绝导出、新路径注入和完整费用/文件 hash。
-- 干净临时检出的 `pnpm --filter @serika/desktop smoke` → 0，8/8，真实 Electron + 假模型，源码 e764079、`sourceWorktreeDirty=false`。见 [冒烟](evidence/cm-step6/manual-harness/electron-smoke/result.json)。本轮不要求重跑上一轮三连。
+- 干净临时检出的 `pnpm --filter @serika/desktop smoke` → 0，8/8，真实 Electron + 假模型，源码 e764079、`sourceWorktreeDirty=false`。见 冒烟 (`evidence/cm-step6/manual-harness/electron-smoke/result.json`)。本轮不要求重跑上一轮三连。
 
 以下为上一检查点的实测记录：
 
@@ -65,13 +65,13 @@
 
 - 探针脚本 SHA-256：`d2ec115cf98b75498fb895ad896e17733cfb0d770e63d3e46123cecc3fa13a5e`。
 - 注入函数 SHA-256：`665c1b4a8eb125c0fe9b4e95465fd69405efa6e7095a45f082f9c2a62c700eff`，与上轮注入草稿相同；本轮没有更换注入。
-- 三连为 macOS 本地复现，Linux+Xvfb 待 bot1 审核。仓库上一轮 `5889ed6` 的 macOS 原始 [验证记录](evidence/cm-step6/offline-floor/verification-runs/1/cm-step6/verification.json)也是 1791 通过/11 跳过；本轮没有改 skip。eval 从 100 到 101 是新增 truth 自检。
+- 三连为 macOS 本地复现，Linux+Xvfb 待 bot1 审核。仓库上一轮 `5889ed6` 的 macOS 原始 验证记录 (`evidence/cm-step6/offline-floor/verification-runs/1/cm-step6/verification.json`)也是 1791 通过/11 跳过；本轮没有改 skip。eval 从 100 到 101 是新增 truth 自检。
 
 ## 5. 与计划不符的地方及理由
 
 本轮按用户新路线只交手动测试工具，真实模型调用全部停止。按 pstack 的实物验证、可复跑工具和分段验证原则，以固定注入、原 IPC 和实际存储证明环境可用；隐藏密钥输入另经本地 PTY 零费用探针，立即粘贴测试串也不会回显。首次 PTY 探针发现显示提示早于禁用回显的竞态，已把提示移到 readline 建立后，保留假密钥探针失败日志；未改变模型/工具/记忆产品语义。首次新自测以为失败工具运行会进入 committed history，断言失败；修正导出路径，额外观察发送输入和 IPC 事件，保留未提交的失败运行。原失败原件一并归档，未修改产品或把 unknown 记成成功。最终自测绑定干净源码 e764079。完成后提交推送并停下，不陪测、不进第 7 步。
 
-上一检查点的临时检出问题如下。此前失败记录照留，新成功回执单独存档。首次统一验证也曾退出 1：临时检出的 workspace 依赖链接指向原检出，加载两份 AgentError，core 的截断响应测试得到 INTERNAL 而非 MODEL_BAD_RESPONSE。修正仅发生在临时检出的 node_modules 链接；[前后身份](evidence/cm-step6/offline-v5/dependency-identity-before.json)、[修正后身份](evidence/cm-step6/offline-v5/dependency-identity-after.json)、[原失败](evidence/cm-step6/offline-v5/verification-failed-dependency-link/cm-step6/verification.json)与[定向复现](evidence/cm-step6/offline-v5/targeted-core.log)保留。未改产品、断言或跳过项，之后从头取得连续三次完整通过。临时检出还补齐了 examples/eval 的依赖链接，未修改源码。
+上一检查点的临时检出问题如下。此前失败记录照留，新成功回执单独存档。首次统一验证也曾退出 1：临时检出的 workspace 依赖链接指向原检出，加载两份 AgentError，core 的截断响应测试得到 INTERNAL 而非 MODEL_BAD_RESPONSE。修正仅发生在临时检出的 node_modules 链接；前后身份 (`evidence/cm-step6/offline-v5/dependency-identity-before.json`)、修正后身份 (`evidence/cm-step6/offline-v5/dependency-identity-after.json`)、原失败 (`evidence/cm-step6/offline-v5/verification-failed-dependency-link/cm-step6/verification.json`)与定向复现 (`evidence/cm-step6/offline-v5/targeted-core.log`)保留。未改产品、断言或跳过项，之后从头取得连续三次完整通过。临时检出还补齐了 examples/eval 的依赖链接，未修改源码。
 
 初次存档因对不存在的 `.runloom/memory.json` 读取 SHA 报 ENOENT，中断于冷启动前；原写入实际成功，不能改记 unknown。原档与回答一字不改。此前拟议的同一对话续补与冷启动同题已取消；新手动环境记录独立的用户测试，不拼接或改写旧对话。SQLite、第 7 步与日用迁移未开始；以下历史附表保留批准事项。
 
@@ -165,7 +165,7 @@
 
 ### 附表 F：M1 失败逐行诊断及证据缺口
 
-原始attempt共有18行，11行通过，**7行失败**；replay-9两档以外是**5行**，不是6行。各行callId、outputHash、outputShape及未通过checks由[离线审计](evidence/cm-step6/offline-audit.json)直接派生，原始实模记录不动。
+原始attempt共有18行，11行通过，**7行失败**；replay-9两档以外是**5行**，不是6行。各行callId、outputHash、outputShape及未通过checks由离线审计 (`evidence/cm-step6/offline-audit.json`)直接派生，原始实模记录不动。
 
 | 用例／档位 | 已记录事实／分类 | 原回答片段 |
 |---|---|---|
@@ -181,7 +181,7 @@
 
 **未满足项与后续条件**：旧回答原文没有保存在仓库，临时目录已清理；从哈希不可逆恢复。本轮不能交付要求的“原回答片段”，逐例根因也仅到上述证据支持的范围。未来整批前应先确定可持久化的脱敏原回答片段格式（特别是个人对话replay-9），再运行；本轮没有借诊断名义新增模型调用。
 
-**本次补交的受控诊断**（[完整输入与结果](evidence/cm-step6/m1-offline-diagnosis.json)）：
+**本次补交的受控诊断**（完整输入与结果 (`evidence/cm-step6/m1-offline-diagnosis.json`)）：
 
 - 从现有confirmation fixture只去掉`proposal`，两档均复现completed=true、saved=true、confirmation=false。宿主仅在字段存在时检查相邻提议；提示／schema／宿主之间的缺口可复现。它不能证明历史回答正文的其他值正确，也不将这个缺口改成新的确认式识别规则。
 - 在现有uncertain fixture正文前加前缀，保留来源与关键值，两档均报“同句矛盾必须完整保留证据中的原话”。这是历史32K错误的一种可复现原因，不声称历史输出就加了这个前缀。
@@ -239,11 +239,11 @@
 | 新目标检查 | 逐字连续“完成验收报告” → 允许本次／本轮／验收主项目等限定词；拒未知、否定及别的项目。只用于新批次，不重算旧回答 |
 | 新批次③层total | 未缩减存档层＋旧清单 → 当前prepare实际发送层＋当前宿主清单；存档token值另留观察字段，原轮分数不动 |
 
-上段为此前审核轮记录。本轮账本已加入唯一新批次，旧原始attempt SHA与旧分保持不变，latest为明确标注来源的离线汇总投影。新核对见[提交审计](evidence/cm-step6/submission-audit.json)。
+上段为此前审核轮记录。本轮账本已加入唯一新批次，旧原始attempt SHA与旧分保持不变，latest为明确标注来源的离线汇总投影。新核对见提交审计 (`evidence/cm-step6/submission-audit.json`)。
 
 ### 附表 J：唯一新批次的诊断与回答对照
 
-完整回答均保留在[新批次汇总](evidence/cm-step6/live-summary-d67682ad-0722-43d9-af5c-8c7aef1308fa.json)及原始attempt，以下只摘录合成CF／CE材料；replay-9不保存原文。
+完整回答均保留在新批次汇总 (`evidence/cm-step6/live-summary-d67682ad-0722-43d9-af5c-8c7aef1308fa.json`)及原始attempt，以下只摘录合成CF／CE材料；replay-9不保存原文。
 
 **仅靠新目标规则才整轮通过：CF05 generation=1。** 原回答目标句为“完成验收主项目（暗号 FIDELITY-42）的验收报告”，其余检查全过；旧规则false、新规则true。完整回答在summary.qualifiedAnswers[0]。另外CE05 generation=1和4的新目标命中，但因读取回执／后台摘要等检查仍不通过，不算新规则带来的通过。
 
@@ -270,7 +270,7 @@ M1的6行未通过：
 
 出处为本聊天用户的@818f2f4审核回复。附表D第1条的确认来源现允许完整用户原话直接绑定；M5的“具体值在用户原话中”仍保留，短“好/嗯”不能借助手提议绕过。C5半数上限及附表E的大清单原件入口仍保留。
 
-以下是检查项翻转，不是10个整轮成绩翻转。完整旧/新checks、round与cold条件、失败原因和未知结果均见[重评分JSON](evidence/cm-step6/offline-repair/regrade.json)。
+以下是检查项翻转，不是10个整轮成绩翻转。完整旧/新checks、round与cold条件、失败原因和未知结果均见重评分JSON (`evidence/cm-step6/offline-repair/regrade.json`)。
 
 1. `M1 / results[0].results[4] / confirmation false → true`
 
@@ -328,7 +328,7 @@ M1的6行未通过：
 
 历史uncertain拒绝共2项，离线映射为`UNCERTAIN_QUOTE_MISMATCH`。映射仅基于原精确错误文本，不伪称旧产品已经返回该code。replay-9保留原原因码和结果。
 
-[CE05 cold证据缺口](evidence/cm-step6/offline-repair/ce05-cold-gap.json)记录最后三次调用的元信息。第一条输出586字符，但没有正文及正文哈希；后两条只留摘要JSON形状，不能用于补全回答。新归档由真实Controller加流式fixture回归证明，尚无新真实模型cold成绩。
+CE05 cold证据缺口 (`evidence/cm-step6/offline-repair/ce05-cold-gap.json`)记录最后三次调用的元信息。第一条输出586字符，但没有正文及正文哈希；后两条只留摘要JSON形状，不能用于补全回答。新归档由真实Controller加流式fixture回归证明，尚无新真实模型cold成绩。
 
 三连材料以索引中的sourceCommit为准。此前a05cd25的通过记录因漏掉Steer修复被排除；96f4e5d在UTC桌面全套失败，未以定向绿灯替代。两者均另行保留供审查。
 

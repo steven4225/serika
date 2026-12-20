@@ -43,13 +43,13 @@
 
 ## 4. 实际命令和退出码
 
-所有测试入口显式传临时 `--home`，wrapper/审计向子进程传临时 HOME、SERIKA_HOME、RUNLOOM_HOME；产品实例使用临时目录。完整 argv 与日志 SHA 在 [audit.json](evidence/v2-round2/audit/audit.json) 和 [verification.json](evidence/v2-round2/unified/docs/v2-pilot/evidence/cm-step6/verification.json)。
+所有测试入口显式传临时 `--home`，wrapper/审计向子进程传临时 HOME、SERIKA_HOME、RUNLOOM_HOME；产品实例使用临时目录。完整 argv 与日志 SHA 在 audit.json (`evidence/v2-round2/audit/audit.json`) 和 verification.json (`evidence/v2-round2/unified/docs/v2-pilot/evidence/cm-step6/verification.json`)。
 
 | 实际命令 | 退出码与结果 |
 |---|---|
 | `node packages/assistant/scripts/v2-round2-verify.mjs --home /private/tmp/serika-v2-round2-audit2-H --output /private/tmp/serika-v2-round2/audit-final` | 0，类型检查/构建、核心定向 81/81、桌面/TG 定向 148/148 |
 | `node /private/tmp/serika-v2-round2-tg-evidence/run.mjs --home <temporary> ...`，TG 回归红→绿→完整 gateway | 1 → 0 → 0；红 3 pass/12 fail，绿 15/15，完整 80/80 |
-| `node /private/tmp/serika-v2-round2/run.mjs --home <temporary> /bin/sh -c ...`，root 核心开发测试 | core-tests、core-tests2 退出 1；core-tests3 退出 0，25/25+30/30；core-tests4 退出 0，26/26。完整命令见 [开发记录](evidence/v2-round2/development-commands.md) |
+| `node /private/tmp/serika-v2-round2/run.mjs --home <temporary> /bin/sh -c ...`，root 核心开发测试 | core-tests、core-tests2 退出 1；core-tests3 退出 0，25/25+30/30；core-tests4 退出 0，26/26。完整命令见 开发记录 (`evidence/v2-round2/development-commands.md`) |
 | 首次统一验证，源码 `e4aa769` | 1，UTC runtime 1136 pass/2 fail/7 skip；最终修正前的失败，整体未通过 |
 | `SERIKA_CM6_VERIFY_OUTPUT=/private/tmp/serika-v2-round2/unified-final node /private/tmp/serika-v2-round2/run.mjs --home /private/tmp/serika-v2-round2/unified2-H node packages/assistant/scripts/cm-step6-verify.mjs --home /private/tmp/serika-v2-round2/unified2-H` | 0，统一验证通过 |
 | 统一内部 `pnpm typecheck` | 0 |
@@ -61,7 +61,7 @@
 | 统一内部 `pnpm --filter @serika/desktop smoke` | 0 |
 | 统一内部 `node examples/eval/cm-step6-offline-audit.mjs` | 0 |
 
-关键证据 SHA：audit `1144c3e5c63152c00bcf1f187fb50282d48a164563aecbe8124829b37612c88b`；统一验证 JSON `f1db625ea1f75bbbc7251ccc4781ecea89f2cb2ba242db392aefa35077725e8b`；b0 `2011a3a03fdd0d2c9e757526d16866d0c40c52e616c0f5d9ea0efb0fcbbbdc2d`。完整文件/字节/hash 见 [manifest.json](evidence/v2-round2/manifest.json)。
+关键证据 SHA：audit `1144c3e5c63152c00bcf1f187fb50282d48a164563aecbe8124829b37612c88b`；统一验证 JSON `f1db625ea1f75bbbc7251ccc4781ecea89f2cb2ba242db392aefa35077725e8b`；b0 `2011a3a03fdd0d2c9e757526d16866d0c40c52e616c0f5d9ea0efb0fcbbbdc2d`。完整文件/字节/hash 见 manifest.json (`evidence/v2-round2/manifest.json`)。
 
 ## 5. 偏差、出错与限制
 

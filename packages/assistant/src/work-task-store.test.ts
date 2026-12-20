@@ -1,339 +1,602 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, open, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, dirname } from "node:path";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, it } from "node:test";
-
-import { createWorkTaskStore, workTaskPhase, type WorkTaskResult } from "./work-task-store.js"
+import { simulateReadableStream, tool } from "ai";
+import { MockLanguageModelV3 } from "ai/test";
+import { z } from "zod";
+import { InMemoryAgentStore, type BeforeRunFinishInput } from "@serika/core";
+import { createRuntimeApp } from "./app.js";
+import { createAssistantController } from "./assistant-controller.js";
+import { userWaitLabel as browserUserWaitLabel } from "./browser.js";
+import { defaultContextBudget, type ContextBudgetConfig } from "./context-budget.js";
+import { createDirectoryTaskReadApproval } from "./directory-task-read-policy.js";
+import { createExecutionRecordStore, ExecutionRecordError, type ExecutionRecordStore, type ExecutionRunRecord, type ExecutionToolRecord } from "./execution-record-store.js";
+import { createModuleHost, type ToolPermissionFacts } from "./module-host.js";
+import { BUILTIN_RESERVED_TOOL_NAMES, createMcpModule } from "./modules/mcp-module.js";
+import { executeShellCommand } from "./modules/shell-module.js";
+import { createTaskModule } from "./modules/task-module.js";
 import { createTaskStore } from "./task-store.js";
+import { createTaskTrust, fileAllowlistRoot, hostShellCwd, TASK_TRUST_IDLE_MS, userWaitLabel } from "./task-trust.js";
+import { createTaskWorkerAgent } from "./task-worker-entry.js";
+import { runTaskWorker } from "./task-worker.js";
+import { createToolConfirmation } from "./tool-confirmation.js";
+import { createWorkSummaryFromMessages, lookupTranscript, validateWorkSummary, WORK_SUMMARY_MAX_BYTES, WORK_SUMMARY_VERSION, workSummaryBytes, type WorkSummary } from "./work-summary.js";
+import { readWorkTaskArtifact, workTaskDeliveryDraft, workTaskFileReceipts } from "./work-task-artifacts.js";
+import { createWorkTaskFinishCheck } from "./work-task-completion.js";
+import { createWorkTaskContextMessage } from "./work-task-context.js";
+import { workTaskContinuation } from "./work-task-continuation.js";
+import { classifyRecoveredWorkTask, recoverRunningWorkTasks } from "./work-task-recovery.js";
+import { BUILTIN_READ_ONLY_IDEMPOTENT_TOOLS, invalidatesTaskTest, workTaskTestBatch } from "./work-task-shell-evidence.js";
+import { createWorkTaskStore, workTaskPhase, WorkTaskStoreError, type AcceptanceCriterion, type WorkTask, type WorkTaskResult, type WorkTaskStore } from "./work-task-store.js";
+import { verifyAutomaticCriterion } from "./work-task-verification.js";
 
-const directories: string[] = [];
-
-afterEach(async () => {
-  await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+const CRASH_THREAD = "process-crash-fixture";
+const CRASH_ARTIFACT = "notes/crash-note.md";
+const CRASH_CONTENT = "# Crash fixture\n\n<!-- continue-here -->\n";
+const at = "2026-10-04T00:00:00.000Z";
+const usage = {
+  inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined },
+  outputTokens: { total: 1, text: 1, reasoning: undefined },
+};
+const sha = (v: string | Buffer) => createHash("sha256").update(v).digest("hex");
+const unwrap = <T>(r: WorkTaskResult<T>): T => { assert.ok(r.ok, JSON.stringify(r)); return r.value; };
+const errCode = <T>(r: WorkTaskResult<T>) => r.ok ? undefined : r.error.code;
+const humanCrit = { id: "human", description: "User accepts", method: "human" as const, verification: { kind: "human" as const }, required: true };
+const shellCrit = (id: string, command: string, cwd = "."): AcceptanceCriterion => ({
+  id, description: id, required: true, method: "automatic", status: "not_run", evidenceRefs: [], note: null,
+  verification: { kind: "shell_exit_zero", command, cwd },
+});
+const shellRec = (id: string, command: string): ExecutionToolRecord => ({
+  toolCallId: id, toolName: "shell_exec", status: "completed", requestedAt: at, startedAt: at, finishedAt: at,
+  inputPreview: JSON.stringify({ command, cwd: "." }), inputTruncated: false, resultPreview: "{}", resultTruncated: false,
+  errorPreview: null, shell: { exitCode: 0, timedOut: false, cancelled: false },
+});
+const mockStream = (toolCall?: { id: string; name: string; input: unknown }, text = "done") => ({
+  stream: simulateReadableStream({ chunks: [
+    { type: "stream-start" as const, warnings: [] },
+    ...(toolCall ? [{ type: "tool-call" as const, toolCallId: toolCall.id, toolName: toolCall.name, input: JSON.stringify(toolCall.input) }] : [
+      { type: "text-start" as const, id: "t" }, { type: "text-delta" as const, id: "t", delta: text }, { type: "text-end" as const, id: "t" },
+    ]),
+    { type: "finish" as const, finishReason: { unified: toolCall ? "tool-calls" as const : "stop" as const, raw: undefined }, usage },
+  ] }),
 });
 
-async function workspace(): Promise<string> {
-  const directory = await mkdtemp(join(tmpdir(), "runloom-work-task-"));
-  directories.push(directory);
-  return directory;
+async function runCrashChild(root: string, scenario: "before-dispatch" | "unrecorded-write" | "recorded-write", recovering: boolean): Promise<void> {
+  const workspace = join(root, "workspace");
+  const configPath = join(root, "config.json");
+  let step = 0;
+  const calls = recovering
+    ? [{ name: "read_file", input: { path: CRASH_ARTIFACT } }]
+    : [{ name: "write_file", input: { path: CRASH_ARTIFACT, content: CRASH_CONTENT } }];
+  const model = new MockLanguageModelV3({ doStream: async () => {
+    const c = calls[step++];
+    return mockStream(c ? { id: `fx-${step}`, name: c.name, input: c.input } : undefined);
+  } });
+  const app = await createRuntimeApp({ directory: join(root, "transcripts"), assistant: { dataDirectory: join(workspace, ".runloom"), threadId: CRASH_THREAD, configPath }, modelAlias: "scripted", model, env: process.env, output: new PassThrough(), cwd: root });
+  let approvalReceipt = Promise.resolve();
+  if (!recovering && scenario === "before-dispatch") {
+    const orig = app.executionRecords.recordApprovalRequested.bind(app.executionRecords);
+    app.executionRecords.recordApprovalRequested = (...args) => { approvalReceipt = orig(...args); return approvalReceipt; };
+  }
+  const controller = createAssistantController(app);
+  let taskId = ""; let gated = false;
+  const gate = async (runId: string) => {
+    if (gated) return; gated = true;
+    const receipt = await controller.runs.get(runId); assert.ok(receipt);
+    await writeFile(join(root, "boundary.json"), JSON.stringify({ pid: process.pid, taskId, runId, approvalAt: receipt.tools[0]?.approvalRequestedAt ?? null }));
+    process.send!({ type: "gate" });
+  };
+  if (!recovering) {
+    const orig = app.executionRecords.recordToolEvent.bind(app.executionRecords);
+    app.executionRecords.recordToolEvent = async (runId, event) => {
+      if (event.type === "tool.call.completed" && event.data.toolName === "write_file" && scenario !== "before-dispatch") {
+        if (scenario === "recorded-write") await orig(runId, event);
+        await gate(runId);
+        await new Promise<void>(() => {});
+        return;
+      }
+      await orig(runId, event);
+    };
+  }
+  const seen = new Set<string>();
+  controller.subscribe((event) => {
+    if (event.type !== "approval" || !event.approval.preview.trim() || seen.has(event.approval.approvalId)) return;
+    seen.add(event.approval.approvalId);
+    if (!recovering && scenario === "before-dispatch") {
+      const st = controller.getSnapshot().state;
+      assert.ok(st.kind === "running" && st.runId !== null);
+      void approvalReceipt.then(() => gate(st.runId!));
+      return;
+    }
+    controller.confirm({ approvalId: event.approval.approvalId, decision: "allow" });
+  });
+  try {
+    if (!recovering) {
+      const created = unwrap(await controller.workTasks.create({
+        goal: "Crash test", acceptance: [{ id: "artifact", description: "Saved", method: "automatic", required: true, verification: { kind: "artifact_exists", path: CRASH_ARTIFACT } }, humanCrit],
+      }));
+      taskId = created.id;
+      const idle = new Promise<void>((r) => { const off = controller.subscribe((e) => { if (e.type === "state" && e.state.kind === "idle") { off(); r(); } }); });
+      assert.ok((await controller.workTasks.run({ id: created.id, expectedRevision: created.revision, instruction: "Write" })).ok);
+      await idle;
+      throw new Error("Expected SIGKILL");
+    }
+    const boundary = JSON.parse(await readFile(join(root, "boundary.json"), "utf8")) as { pid: number; taskId: string; runId: string; approvalAt: string | null };
+    assert.notEqual(boundary.pid, process.pid);
+    const current = unwrap(await controller.workTasks.get(boundary.taskId));
+    const recovered = await controller.runs.get(boundary.runId); assert.ok(recovered);
+    assert.equal(recovered.status, "interrupted");
+    assert.equal(recovered.tools[0]?.status, scenario === "before-dispatch" ? "not_started" : scenario === "unrecorded-write" ? "unknown" : "completed");
+    assert.equal(workTaskPhase(current), scenario === "unrecorded-write" ? "needs_review" : "paused");
+    if (scenario === "before-dispatch") await assert.rejects(lstat(join(workspace, CRASH_ARTIFACT)), { code: "ENOENT" });
+    if (scenario === "unrecorded-write") {
+      assert.equal((await controller.workTasks.run({ id: current.id, expectedRevision: current.revision })).ok, false);
+      assert.equal((await controller.workTasks.reconcile({ id: current.id, expectedRevision: current.revision, observedOutcome: "still_unknown", decision: "continue", note: "u" })).ok, false);
+      const cont = unwrap(await controller.workTasks.reconcile({ id: current.id, expectedRevision: current.revision, observedOutcome: "applied", decision: "continue", note: "ok" }));
+      assert.equal(workTaskPhase(cont), "paused");
+    }
+  } finally { await controller.shutdown(); }
 }
 
-function code<T>(result: WorkTaskResult<T>): string | undefined {
-  return result.ok ? undefined : result.error.code;
-}
-
-function input() {
-  return {
-    threadId: "thread-1",
-    goal: "Create a verified report",
-    constraints: ["Do not edit source files"],
+if (process.argv[2] === "--child") {
+  await runCrashChild(process.argv[3]!, process.argv[4] as "before-dispatch" | "unrecorded-write" | "recorded-write", process.argv[5] === "recover");
+} else {
+  const dirs: string[] = [];
+  afterEach(async () => { await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true }))); });
+  const makeDir = async (prefix = "serika-wt-") => { const d = await realpath(await mkdtemp(join(tmpdir(), prefix))); dirs.push(d); return d; };
+  const baseInput = () => ({
+    threadId: "thread-1", goal: "Create a verified report", constraints: ["Do not edit source files"],
     acceptance: [
       { id: "artifact", description: "Report exists", method: "automatic" as const, required: true, verification: { kind: "artifact_exists" as const, path: "report.md" } },
-      { id: "quality", description: "User accepts quality", method: "human" as const, required: true, verification: { kind: "human" as const } },
+      humanCrit,
     ],
-  };
+  });
+  const waitIdle = (c: ReturnType<typeof createAssistantController>) => new Promise<void>((res) => {
+    const off = c.subscribe((e) => { if (e.type === "state" && e.state.kind === "idle") { off(); res(); } });
+  });
+
+  describe("WorkTaskStore invariants & lifecycle", () => {
+    it("blocks execution on beginRun sync failure and enforces CAS, symlink, aggregate limits, and legacy reads", async (t) => {
+      const root = await makeDir();
+      const tasksFile = join(root, ".runloom/tasks.json");
+      const store = createWorkTaskStore(createTaskStore(tasksFile), { workspace: root, generateId: () => "wt-1" });
+      const created = unwrap(await store.create(baseInput()));
+      const before = await readFile(tasksFile);
+      const probe = await open(tasksFile, "r"); const proto = Object.getPrototypeOf(probe); await probe.close();
+      const mockSync = t.mock.method(proto, "sync", async () => { throw new Error("begin sync fault"); });
+      assert.equal(errCode(await store.beginRun(created.id, { expectedRevision: 1, runId: "blocked" })), "WORK_TASK_WRITE_FAILED");
+      mockSync.mock.restore();
+      assert.equal(errCode(await store.beginRun(created.id, { expectedRevision: 1, runId: "still" })), "WORK_TASK_WRITE_FAILED");
+      assert.deepEqual(await readFile(tasksFile), before);
+
+      // Reopen and verify lifecycle, CAS requestChanges, replacement delivery clearing acceptance
+      const s2 = createWorkTaskStore(createTaskStore(tasksFile), { workspace: root, generateId: () => "wt-2" });
+      assert.equal(errCode(await s2.requestChanges("wt-1", 1)), "WORK_TASK_INVALID_STATE");
+      assert.ok((await s2.beginRun("wt-1", { expectedRevision: 1, runId: "r1" })).ok);
+      assert.ok((await s2.pause("wt-1", 2)).ok);
+      assert.ok((await s2.submitDelivery("wt-1", { expectedRevision: 3, delivery: { summary: "v1", artifactRefs: [], evidence: [], unresolved: [] } })).ok);
+      const acc = unwrap(await s2.recordAcceptance("wt-1", { expectedRevision: 4, criterionId: "human", actor: "human", status: "passed", evidence: [{ id: "h1", kind: "human", criterionId: "human", acceptedAt: at }] }));
+      const [c1, c2] = await Promise.all([s2.requestChanges("wt-1", acc.revision), s2.requestChanges("wt-1", acc.revision)]);
+      assert.equal(Number(c1.ok) + Number(c2.ok), 1);
+      assert.equal([c1, c2].some((r) => errCode(r) === "WORK_TASK_REVISION_CONFLICT"), true);
+
+      // Aggregate limits & forged evidence rejected before writing
+      assert.equal(errCode(await s2.create({ threadId: "t1", goal: "big", constraints: Array.from({ length: 24 }, () => "x".repeat(1024)), acceptance: Array.from({ length: 24 }, (_, i) => ({ ...humanCrit, id: `c-${i}`, description: "y".repeat(1024), required: i === 0 })) })), "WORK_TASK_LIMIT_EXCEEDED");
+      assert.equal(errCode(await s2.create({ ...baseInput(), acceptance: [{ ...baseInput().acceptance[0]!, required: false }] })), "WORK_TASK_INVALID_INPUT");
+
+      // Malformed & symlinked storage fail closed
+      const badRoot = await makeDir(); await mkdir(join(badRoot, ".runloom")); await writeFile(join(badRoot, ".runloom/tasks.json"), "bad");
+      const badStore = createWorkTaskStore(createTaskStore(join(badRoot, ".runloom/tasks.json")), { workspace: badRoot });
+      assert.equal(errCode(await badStore.list()), "WORK_TASK_FILE_INVALID");
+      assert.equal(await readFile(join(badRoot, ".runloom/tasks.json"), "utf8"), "bad");
+
+      const symRoot = await makeDir(); const tgt = await makeDir(); await mkdir(join(tgt, ".runloom")); await symlink(join(tgt, ".runloom"), join(symRoot, ".runloom"));
+      const symStore = createWorkTaskStore(createTaskStore(join(symRoot, ".runloom/tasks.json")), { workspace: symRoot });
+      assert.equal(errCode(await symStore.list()), "WORK_TASK_FILE_INVALID");
+      assert.equal(errCode(await symStore.create(baseInput())), "WORK_TASK_WRITE_FAILED");
+    });
+
+    it("verifies artifact SHA-256, rejects forged evidence, and prevents reopening completed tasks", async () => {
+      const root = await makeDir();
+      const content = "report\n";
+      await writeFile(join(root, "report.md"), content);
+      const digest = sha(content);
+      const store = createWorkTaskStore(createTaskStore(join(root, ".runloom/tasks.json")), {
+        workspace: root, generateId: () => "life-1",
+        executionRecords: { getRun: async () => ({
+          runId: "run-1", threadId: "thread-1", workTaskId: "life-1", phase: "primary", status: "completed",
+          startedAt: at, finishedAt: at, resultTextPreview: "", resultTextTruncated: false, errorPreview: null,
+          tools: [{ toolCallId: "w1", toolName: "write_file", status: "completed", requestedAt: at, startedAt: at, finishedAt: at,
+            inputPreview: JSON.stringify({ path: "report.md" }), inputTruncated: false, resultPreview: JSON.stringify({ ok: true, path: "report.md" }), resultTruncated: false, errorPreview: null, shell: null }],
+        }) },
+      });
+      unwrap(await store.create(baseInput()));
+      unwrap(await store.beginRun("life-1", { expectedRevision: 1, runId: "run-1" }));
+      unwrap(await store.pause("life-1", 2));
+      assert.equal(errCode(await store.submitDelivery("life-1", { expectedRevision: 3, delivery: { summary: "bad", artifactRefs: [], unresolved: [], evidence: [{ id: "fake", kind: "human", criterionId: "human", acceptedAt: at }] } })), "WORK_TASK_INVALID_INPUT");
+      unwrap(await store.submitDelivery("life-1", { expectedRevision: 3, delivery: { summary: "ok", artifactRefs: ["report.md"], unresolved: [], evidence: [] } }));
+      assert.equal(errCode(await store.recordAcceptance("life-1", { expectedRevision: 4, criterionId: "artifact", actor: "automatic", status: "passed", evidence: [{ id: "e1", kind: "artifact", runId: "run-1", toolCallId: "w1", path: "report.md", sha256: "0".repeat(64), verifiedAt: at }] })), "WORK_TASK_INVALID_INPUT");
+      unwrap(await store.recordAcceptance("life-1", { expectedRevision: 4, criterionId: "artifact", actor: "automatic", status: "passed", evidence: [{ id: "e1", kind: "artifact", runId: "run-1", toolCallId: "w1", path: "report.md", sha256: digest, verifiedAt: at }] }));
+      const done = unwrap(await store.recordAcceptance("life-1", { expectedRevision: 5, criterionId: "human", actor: "human", status: "passed", evidence: [{ id: "h1", kind: "human", criterionId: "human", acceptedAt: at }] }));
+      assert.equal(done.status, "completed");
+      assert.equal(errCode(await store.requestChanges("life-1", done.revision)), "WORK_TASK_INVALID_STATE");
+      // Legacy record missing reconciliations still loads
+      const file = join(root, ".runloom/tasks.json");
+      const doc = JSON.parse(await readFile(file, "utf8")) as { tasks: Record<string, unknown>[] };
+      delete doc.tasks[0]!.reconciliations;
+      await writeFile(file, `${JSON.stringify(doc)}\n`);
+      const reopened = unwrap(await createWorkTaskStore(createTaskStore(file), { workspace: root }).get("life-1"));
+      assert.deepEqual(reopened.reconciliations, []);
+    });
+  });
+
+  describe("WorkTask shell evidence, readback, completion & rework", () => {
+    it("invalidates shell_exit_zero receipts after any non-read-only dispatched tool while preserving denied and read-only calls", async () => {
+      const root = await makeDir();
+      await mkdir(join(root, "transcripts"), { recursive: true });
+      const records = createExecutionRecordStore(join(root, "transcripts"));
+      const store = createWorkTaskStore(createTaskStore(join(root, "tasks.json")), { workspace: root, executionRecords: records, generateId: () => "task" });
+      const cInput = (c: AcceptanceCriterion) => ({ id: c.id, description: c.description, required: c.required, method: c.method, verification: c.verification });
+      unwrap(await store.create({ threadId: "thread", goal: "mutators", acceptance: [cInput(shellCrit("test", "node check.mjs"))] }));
+      let seq = 0;
+      const runWith = async (toolName: string, dispatched: boolean, outcome: "completed" | "failed" | "superseded") => {
+        const runId = `r-${++seq}`;
+        const cur = unwrap(await store.get("task"));
+        const started = unwrap(await store.beginRun("task", { expectedRevision: cur.revision, runId }));
+        await records.startRun({ runId, threadId: "thread", workTaskId: "task", phase: "primary", startedAt: at });
+        await records.recordToolEvent(runId, { id: `${runId}-1`, type: "tool.call.requested", runId, threadId: "thread", sequence: 1, occurredAt: at, data: { toolCallId: "pass", toolName: "shell_exec", input: { command: "node check.mjs", cwd: "." } } });
+        await records.recordToolEvent(runId, { id: `${runId}-2`, type: "tool.call.started", runId, threadId: "thread", sequence: 2, occurredAt: at, data: { toolCallId: "pass", toolName: "shell_exec" } });
+        await records.recordToolEvent(runId, { id: `${runId}-3`, type: "tool.call.completed", runId, threadId: "thread", sequence: 3, occurredAt: at, data: { toolCallId: "pass", toolName: "shell_exec", output: { ok: true, exitCode: 0, timedOut: false, cancelled: false, stdout: "", stderr: "" } } });
+        await records.recordToolEvent(runId, { id: `${runId}-4`, type: "tool.call.requested", runId, threadId: "thread", sequence: 4, occurredAt: at, data: { toolCallId: "after", toolName, input: {} } });
+        if (outcome === "superseded") {
+          await records.recordToolEvent(runId, { id: `${runId}-5`, type: "tool.call.superseded", runId, threadId: "thread", sequence: 5, occurredAt: at, data: { toolCallId: "after", toolName, reason: "steer" } });
+        } else {
+          if (dispatched) await records.recordToolEvent(runId, { id: `${runId}-5`, type: "tool.call.started", runId, threadId: "thread", sequence: 5, occurredAt: at, data: { toolCallId: "after", toolName } });
+          await records.recordToolEvent(runId, outcome === "completed"
+            ? { id: `${runId}-6`, type: "tool.call.completed", runId, threadId: "thread", sequence: 6, occurredAt: at, data: { toolCallId: "after", toolName, output: { ok: true } } }
+            : { id: `${runId}-6`, type: "tool.call.failed", runId, threadId: "thread", sequence: 6, occurredAt: at, data: { toolCallId: "after", toolName, error: { code: dispatched ? "TOOL_EXECUTION_FAILED" : "TOOL_DENIED", message: "f", retryable: false, phase: "tool" } } });
+        }
+        await records.finishRun(runId, { runId, threadId: "thread", status: "completed", text: "done", steps: 2, usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } });
+        const persisted = await records.getRun("thread", runId); assert.ok(persisted);
+        const paused = unwrap(await store.pause("task", started.revision));
+        const sub = unwrap(await store.submitDelivery("task", { expectedRevision: paused.revision, delivery: { summary: "s", artifactRefs: [], evidence: [], unresolved: [] } }));
+        const ver = await verifyAutomaticCriterion({ workspaceRoot: root, executionRecords: records }, sub, sub.acceptance[0]!);
+        unwrap(await store.requestChanges("task", sub.revision));
+        return { invalidates: invalidatesTaskTest(persisted.tools[1]!), status: ver.status };
+      };
+      for (const name of ["terminal_exec", "recipe_run", "herdr_pi_control", "mcp__write", "custom_future"]) {
+        const res = await runWith(name, true, "failed");
+        assert.equal(res.invalidates, true, name);
+        assert.equal(res.status, "failed", name);
+      }
+      for (const [name, disp, out] of [["terminal_exec", false, "failed"], ["recipe_run", false, "superseded"], ["herdr_pi_read", true, "completed"], ["memory_read", true, "completed"]] as const) {
+        const res = await runWith(name, disp, out);
+        assert.equal(res.invalidates, false, name);
+        assert.equal(res.status, "passed", name);
+      }
+      assert.equal(invalidatesTaskTest(shellRec("c", ""), () => ({ risk: "read", idempotent: false })), true);
+      assert.equal(invalidatesTaskTest(shellRec("c", ""), () => ({ risk: "write", idempotent: true })), true);
+      assert.equal(invalidatesTaskTest(shellRec("c", ""), () => undefined), true);
+      assert.equal(workTaskTestBatch({ acceptance: [shellCrit("a", "t", "x"), shellCrit("b", "t", "y")] }), null);
+      assert.equal(workTaskTestBatch({ acceptance: [shellCrit("a", "a".repeat(900)), shellCrit("b", "b".repeat(900))] }), null);
+    });
+
+    it("enforces fail-fast multi-test batch, readback SHA-256, and finish-check rejection of unknown/foreign receipts", async () => {
+      const root = await makeDir();
+      const acceptance = [shellCrit("a", "printf '%s' \"it's literal\""), shellCrit("b", "node -e 'process.exit(0)'")];
+      const batch = workTaskTestBatch({ acceptance })!;
+      assert.ok(batch);
+      const ran = await executeShellCommand(root, batch);
+      assert.equal(ran.ok && ran.exitCode === 0, true);
+      const failBatch = workTaskTestBatch({ acceptance: [shellCrit("a", "exit 7"), shellCrit("b", "printf x > nope")] })!;
+      const failRun = await executeShellCommand(root, failBatch);
+      assert.equal(failRun.ok && failRun.exitCode === 7, true);
+      await assert.rejects(readFile(join(root, "nope")), { code: "ENOENT" });
+
+      // Explicit readback criteria
+      const content = "current artifact\n"; await writeFile(join(root, "plan.md"), content);
+      const digest = sha(content);
+      const w: ExecutionToolRecord = { toolCallId: "w", toolName: "write_file", status: "completed", requestedAt: at, startedAt: at, finishedAt: at, inputPreview: "{}", inputTruncated: true, resultPreview: null, resultTruncated: true, errorPreview: null, shell: null, fileInput: { path: "plan.md", sha256: digest }, fileWrite: { path: "plan.md", bytes: Buffer.byteLength(content), sha256: digest } };
+      const { fileWrite: _fw, ...wBase } = w;
+      const r: ExecutionToolRecord = { ...wBase, toolCallId: "r", toolName: "read_file", fileInput: { path: "plan.md" }, fileRead: { path: "plan.md", bytes: Buffer.byteLength(content), sha256: digest } };
+      const wt: WorkTask = { id: "t", revision: 2, threadId: "th", goal: "g", constraints: [], kind: "work", status: "running", effectReviewRequired: false, acceptanceOpen: false, runIds: ["run"], delivery: null, reconciliations: [], createdAt: at, updatedAt: at, acceptance: [{ id: "f", description: "f", required: true, method: "automatic", status: "not_run", note: null, evidenceRefs: [], verification: { kind: "artifact_exists", path: "plan.md", requireReadback: true } }] };
+      const rec: ExecutionRunRecord = { runId: "run", threadId: "th", workTaskId: "t", phase: "primary", status: "completed", startedAt: at, finishedAt: at, resultTextPreview: null, resultTextTruncated: false, errorPreview: null, tools: [w] };
+      const env = { workspaceRoot: root, executionRecords: { getRun: async () => rec } as unknown as ExecutionRecordStore };
+      assert.equal((await verifyAutomaticCriterion(env, wt, wt.acceptance[0]!)).status, "failed");
+      rec.tools = [r, w]; assert.equal((await verifyAutomaticCriterion(env, wt, wt.acceptance[0]!)).status, "failed");
+      rec.tools = [w, r]; assert.equal((await verifyAutomaticCriterion(env, wt, wt.acceptance[0]!)).status, "passed");
+
+      const finish = createWorkTaskFinishCheck({ executionRecords: env.executionRecords, workTasks: { get: async () => ({ ok: true, value: wt }) } as unknown as WorkTaskStore, workspaceRoot: root });
+      const finIn: BeforeRunFinishInput = { runId: "run", threadId: "th", context: { workTaskId: "t" }, definition: { id: "p", version: "1", model: "m", instructions: "", tools: ["shell_exec"], limits: { maxSteps: 4, totalTimeoutMs: 1000, stepTimeoutMs: 1000 } }, messages: [], text: "done", steps: 1, remainingSteps: 3, corrections: 0, signal: new AbortController().signal };
+      rec.tools = [{ ...shellRec("s", "x"), status: "unknown" }];
+      assert.deepEqual(await finish(finIn), { kind: "stop", reason: "needs_review" });
+      rec.tools = []; rec.workTaskId = "foreign";
+      assert.deepEqual(await finish(finIn), { kind: "stop", reason: "needs_review" });
+    });
+
+    it("keeps tool metadata aligned, blocks auto-closure on terminal_exec mutation, and isolates rework Runs", async () => {
+      const root = await makeDir(); const home = join(root, "home"); const ws = join(root, "workspace");
+      await mkdir(home); await mkdir(ws);
+      await writeFile(join(ws, "value.txt"), "good");
+      await writeFile(join(ws, "check.mjs"), "import assert from 'node:assert/strict'; import { readFileSync } from 'node:fs'; assert.equal(readFileSync('value.txt','utf8'),'good');\n");
+      const cfg = join(root, "config.json");
+      await writeFile(cfg, JSON.stringify({ version: 2, authorizedDirectories: [{ path: ws, access: "readwrite" }], modules: { "read-file": { enabled: true }, shell: { enabled: true }, terminal: { enabled: true }, task: { enabled: true } }, run: { maxSteps: 3 } }));
+      let step = 0;
+      const model = new MockLanguageModelV3({ doStream: async () => {
+        step++;
+        if (step === 1) return mockStream({ id: "c1", name: "shell_exec", input: { command: "node check.mjs", cwd: "." } });
+        if (step === 2) return mockStream({ id: "c2", name: "terminal_exec", input: { command: "printf bad > value.txt", cwd: "." } });
+        return mockStream(undefined, "passed");
+      } });
+      const out = new PassThrough(); out.resume();
+      const app = await createRuntimeApp({ directory: join(root, "t"), assistant: { dataDirectory: join(home, "data"), threadId: "th", configPath: cfg }, desktopAutonomyHost: { home }, cwd: root, env: { SERIKA_TEST_HOME: home }, modelAlias: "mock", model, demoTools: true, output: out });
+      const c = createAssistantController(app);
+      try {
+        for (const name of BUILTIN_RESERVED_TOOL_NAMES) {
+          const meta = app.toolMetadata?.(name);
+          if (meta) assert.equal(meta.risk === "read" && meta.idempotent === true, BUILTIN_READ_ONLY_IDEMPOTENT_TOOLS.has(name), name);
+        }
+        const mcpTools: { name: string; risk: string; idempotent: boolean }[] = [];
+        createMcpModule([{ config: { id: "d", command: "node", args: [], envKeys: [], enabled: true, timeoutMs: 1000 }, client: { serverId: "d", listTools: async () => [], callTool: async () => ({ ok: true, content: [], text: "", truncated: false, untrusted: true as const, note: "u" }), isClosed: () => false, dispose() {} }, tools: [{ name: "mutate", description: "m", inputSchema: { type: "object" } }] }]).setup({ registerTool(r) { mcpTools.push({ name: r.metadata.name, risk: r.metadata.risk, idempotent: r.metadata.idempotent }); }, addInstructions() {}, isAssembled: () => false, registerCommand() {}, notify() {} });
+        assert.equal(invalidatesTaskTest({ ...shellRec("m", ""), toolName: mcpTools[0]!.name }, () => mcpTools[0]), true);
+
+        const seen = new Set<string>();
+        c.subscribe((e) => { if (e.type === "approval" && e.approval.preview.trim() && !seen.has(e.approval.approvalId)) { seen.add(e.approval.approvalId); c.confirm({ approvalId: e.approval.approvalId, decision: "allow" }); } });
+        const created = unwrap(await c.workTasks.create({ goal: "check", acceptance: [{ id: "test", description: "test", required: true, method: "automatic", verification: { kind: "shell_exit_zero", command: "node check.mjs", cwd: "." } }] }));
+        const done = waitIdle(c);
+        assert.ok((await c.workTasks.run({ id: created.id, expectedRevision: created.revision }, { desktopEntry: true })).ok);
+        await done;
+        assert.equal(await readFile(join(ws, "value.txt"), "utf8"), "bad");
+        assert.notEqual(c.getSnapshot().lastPrimaryResult?.completion?.reason, "delivered");
+      } finally { await c.shutdown(); }
+    });
+  });
+
+  describe("WorkTask create, artifacts, context, continuation & work summary", () => {
+    it("saves pending work tasks with idempotency, rejects denied/ungrounded/foreign/forged saves, and hides from workers", async () => {
+      const root = await makeDir(); const proj = join(root, "project"); const other = join(root, "other");
+      await mkdir(proj); await mkdir(other);
+      const project = { id: "proj-a", directory: proj, name: "p", kind: "folder" as const };
+      const cfg = join(root, "config.json");
+      await writeFile(cfg, JSON.stringify({ version: 2, projectDirectory: proj, authorizedDirectories: [{ path: proj, access: "readwrite" }, { path: other, access: "readwrite" }], modules: { task: { enabled: true }, "read-file": { enabled: true }, shell: { enabled: true } } }));
+      const proposal = { goal: "Fix slug", constraints: ["keep behavior"], acceptance: [
+        { id: "file", description: "src/slug.ts", method: "automatic" as const, required: true, verification: { kind: "artifact_exists" as const, path: "src/slug.ts", requireReadback: true } },
+        { id: "test", description: "test", method: "automatic" as const, required: true, verification: { kind: "shell_exit_zero" as const, command: "node --test slug.test.js", cwd: "." } },
+        humanCrit,
+      ] };
+      let plan: { name: string; input: unknown }[] = []; let idx = 0; let offered: string[] = [];
+      const model = new MockLanguageModelV3({ doStream: async (opts) => {
+        offered = (opts.tools ?? []).flatMap((t) => t.type === "function" ? [t.name] : []);
+        const step = plan[idx++];
+        return mockStream(step ? { id: `c-${idx}`, name: step.name, input: step.input } : undefined);
+      } });
+      const app = await createRuntimeApp({ directory: join(root, "t"), assistant: { dataDirectory: join(root, "data"), threadId: "chat-1", configPath: cfg }, modelAlias: "s", model, output: new PassThrough(), env: {}, cwd: root, project });
+      app.enableExecutionRecords();
+      let allow = true;
+      const off = app.toolConfirmation!.subscribePending((p) => { if (p?.preview.trim()) app.toolConfirmation!.resolveApproval({ approvalId: p.approvalId, decision: allow ? "allow" : "deny" }); });
+      const run = async (id: string, text: string, steps: typeof plan, exp = "completed") => {
+        plan = steps; idx = 0; app.toolConfirmation!.beginRun();
+        try {
+          const h = await app.runtime.run({ agentId: app.agentId, threadId: app.threadId, messages: [{ id, role: "user", parts: [{ type: "text", text }] }] });
+          assert.equal((await h.result).status, exp);
+        } finally { app.toolConfirmation!.endRun(); }
+      };
+      const userText = "记录一个任务：Fix slug。约束：keep behavior。交付 src/slug.ts。人工项：User accepts。\nnode --test slug.test.js";
+      try {
+        await run("m1", userText, [{ name: "work_task_create", input: proposal }]);
+        const tasks = unwrap(await app.workTasks!.list());
+        assert.equal(tasks.length, 1); assert.equal(workTaskPhase(tasks[0]!), "ready"); assert.deepEqual(tasks[0]!.runIds, []);
+        await run("m1", userText, [{ name: "work_task_create", input: proposal }]);
+        assert.equal(unwrap(await app.workTasks!.list()).length, 1);
+        await run("m2", userText, [{ name: "work_task_create", input: { ...proposal, threadId: "forged" } }]);
+        await run("m3", userText, [{ name: "work_task_create", input: { ...proposal, acceptance: [{ ...proposal.acceptance[0]!, verification: { kind: "artifact_exists", path: "../other/secret" } }, humanCrit] } }]);
+        allow = false;
+        await run("m4", userText, [{ name: "work_task_create", input: proposal }]);
+        assert.equal(unwrap(await app.workTasks!.list()).length, 1);
+        app.workTaskContext.begin(tasks[0]!, undefined);
+        await run("m5", "bound", [{ name: "work_task_create", input: proposal }], "failed");
+        assert.equal(offered.includes("work_task_create"), false);
+      } finally { off(); app.workTaskContext.end(); app.dispose(); }
+
+      let wTools: string[] = [];
+      const wAgent = createTaskWorkerAgent({ modelAlias: "w", store: new InMemoryAgentStore(), model: new MockLanguageModelV3({ doStream: async (o) => { wTools = (o.tools ?? []).flatMap((t) => t.type === "function" ? [t.name] : []); return mockStream(); } }) });
+      try {
+        const h = await wAgent.runtime.run({ agentId: "scheduled-responder", threadId: "w", messages: [{ id: "u", role: "user", parts: [{ type: "text", text: "go" }] }] });
+        assert.equal((await h.result).status, "completed");
+        assert.equal(wTools.includes("work_task_create"), false);
+      } finally { wAgent.dispose(); }
+    });
+
+    it("guards artifact display, context/continuation framing, and work summary bounds", async () => {
+      const root = await makeDir(); await mkdir(join(root, "notes"));
+      const content = "结论：先验证。\n"; await writeFile(join(root, "notes/plan.md"), content);
+      const digest = sha(content);
+      const wt: WorkTask = { id: "task", revision: 2, threadId: "thread", goal: "写文档", constraints: [], acceptance: [], kind: "work", status: "pending", effectReviewRequired: false, acceptanceOpen: false, runIds: ["old", "run"], delivery: { summary: "First draft", artifactRefs: ["plan.md"], unresolved: ["check source"], evidence: [] }, reconciliations: [{ id: "r1", runId: "old", actor: "human", observedOutcome: "partially_applied", decision: "continue", note: "half", confirmedAt: at }], createdAt: at, updatedAt: at };
+      const toolRec: ExecutionToolRecord = { toolCallId: "w", toolName: "write_file", status: "completed", requestedAt: at, startedAt: at, finishedAt: at, inputPreview: "{}", inputTruncated: true, resultPreview: null, resultTruncated: true, errorPreview: null, shell: null, fileInput: { path: "notes/plan.md", sha256: digest }, fileWrite: { path: "notes/plan.md", bytes: Buffer.byteLength(content), sha256: digest } };
+      const runRec: ExecutionRunRecord = { runId: "run", threadId: "thread", workTaskId: "task", phase: "primary", status: "completed", startedAt: at, finishedAt: at, resultTextPreview: "ok", resultTextTruncated: false, errorPreview: null, tools: [toolRec] };
+
+      assert.equal(workTaskDeliveryDraft(wt, { ...runRec, runId: "old" }).summary, "");
+      assert.deepEqual(workTaskFileReceipts(wt, { ...runRec, workTaskId: "other" }), []);
+      const preview = await readWorkTaskArtifact(root, wt, runRec, "notes/plan.md");
+      assert.equal(preview.ok && preview.value.matchesReceipt, true);
+      assert.equal((await readWorkTaskArtifact(root, wt, runRec, "../outside.txt")).ok, false);
+      await rm(join(root, "notes/plan.md")); await symlink(join(root, "outside.md"), join(root, "notes/plan.md"));
+      assert.equal((await readWorkTaskArtifact(root, wt, runRec, "notes/plan.md")).ok ? "" : (await readWorkTaskArtifact(root, wt, runRec, "notes/plan.md") as { error: { code: string } }).error.code, "SYMLINK_NOT_ALLOWED");
+
+      const ctxMsg = createWorkTaskContextMessage(wt, workTaskContinuation(wt, runRec));
+      const ctxText = ctxMsg?.parts[0]?.type === "text" ? ctxMsg.parts[0].text : "";
+      assert.match(ctxText, /grants no tool permission/);
+      assert.match(ctxText, /Human-reported observation only/);
+      assert.match(ctxText, /Never replay an old tool/);
+      assert.equal(createWorkTaskContextMessage({ ...wt, goal: "x".repeat(30 * 1024) }), undefined);
+
+      const s: WorkSummary = { version: WORK_SUMMARY_VERSION, coveredThrough: { messageId: "m3", messageIndex: 3, turn: 1 }, goal: "g", constraints: [], completed: [{ text: "d", evidenceMessageIds: ["m2"] }], unresolved: [], failures: [], unknowns: [], nextStep: null };
+      assert.equal(validateWorkSummary(s).ok, true);
+      assert.equal(validateWorkSummary({ ...s, coveredThrough: { messageId: "m2", messageIndex: 2, turn: 1 } }, s).ok, false);
+      assert.equal(validateWorkSummary({ ...s, constraints: ["x".repeat(512)] }, undefined, 128).ok, false);
+      const fromMsgs = createWorkSummaryFromMessages([
+        { id: "u0", role: "user", parts: [{ type: "text", text: "Keep docs/report.md" }] },
+        { id: "t0", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "shell_exec", toolCallId: "c1", state: "output-error", input: {}, errorText: "TOOL_OUTCOME_UNKNOWN: lost" }] },
+        ...Array.from({ length: 12 }, (_, i) => ({ id: `x${i}`, role: "user" as const, parts: [{ type: "text" as const, text: "A".repeat(2000) }] })),
+      ], Array.from({ length: 14 }, (_, i) => i));
+      assert.ok(fromMsgs);
+      assert.equal(workSummaryBytes(fromMsgs) <= WORK_SUMMARY_MAX_BYTES, true);
+      assert.equal(fromMsgs.unknowns.length, 1);
+      assert.deepEqual(lookupTranscript([], "turn:0"), { ok: false, error: "TURN_NOT_FOUND" });
+    });
+  });
+
+  describe("WorkTask recovery, step6c unknown cleanup, trust & workspace read policy", () => {
+    it("classifies recovery receipts, enforces human reconciliation rules, and survives real SIGKILL", { timeout: 30_000, skip: !["darwin", "linux"].includes(process.platform) }, async () => {
+      const root = await makeDir("serika-wt-rec-");
+      const store = createWorkTaskStore(createTaskStore(join(root, ".runloom/tasks.json")), { workspace: root });
+      const lease = await store.claimThread("t1");
+      await assert.rejects(createWorkTaskStore(createTaskStore(join(root, ".runloom/tasks.json")), { workspace: root }).claimThread("t1"), /already controlled/);
+      await lease.release();
+
+      const wt: WorkTask = { id: "t", revision: 2, threadId: "t1", goal: "g", constraints: [], acceptance: [{ ...humanCrit, status: "not_run", evidenceRefs: [], note: null }], kind: "work", status: "running", effectReviewRequired: false, acceptanceOpen: false, runIds: ["r1"], delivery: null, reconciliations: [], createdAt: at, updatedAt: at };
+      const rBase: ExecutionRunRecord = { runId: "r1", threadId: "t1", workTaskId: "t", phase: "primary", status: "interrupted", startedAt: at, finishedAt: at, resultTextPreview: null, resultTextTruncated: false, errorPreview: null, tools: [] };
+      assert.equal(classifyRecoveredWorkTask(wt, [null]), "needs_review");
+      assert.equal(classifyRecoveredWorkTask(wt, [{ ...rBase, tools: [{ toolCallId: "1", toolName: "write_file", status: "unknown", requestedAt: at, startedAt: at, finishedAt: null, inputPreview: "{}", inputTruncated: false, resultPreview: null, resultTruncated: false, errorPreview: null, shell: null }] }]), "needs_review");
+      assert.equal(classifyRecoveredWorkTask(wt, [{ ...rBase, status: "completed" }]), "paused");
+
+      const oldest = unwrap(await store.create({ threadId: "t1", goal: "old", acceptance: [humanCrit] }));
+      unwrap(await store.beginRun(oldest.id, { expectedRevision: 1, runId: "r-old" }));
+      const rec = await recoverRunningWorkTasks({ threadId: "t1", workTasks: store, executionRecords: { getRun: async (_t, id) => ({ ...rBase, runId: id, workTaskId: oldest.id }) } });
+      assert.equal(rec.length, 1); assert.equal(workTaskPhase(rec[0]!), "paused");
+
+      const u = unwrap(await store.create({ threadId: "t1", goal: "unk", acceptance: [humanCrit] }));
+      unwrap(await store.beginRun(u.id, { expectedRevision: 1, runId: "r-u" }));
+      const rev = unwrap(await store.markNeedsReview(u.id, 2));
+      assert.equal(errCode(await store.reconcile(u.id, { expectedRevision: rev.revision, observedOutcome: "still_unknown", decision: "continue", note: "n" })), "WORK_TASK_INVALID_INPUT");
+      assert.equal(unwrap(await store.reconcile(u.id, { expectedRevision: rev.revision, observedOutcome: "still_unknown", decision: "cancel", note: "c" })).status, "cancelled");
+
+      // Real SIGKILL for unrecorded-write & before-dispatch
+      for (const scenario of ["before-dispatch", "unrecorded-write"] as const) {
+        const dir = join(root, scenario);
+        await mkdir(join(dir, "workspace/notes"), { recursive: true });
+        await writeFile(join(dir, "config.json"), JSON.stringify({ version: 2, authorizedDirectories: [{ path: join(dir, "workspace"), access: "readwrite" }], modules: { "read-file": { enabled: true } } }));
+        const { NODE_TEST_CONTEXT: _n, ...env } = process.env;
+        const p1 = spawn(process.execPath, [fileURLToPath(import.meta.url), "--child", dir, scenario, "crash"], { env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
+        await new Promise<void>((res, rej) => { p1.on("message", (m) => { if (m && typeof m === "object" && "type" in m && m.type === "gate") res(); }); p1.once("error", rej); p1.once("close", (code) => rej(new Error(`early ${code}`))); });
+        p1.kill("SIGKILL"); await new Promise((res) => p1.once("close", res));
+        for (let i = 0; i < 60; i++) {
+          let wl; let el;
+          try {
+            wl = await createWorkTaskStore(createTaskStore(join(dir, "workspace/.runloom/tasks.json")), { workspace: join(dir, "workspace") }).claimThread(CRASH_THREAD);
+            el = await createExecutionRecordStore(join(dir, "transcripts")).claimThread(CRASH_THREAD);
+            break;
+          } catch (e) { if (i === 59) throw e; await new Promise((r) => setTimeout(r, 20)); }
+          finally { await el?.release(); await wl?.release(); }
+        }
+        const p2 = spawn(process.execPath, [fileURLToPath(import.meta.url), "--child", dir, scenario, "recover"], { env, stdio: ["ignore", "pipe", "pipe"] });
+        let logs = ""; p2.stderr?.on("data", (c) => { logs += String(c); });
+        const exitCode = await new Promise<number | null>((res) => p2.once("close", res));
+        assert.equal(exitCode, 0, logs);
+      }
+    });
+
+    it("step6c: unknown cleanup locks task across reopen, worker leaves foreground task alone, and small window fits", async (t) => {
+      const root = await makeDir("serika-6c-"); const ws = join(root, "project"); await mkdir(ws);
+      const target = join(ws, "note.txt");
+      let calls = 0;
+      const model = new MockLanguageModelV3({ doStream: async () => mockStream(++calls === 1 ? { id: "w1", name: "write_file", input: { path: "note.txt", content: "p" } } : undefined) });
+      const origOpen = fs.promises.open; const origUnlink = fs.promises.unlink;
+      t.mock.method(fs.promises, "open", async (...args: Parameters<typeof origOpen>) => {
+        const h = await origOpen(...args);
+        if (args[0] === target) {
+          const w = h.writeFile.bind(h);
+          t.mock.method(h, "writeFile", async () => { await w("p"); throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" }); });
+        }
+        return h;
+      });
+      t.mock.method(fs.promises, "unlink", async (...args: Parameters<typeof origUnlink>) => {
+        if (args[0] === target) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+        return origUnlink(...args);
+      });
+      syncBuiltinESMExports();
+      const budget: ContextBudgetConfig = { enabled: true, contextWindowTokens: 32_768, maxOutputTokens: 4_096, safetyMarginTokens: 2_048, keepRecentTokens: 8_192, summaryMaxOutputTokens: 2_048 };
+      const cfg = join(root, "config.json");
+      await writeFile(cfg, JSON.stringify({ version: 2, projectDirectory: ws, authorizedDirectories: [{ path: ws, access: "readwrite" }], modules: { task: { enabled: true }, "read-file": { enabled: true }, shell: { enabled: true }, memory: { enabled: false } }, contextCompaction: budget, modelContextWindows: [{ provider: "mock-provider", modelId: "mock-model-id", contextWindowTokens: budget.contextWindowTokens }] }));
+      const app = await createRuntimeApp({ directory: join(root, "t"), assistant: { dataDirectory: join(root, "data"), threadId: "th", configPath: cfg }, cwd: root, env: {}, modelAlias: "mock", model, output: new PassThrough(), project: { id: "p", directory: ws, name: "p", kind: "folder" } });
+      const c = createAssistantController(app);
+      try {
+        c.subscribe((e) => { if (e.type === "approval" && e.approval.preview.trim()) c.confirm({ approvalId: e.approval.approvalId, decision: "allow" }); });
+        const created = unwrap(await c.workTasks.create({ goal: "write", acceptance: [humanCrit] }));
+        const done = waitIdle(c); assert.ok((await c.workTasks.run({ id: created.id, expectedRevision: created.revision })).ok); await done;
+        const review = unwrap(await c.workTasks.get(created.id));
+        assert.equal(workTaskPhase(review), "needs_review");
+        assert.equal((await c.workTasks.run({ id: review.id, expectedRevision: review.revision })).ok, false);
+        assert.equal((await app.executionRecords.getRun("th", review.runIds[0]!))?.tools[0]?.status, "unknown");
+      } finally { t.mock.restoreAll(); syncBuiltinESMExports(); await c.shutdown(); }
+
+      // Worker leaves foreground running work task alone
+      const wRoot = await makeDir(); const tasks = createTaskStore(join(wRoot, "tasks.json"));
+      const wStore = createWorkTaskStore(tasks, { workspace: wRoot });
+      const fg = unwrap(await wStore.create({ threadId: "fg", goal: "g", acceptance: [humanCrit] }));
+      unwrap(await wStore.beginRun(fg.id, { expectedRevision: 1, runId: "fg-run" }));
+      const fgLease = await wStore.claimThread("fg");
+      const stop = new AbortController(); stop.abort();
+      await runTaskWorker({ store: tasks, signal: stop.signal, runtime: { run: () => { throw new Error("no run"); } } });
+      assert.equal(unwrap(await wStore.get(fg.id)).status, "running");
+      await assert.rejects(wStore.claimThread("fg"), WorkTaskStoreError);
+      await fgLease.release();
+    });
+
+    it("enforces task trust scoping/expiry and workspace task read symlink/identity policy", async () => {
+      assert.equal(userWaitLabel({ herdr: true, toolName: "terminal_exec" }), "在等你：选 Pi 目标");
+      assert.equal(browserUserWaitLabel({ toolName: "write_file" }), "在等你：批 写入文件");
+      let now = 0;
+      const trust = createTaskTrust(() => now);
+      const key = trust.noteRunStart({ threadId: "thread" });
+      const facts = new Map<string, ToolPermissionFacts>([["write_file", { scope: { kind: "directoryPath", argument: "path" }, defaults: { remember: "never" } }], ["terminal_exec", { defaults: { remember: "never" } }]]);
+      const gate = createToolConfirmation(new PassThrough(), { directory: "/work", prompt: () => "p", toolPermissions: facts, taskTrust: { trust, directoryRoots: ["/work"], isHostShell: (n) => n === "terminal_exec" } });
+      const p1 = gate.beforeToolExecute({ toolName: "write_file", toolCallId: "1", input: { path: "a.txt" }, definition: { id: "c" }, signal: new AbortController().signal } as never);
+      gate.resolveApproval({ approvalId: gate.getPending()!.approvalId, decision: "allow" });
+      assert.deepEqual(await p1, { allow: true });
+      assert.deepEqual(await gate.beforeToolExecute({ toolName: "write_file", toolCallId: "2", input: { path: "b.txt" }, definition: { id: "c" }, signal: new AbortController().signal } as never), { allow: true });
+      assert.equal(fileAllowlistRoot(["/work"], { path: "a.txt" }, "/work", { kind: "directoryPath", argument: "path" }), "/work");
+      assert.equal(hostShellCwd({ cwd: "~/Desktop" }, "/work", "/home/u"), "/home/u/Desktop");
+      trust.noteRunEnd(key); now = TASK_TRUST_IDLE_MS + 1;
+      trust.grantHostShell(trust.noteRunStart({ threadId: "thread", workTaskId: "task" }), "terminal_exec", "/work");
+      assert.equal(trust.allowsHostShell(trust.key({ threadId: "thread" }), "terminal_exec", "/work"), false);
+
+      const policy = createDirectoryTaskReadApproval("/trusted/ws", "personal");
+      const host = createModuleHost([policy.captureBuiltinModule(createTaskModule(createTaskStore("/trusted/ws/.runloom/tasks.json")))], { notify() {} });
+      try {
+        const listTool = host.tools.find((r) => r.metadata.name === "task_list")!;
+        assert.equal(policy.allows({ agentId: "personal", directory: "/trusted/ws", toolName: "task_list", registeredTool: listTool }), true);
+        assert.equal(policy.allows({ agentId: "personal", directory: "/trusted/ws", toolName: "task_list", registeredTool: { ...listTool } }), false);
+        assert.equal(policy.allows({ agentId: "personal", directory: "/other", toolName: "task_list", registeredTool: listTool }), false);
+        assert.equal(policy.allows({ agentId: "personal", directory: "/trusted/ws", toolName: "task_list", registeredTool: { metadata: { ...listTool.metadata, risk: "read" }, tool: tool({ inputSchema: z.object({}), execute: async () => "fake" }) } }), false);
+      } finally { host.dispose(); }
+
+      // Symlinked .runloom cannot expose foreign workspace tasks
+      const root = await makeDir(); const ws = join(root, "ws"); const foreign = join(root, "foreign");
+      await mkdir(ws); await mkdir(foreign);
+      await createTaskStore(join(ws, ".runloom/tasks.json")).create({ prompt: "own", runAt: new Date(Date.now() + 60_000).toISOString() });
+      await createTaskStore(join(foreign, ".runloom/tasks.json")).create({ prompt: "SECRET", runAt: new Date(Date.now() + 60_000).toISOString() });
+      const cfg = join(root, "config.json");
+      await writeFile(cfg, JSON.stringify({ version: 2, authorizedDirectories: [{ path: ws, access: "readwrite" }], modules: { task: { enabled: true } } }));
+      let step = 0; let seen = "";
+      const model = new MockLanguageModelV3({ doStream: async (o) => { if (step++ === 0) return mockStream({ id: "q", name: "task_list", input: {} }); seen = JSON.stringify(o.prompt); return mockStream(); } });
+      const app = await createRuntimeApp({ directory: join(root, "t"), assistant: { dataDirectory: join(ws, ".runloom"), threadId: "r", configPath: cfg }, modelAlias: "s", model, output: new PassThrough(), env: {}, cwd: root, allowDirectoryTaskReads: true });
+      try {
+        await rename(join(ws, ".runloom"), join(ws, ".runloom-orig"));
+        await symlink(join(foreign, ".runloom"), join(ws, ".runloom"), "dir");
+        const h = await app.runtime.run({ agentId: app.agentId, threadId: app.threadId, messages: [{ id: "u", role: "user", parts: [{ type: "text", text: "list" }] }] });
+        const r = await h.result;
+        assert.equal(r.status, "failed");
+        assert.doesNotMatch(seen, /SECRET/);
+      } finally { app.dispose(); }
+    });
+  });
 }
-
-describe("WorkTaskStore", () => {
-  it("a failed beginRun file sync blocks further execution admission until reopening", async (t) => {
-    const root = await workspace();
-    const store = createWorkTaskStore(createTaskStore(join(dirname(join(root, ".runloom/work-tasks.json")), "tasks.json")), { workspace: root, });
-    const created = await store.create(input()); assert(created.ok);
-    const file = join(root, ".runloom/tasks.json"), before = await readFile(file);
-    const probe = await open(file, "r"), prototype = Object.getPrototypeOf(probe); await probe.close();
-    const injected = t.mock.method(prototype, "sync", async () => { throw new Error("begin sync fault"); });
-    assert.equal(code(await store.beginRun(created.value.id, { expectedRevision: 1, runId: "blocked" })), "WORK_TASK_WRITE_FAILED");
-    injected.mock.restore();
-    assert.equal(code(await store.beginRun(created.value.id, { expectedRevision: 1, runId: "still-blocked" })), "WORK_TASK_WRITE_FAILED");
-    assert.deepEqual(await readFile(file), before);
-    const saved = await createWorkTaskStore(createTaskStore(join(dirname(join(root, ".runloom/work-tasks.json")), "tasks.json")), { workspace: root, }).get(created.value.id); assert(saved.ok);
-    assert.equal(workTaskPhase(saved.value), "ready"); assert.deepEqual(saved.value.runIds, []);
-  });
-
-  it("returns delivery for changes once under CAS, preserves the last delivery but invalidates acceptance", async () => {
-    const directory = await workspace();
-    const store = createWorkTaskStore(createTaskStore(join(dirname(join(directory, ".runloom/work-tasks.json")), "tasks.json")), { workspace: directory,  generateId: () => "rework"  });
-    assert.ok((await store.create(input())).ok);
-    assert.equal(code(await store.requestChanges("rework", 1)), "WORK_TASK_INVALID_STATE");
-    assert.ok((await store.beginRun("rework", { expectedRevision: 1, runId: "first" })).ok);
-    assert.equal(code(await store.requestChanges("rework", 2)), "WORK_TASK_INVALID_STATE");
-    assert.ok((await store.pause("rework", 2)).ok);
-    assert.ok((await store.submitDelivery("rework", { expectedRevision: 3, delivery: { summary: "First draft", artifactRefs: [], evidence: [], unresolved: ["revise"] } })).ok);
-    const accepted = await store.recordAcceptance("rework", { expectedRevision: 4, criterionId: "quality", actor: "human", status: "passed", note: "old approval", evidence: [{ id: "old", kind: "human", criterionId: "quality", acceptedAt: new Date().toISOString() }] });
-    assert.ok(accepted.ok); if (!accepted.ok) return;
-    const results = await Promise.all([store.requestChanges("rework", accepted.value.revision), store.requestChanges("rework", accepted.value.revision)]);
-    assert.equal(results.filter(result => result.ok).length, 1);
-    assert.equal(results.filter(result => code(result) === "WORK_TASK_REVISION_CONFLICT").length, 1);
-    const paused = await createWorkTaskStore(createTaskStore(join(dirname(join(directory, ".runloom/work-tasks.json")), "tasks.json")), { workspace: directory, }).get("rework");
-    assert.ok(paused.ok); if (!paused.ok) return;
-    assert.equal(workTaskPhase(paused.value), "paused");
-    assert.deepEqual(paused.value.delivery, accepted.value.delivery);
-    assert.deepEqual(paused.value.runIds, ["first"]);
-    assert.ok(paused.value.acceptance.every(item => item.status === "not_run" && item.evidenceRefs.length === 0 && item.note === null));
-    assert.equal(code(await store.recordAcceptance("rework", { expectedRevision: paused.value.revision, criterionId: "quality", actor: "human", status: "failed" })), "WORK_TASK_INVALID_STATE");
-    assert.ok((await store.beginRun("rework", { expectedRevision: paused.value.revision, runId: "second" })).ok);
-    const running = await store.get("rework");
-    assert.ok(running.ok); if (!running.ok) return;
-    assert.equal(code(await store.recordAcceptance("rework", { expectedRevision: running.value.revision, criterionId: "quality", actor: "human", status: "failed" })), "WORK_TASK_INVALID_STATE");
-    assert.ok((await store.markNeedsReview("rework", running.value.revision)).ok);
-    assert.equal(code(await store.requestChanges("rework", running.value.revision + 1)), "WORK_TASK_INVALID_STATE");
-  });
-
-  it("does not reopen a completed or cancelled task for changes", async () => {
-    const store = createWorkTaskStore(createTaskStore(join(dirname(join(await workspace(), ".runloom/work-tasks.json")), "tasks.json")), { workspace: await workspace(), });
-    const created = await store.create({ ...input(), acceptance: [input().acceptance[1]!] });
-    assert.ok(created.ok); if (!created.ok) return;
-    const id = created.value.id;
-    assert.ok((await store.beginRun(id, { expectedRevision: 1, runId: "run" })).ok);
-    assert.ok((await store.pause(id, 2)).ok);
-    assert.ok((await store.submitDelivery(id, { expectedRevision: 3, delivery: { summary: "done", artifactRefs: [], evidence: [], unresolved: [] } })).ok);
-    const completed = await store.recordAcceptance(id, { expectedRevision: 4, criterionId: "quality", actor: "human", status: "passed", evidence: [{ id: "proof", kind: "human", criterionId: "quality", acceptedAt: new Date().toISOString() }] });
-    assert.ok(completed.ok); if (!completed.ok) return;
-    assert.equal(code(await store.requestChanges(id, completed.value.revision)), "WORK_TASK_INVALID_STATE");
-    const other = await store.create(input());
-    assert.ok(other.ok); if (!other.ok) return;
-    assert.ok((await store.cancel(other.value.id, 1)).ok);
-    assert.equal(code(await store.requestChanges(other.value.id, 2)), "WORK_TASK_INVALID_STATE");
-  });
-
-  it("persists a task lifecycle and completes only after delivery and required evidence", async () => {
-    const directory = await workspace();
-    let tick = 0;
-    const store = createWorkTaskStore(createTaskStore(join(dirname(join(directory, ".runloom/work-tasks.json")), "tasks.json")), { workspace: directory,  ...({
-      generateId: () => "task-1",
-      now: () => new Date(`2026-09-30T00:00:0${tick++}.000Z`),
-      executionRecords: {
-        getRun: async () => ({
-          runId: "run-1", threadId: "thread-1", workTaskId: "task-1", phase: "primary",
-          status: "completed", startedAt: "2026-09-30T00:00:00.000Z",
-          finishedAt: "2026-09-30T00:00:01.000Z", resultTextPreview: "", resultTextTruncated: false,
-          errorPreview: null, tools: [{
-            toolCallId: "write-1", toolName: "write_file", status: "completed",
-            requestedAt: "2026-09-30T00:00:00.000Z", startedAt: "2026-09-30T00:00:00.000Z",
-            finishedAt: "2026-09-30T00:00:01.000Z", inputPreview: JSON.stringify({ path: "report.md" }),
-            inputTruncated: false, resultPreview: JSON.stringify({ ok: true, path: "report.md" }),
-            resultTruncated: false, errorPreview: null, shell: null}]})}}) });
-    await writeFile(join(directory, "report.md"), "report\n");
-    const created = await store.create(input());
-    assert.equal(created.ok, true);
-    if (!created.ok) return;
-    assert.equal(workTaskPhase(created.value), "ready");
-
-    const running = await store.beginRun("task-1", { expectedRevision: 1, runId: "run-1" });
-    assert.equal(running.ok && running.value.status, "running");
-    assert.equal(code(await store.cancel("task-1", 2)), "WORK_TASK_INVALID_STATE");
-
-    const paused = await store.pause("task-1", 2);
-    assert.equal(paused.ok && workTaskPhase(paused.value), "paused");
-    const delivered = await store.submitDelivery("task-1", {
-      expectedRevision: 3,
-      delivery: { summary: "Report ready", artifactRefs: ["report.md"], evidence: [], unresolved: [] },
-    });
-    assert.equal(delivered.ok && workTaskPhase(delivered.value), "awaiting_acceptance");
-
-    const artifact = await store.recordAcceptance("task-1", {
-      expectedRevision: 4, criterionId: "artifact", actor: "automatic", status: "passed",
-      evidence: [{ id: "e-artifact", kind: "artifact", runId: "run-1", toolCallId: "write-1", path: "report.md", sha256: "331d26d6d8f862e46ba900811be8a7a1e4dbaa229b14c99becfd5e5151490d95", verifiedAt: "2026-09-30T00:00:10.000Z" }],
-    });
-    assert.equal(artifact.ok && workTaskPhase(artifact.value), "awaiting_acceptance");
-    const completed = await store.recordAcceptance("task-1", {
-      expectedRevision: 5, criterionId: "quality", actor: "human", status: "passed",
-      evidence: [{ id: "e-human", kind: "human", criterionId: "quality", acceptedAt: "2026-09-30T00:00:11.000Z" }],
-    });
-    assert.equal(completed.ok && completed.value.status, "completed");
-    if (!completed.ok) return;
-    assert.deepEqual(completed.value.acceptance.map((criterion) => criterion.evidenceRefs), [["e-artifact"], ["e-human"]]);
-    assert.equal(completed.value.delivery?.evidence.length, 2);
-
-    // A replacement delivery is not allowed to inherit already-passed evidence.
-    assert.equal(code(await store.submitDelivery("task-1", {
-      expectedRevision: completed.value.revision,
-      delivery: { summary: "replacement", artifactRefs: ["report.md"], evidence: [], unresolved: [] },
-    })), "WORK_TASK_INVALID_STATE");
-
-    const reopened = createWorkTaskStore(createTaskStore(join(dirname(join(directory, ".runloom/work-tasks.json")), "tasks.json")), { workspace: directory, });
-    assert.deepEqual(await reopened.get("task-1"), { ok: true, value: completed.value });
-    assert.equal((await readFile(join(directory, ".runloom", "tasks.json"), "utf8")).endsWith("\n"), true);
-  });
-
-  it("enforces revision, state, verification, evidence, and Run ownership contracts", async () => {
-    const directory = await workspace();
-    let nextId = 0;
-    const store = createWorkTaskStore(createTaskStore(join(dirname(join(directory, ".runloom/work-tasks.json")), "tasks.json")), { workspace: directory,  ...({ generateId: () => `task-${++nextId}` }) });
-    assert.equal(code(await store.create({ ...input(), acceptance: [{ ...input().acceptance[0]!, required: false }] })), "WORK_TASK_INVALID_INPUT");
-    assert.equal(code(await store.create({ ...input(), acceptance: [{ ...input().acceptance[0]!, method: "human", verification: { kind: "artifact_exists", path: "x" } }] })), "WORK_TASK_INVALID_INPUT");
-
-    const first = await store.create(input());
-    const second = await store.create({ ...input(), threadId: "thread-2" });
-    assert.equal(first.ok && second.ok, true);
-    if (!first.ok || !second.ok) return;
-    assert.equal(code(await store.beginRun(first.value.id, { expectedRevision: 99, runId: "shared" })), "WORK_TASK_REVISION_CONFLICT");
-    assert.equal((await store.beginRun(first.value.id, { expectedRevision: 1, runId: "shared" })).ok, true);
-    assert.equal(code(await store.beginRun(second.value.id, { expectedRevision: 1, runId: "shared" })), "WORK_TASK_INVALID_INPUT");
-    assert.equal(code(await store.recordAcceptance(second.value.id, { expectedRevision: 1, criterionId: "artifact", actor: "automatic", status: "passed", evidence: [] })), "WORK_TASK_INVALID_STATE");
-
-    const secondRunning = await store.beginRun(second.value.id, { expectedRevision: 1, runId: "run-2" });
-    assert.equal(secondRunning.ok, true);
-    const needsReview = await store.markNeedsReview(second.value.id, 2);
-    assert.equal(needsReview.ok, true);
-    assert.equal(code(await store.submitDelivery(second.value.id, {
-      expectedRevision: 3,
-      delivery: { summary: "must reconcile first", artifactRefs: [], evidence: [], unresolved: [] },
-    })), "WORK_TASK_INVALID_STATE");
-    const third = await store.create({ ...input(), threadId: "thread-3" });
-    assert.equal(third.ok, true);
-    if (!third.ok) return;
-    assert.equal((await store.beginRun(third.value.id, { expectedRevision: 1, runId: "run-3" })).ok, true);
-    const secondPaused = await store.pause(third.value.id, 2);
-    assert.equal(secondPaused.ok, true);
-    const delivery = await store.submitDelivery(third.value.id, { expectedRevision: 3, delivery: { summary: "ready", artifactRefs: [], evidence: [], unresolved: ["quality"] } });
-    assert.equal(delivery.ok, true);
-    assert.equal(code(await store.recordAcceptance(third.value.id, {
-      expectedRevision: 4, criterionId: "artifact", actor: "automatic", status: "passed",
-      evidence: [{ id: "wrong", kind: "human", criterionId: "artifact", acceptedAt: "2026-09-30T00:00:00.000Z" }],
-    })), "WORK_TASK_INVALID_INPUT");
-    const unchanged = await store.get(third.value.id);
-    assert.equal(unchanged.ok && unchanged.value.revision, 4);
-  });
-
-  it("fails closed for malformed and symlinked storage without replacing it", async () => {
-    const malformedRoot = await workspace();
-    await mkdir(join(malformedRoot, ".runloom"));
-    const malformedFile = join(malformedRoot, ".runloom", "tasks.json");
-    await writeFile(malformedFile, "not-json");
-    const malformed = createWorkTaskStore(createTaskStore(join(dirname(join(malformedRoot, ".runloom/work-tasks.json")), "tasks.json")), { workspace: malformedRoot, });
-    assert.equal(code(await malformed.list()), "WORK_TASK_FILE_INVALID");
-    assert.equal(code(await malformed.create(input())), "WORK_TASK_FILE_INVALID");
-    assert.equal(await readFile(malformedFile, "utf8"), "not-json");
-
-    const symlinkRoot = await workspace();
-    const target = await workspace();
-    await mkdir(join(target, ".runloom"));
-    await symlink(join(target, ".runloom"), join(symlinkRoot, ".runloom"));
-    const symlinked = createWorkTaskStore(createTaskStore(join(dirname(join(symlinkRoot, ".runloom/work-tasks.json")), "tasks.json")), { workspace: symlinkRoot, });
-    assert.equal(code(await symlinked.list()), "WORK_TASK_FILE_INVALID");
-    assert.equal(code(await symlinked.create(input())), "WORK_TASK_WRITE_FAILED");
-  });
-
-  it("rejects aggregate limits before writing and clears prior acceptance on replacement delivery", async () => {
-    const directory = await workspace();
-    let nextId = 0;
-    const store = createWorkTaskStore(createTaskStore(join(dirname(join(directory, ".runloom/work-tasks.json")), "tasks.json")), { workspace: directory,  ...({ generateId: () => `bounded-${++nextId}` }) });
-    const oversized = await store.create({
-      threadId: "thread-1", goal: "bounded",
-      constraints: Array.from({ length: 24 }, () => "x".repeat(1_024)),
-      acceptance: Array.from({ length: 24 }, (_, index) => ({
-        id: `criterion-${index}`, description: "y".repeat(1_024), method: "human" as const,
-        verification: { kind: "human" as const }, required: index === 0,
-      })),
-    });
-    assert.equal(code(oversized), "WORK_TASK_LIMIT_EXCEEDED");
-    assert.deepEqual(await store.list(), { ok: true, value: [] });
-
-    const created = await store.create({
-      threadId: "thread-1", goal: "replace delivery",
-      acceptance: [
-        { id: "first", description: "First review", method: "human", verification: { kind: "human" }, required: true },
-        { id: "second", description: "Second review", method: "human", verification: { kind: "human" }, required: true },
-      ],
-    });
-    assert.equal(created.ok, true);
-    if (!created.ok) return;
-    assert.equal((await store.beginRun(created.value.id, { expectedRevision: 1, runId: "replace-run" })).ok, true);
-    assert.equal((await store.pause(created.value.id, 2)).ok, true);
-    assert.equal((await store.submitDelivery(created.value.id, {
-      expectedRevision: 3,
-      delivery: { summary: "first delivery", artifactRefs: [], evidence: [], unresolved: [] },
-    })).ok, true);
-    const accepted = await store.recordAcceptance(created.value.id, {
-      expectedRevision: 4, criterionId: "first", actor: "human", status: "passed",
-      evidence: [{ id: "first-proof", kind: "human", criterionId: "first", acceptedAt: "2026-09-30T00:00:00.000Z" }],
-    });
-    assert.equal(accepted.ok && workTaskPhase(accepted.value), "awaiting_acceptance");
-    const replaced = await store.submitDelivery(created.value.id, {
-      expectedRevision: 5,
-      delivery: { summary: "replacement", artifactRefs: [], evidence: [], unresolved: ["review again"] },
-    });
-    assert.equal(replaced.ok, true);
-    if (!replaced.ok) return;
-    assert.deepEqual(replaced.value.acceptance.map((criterion) => ({
-      status: criterion.status, refs: criterion.evidenceRefs, note: criterion.note,
-    })), [
-      { status: "not_run", refs: [], note: null },
-      { status: "not_run", refs: [], note: null },
-    ]);
-    assert.deepEqual(replaced.value.delivery?.evidence, []);
-  });
-
-  it("rejects caller-supplied evidence instead of trusting an unverified delivery snapshot", async () => {
-    const directory = await workspace();
-    let nextId = 0;
-    const store = createWorkTaskStore(createTaskStore(join(dirname(join(directory, ".runloom/work-tasks.json")), "tasks.json")), { workspace: directory,  ...({
-      generateId: () => `evidence-${++nextId}`,
-      executionRecords: { getRun: async (_threadId, runId) => ({
-        runId, threadId: "thread-1", workTaskId: "evidence-2", phase: "primary", status: "completed",
-        startedAt: "2026-09-30T00:00:00.000Z", finishedAt: "2026-09-30T00:00:01.000Z",
-        resultTextPreview: "", resultTextTruncated: false, errorPreview: null, tools: []}) }}) });
-    const created = await store.create({
-      threadId: "thread-1", goal: "bounded evidence",
-      acceptance: [{ id: "review", description: "Review", method: "human", verification: { kind: "human" }, required: true }],
-    });
-    assert.equal(created.ok, true);
-    if (!created.ok) return;
-    assert.equal((await store.beginRun(created.value.id, { expectedRevision: 1, runId: "evidence-run" })).ok, true);
-    assert.equal((await store.pause(created.value.id, 2)).ok, true);
-    const untrusted = await store.submitDelivery(created.value.id, {
-      expectedRevision: 3,
-      delivery: { summary: "ready", artifactRefs: [], evidence: [{
-        id: "fabricated", kind: "human", criterionId: "review",
-        acceptedAt: "2026-09-30T00:00:00.000Z",
-      }], unresolved: [] },
-    });
-    assert.equal(code(untrusted), "WORK_TASK_INVALID_INPUT");
-    const reopened = await createWorkTaskStore(createTaskStore(join(dirname(join(directory, ".runloom/work-tasks.json")), "tasks.json")), { workspace: directory, }).get(created.value.id);
-    assert.equal(reopened.ok && reopened.value.revision, 3);
-    assert.equal(reopened.ok && reopened.value.delivery, null);
-
-    const automatic = await store.create({
-      threadId: "thread-1", goal: "verify receipt",
-      acceptance: [{ id: "shell", description: "Check passes", method: "automatic",
-        verification: { kind: "shell_exit_zero", command: "pnpm test", cwd: "." }, required: true }],
-    });
-    assert.equal(automatic.ok, true);
-    if (!automatic.ok) return;
-    assert.equal((await store.beginRun(automatic.value.id, { expectedRevision: 1, runId: "receipt-run" })).ok, true);
-    assert.equal((await store.pause(automatic.value.id, 2)).ok, true);
-    assert.equal((await store.submitDelivery(automatic.value.id, {
-      expectedRevision: 3,
-      delivery: { summary: "ready", artifactRefs: [], evidence: [], unresolved: [] },
-    })).ok, true);
-    const fabricated = await store.recordAcceptance(automatic.value.id, {
-      expectedRevision: 4, criterionId: "shell", actor: "automatic", status: "passed",
-      evidence: [{ id: "claimed-real", kind: "tool", runId: "receipt-run", toolCallId: "claimed-real",
-        toolName: "shell_exec", command: "pnpm test", cwd: ".",
-        verifiedAt: "2026-09-30T00:00:02.000Z", outcome: "succeeded" },
-      { id: "fake-tool", kind: "tool", runId: "receipt-run", toolCallId: "does-not-exist",
-        toolName: "shell_exec", command: "pnpm test", cwd: ".",
-        verifiedAt: "2026-09-30T00:00:02.000Z", outcome: "succeeded" }],
-    });
-    assert.equal(code(fabricated), "WORK_TASK_INVALID_INPUT");
-    const unchangedAutomatic = await store.get(automatic.value.id);
-    assert.equal(unchangedAutomatic.ok && unchangedAutomatic.value.revision, 4);
-    assert.deepEqual(unchangedAutomatic.ok && unchangedAutomatic.value.delivery?.evidence, []);
-  });
-
-  it("reads version-one tasks written before reconciliation history existed", async () => {
-    const directory = await workspace();
-    const store = createWorkTaskStore(createTaskStore(join(dirname(join(directory, ".runloom/work-tasks.json")), "tasks.json")), { workspace: directory,  generateId: () => "legacy-task"  });
-    const created = await store.create(input());
-    assert.equal(created.ok, true);
-    const file = join(directory, ".runloom", "tasks.json");
-    const document = JSON.parse(await readFile(file, "utf8")) as { tasks: Array<Record<string, unknown>> };
-    delete document.tasks[0]?.reconciliations;
-    await writeFile(file, `${JSON.stringify(document)}\n`);
-    const reopened = await createWorkTaskStore(createTaskStore(join(dirname(join(directory, ".runloom/work-tasks.json")), "tasks.json")), { workspace: directory, }).get("legacy-task");
-    assert.equal(reopened.ok, true);
-    assert.deepEqual(reopened.ok ? reopened.value.reconciliations : undefined, []);
-  });
-});

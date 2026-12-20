@@ -2,10 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { streamText } from "ai";
 import { AgentError } from "@serika/core";
-import {
-  createConfiguredModel,
-  type ModelConnectionConfig,
-} from "./create-configured-model.js";
+import { createConfiguredModel, type ModelConnectionConfig } from "./create-configured-model.js";
 
 const baseConfig = {
   adapter: "openai-compatible" as const,
@@ -13,128 +10,65 @@ const baseConfig = {
   modelId: " demo-model ",
 };
 
-function assertInvalid(config: unknown): void {
-  assert.throws(
-    () => createConfiguredModel(config as ModelConnectionConfig),
-    (error: unknown) =>
-      error instanceof AgentError &&
-      error.data.code === "INVALID_REQUEST" &&
-      error.data.phase === "runtime",
-  );
-}
-
 function sseResponse(): Response {
-  const body = [
-    `data: ${JSON.stringify({
-      id: "chatcmpl-test",
-      created: 0,
-      model: "demo-model",
-      choices: [
-        {
-          delta: { role: "assistant", content: "hello" },
-          finish_reason: null,
-        },
-      ],
-    })}`,
-    `data: ${JSON.stringify({
-      id: "chatcmpl-test",
-      choices: [
-        { delta: { content: " world" }, finish_reason: null },
-      ],
-    })}`,
-    `data: ${JSON.stringify({
-      id: "chatcmpl-test",
-      choices: [{ delta: {}, finish_reason: "stop" }],
-      usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
-    })}`,
-    "data: [DONE]",
-    "",
-  ].join("\n\n");
-
-  return new Response(body, {
-    status: 200,
-    headers: { "content-type": "text/event-stream" },
-  });
+  const chunks = [
+    { id: "chatcmpl-test", created: 0, model: "demo-model", choices: [{ delta: { role: "assistant", content: "hello" }, finish_reason: null }] },
+    { id: "chatcmpl-test", choices: [{ delta: { content: " world" }, finish_reason: null }] },
+    { id: "chatcmpl-test", choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } },
+  ];
+  const body = [...chunks.map((c) => `data: ${JSON.stringify(c)}`), "data: [DONE]", ""].join("\n\n");
+  return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 }
 
 describe("createConfiguredModel", () => {
-  it("rejects invalid connection configuration with INVALID_REQUEST", () => {
-    assertInvalid({ ...baseConfig, adapter: "anthropic" });
-    assertInvalid({ ...baseConfig, adapter: 42 });
-    assertInvalid({ ...baseConfig, baseURL: "   " });
-    assertInvalid({ ...baseConfig, baseURL: "ftp://example.test/v1" });
-    assertInvalid({ ...baseConfig, baseURL: "not a URL" });
-    assertInvalid({ ...baseConfig, modelId: "   " });
-    assertInvalid({ ...baseConfig, modelId: 42 });
-    assertInvalid({ ...baseConfig, apiKey: 42 });
-  });
-
-  it("does not call the injected fetch while constructing a model", () => {
+  it("validates connection config without probing remote fetch at construction time", () => {
+    for (const bad of [
+      null,
+      { ...baseConfig, adapter: "anthropic" },
+      { ...baseConfig, adapter: 42 },
+      { ...baseConfig, baseURL: "   " },
+      { ...baseConfig, baseURL: "ftp://example.test/v1" },
+      { ...baseConfig, baseURL: "not a URL" },
+      { ...baseConfig, modelId: "   " },
+      { ...baseConfig, modelId: 42 },
+      { ...baseConfig, apiKey: 42 },
+    ]) {
+      assert.throws(
+        () => createConfiguredModel(bad as ModelConnectionConfig),
+        (e: unknown) => e instanceof AgentError && e.data.code === "INVALID_REQUEST" && e.data.phase === "runtime",
+      );
+    }
     let fetchCalls = 0;
-    const fetchImpl: typeof fetch = async () => {
-      fetchCalls += 1;
-      return sseResponse();
-    };
-
-    createConfiguredModel(baseConfig, { fetch: fetchImpl });
-
+    createConfiguredModel(baseConfig, { fetch: async () => { fetchCalls++; return sseResponse(); } });
     assert.equal(fetchCalls, 0);
   });
 
-  it("sends an OpenAI-compatible streaming request and parses text and usage", async () => {
-    let requestUrl: string | undefined;
-    let requestInit: RequestInit | undefined;
-    const fetchImpl: typeof fetch = async (input, init) => {
-      requestUrl = String(input);
-      requestInit = init;
-      return sseResponse();
-    };
-
+  it("streams OpenAI-compatible requests with usage and handles optional/blank API keys", async () => {
+    let url: string | undefined;
+    let init: RequestInit | undefined;
     const model = createConfiguredModel(
       { ...baseConfig, apiKey: " secret-key " },
-      { fetch: fetchImpl },
+      { fetch: async (u, i) => { url = String(u); init = i; return sseResponse(); } },
     );
-    const result = streamText({
-      model,
-      prompt: "hello",
-      maxRetries: 0,
-    });
-
+    const result = streamText({ model, prompt: "hello", maxRetries: 0 });
     assert.equal(await result.text, "hello world");
-    const parsedUsage = await result.usage;
-    assert.equal(parsedUsage.inputTokens, 3);
-    assert.equal(parsedUsage.outputTokens, 2);
-    assert.equal(parsedUsage.totalTokens, 5);
-
-    assert.equal(requestUrl, "https://example.test/v1/chat/completions");
-    assert.ok(requestInit);
-    const body = JSON.parse(String(requestInit.body)) as Record<string, unknown>;
+    const usage = await result.usage;
+    assert.deepEqual(
+      { in: usage.inputTokens, out: usage.outputTokens, total: usage.totalTokens },
+      { in: 3, out: 2, total: 5 },
+    );
+    assert.equal(url, "https://example.test/v1/chat/completions");
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
     assert.equal(body.model, "demo-model");
     assert.equal(body.stream, true);
     assert.deepEqual(body.stream_options, { include_usage: true });
-    assert.equal(
-      new Headers(requestInit.headers).get("authorization"),
-      "Bearer secret-key",
-    );
-  });
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer secret-key");
 
-  it("omits authorization when the API key is absent or blank", async () => {
-    for (const config of [
-      baseConfig,
-      { ...baseConfig, apiKey: "   " },
-    ]) {
-      let requestInit: RequestInit | undefined;
-      const model = createConfiguredModel(config, {
-        fetch: async (_input, init) => {
-          requestInit = init;
-          return sseResponse();
-        },
-      });
-
-      await streamText({ model, prompt: "hello", maxRetries: 0 }).text;
-
-      assert.ok(requestInit);
-      assert.equal(new Headers(requestInit.headers).get("authorization"), null);
+    for (const cfg of [baseConfig, { ...baseConfig, apiKey: "   " }]) {
+      let seenInit: RequestInit | undefined;
+      const noAuth = createConfiguredModel(cfg, { fetch: async (_u, i) => { seenInit = i; return sseResponse(); } });
+      await streamText({ model: noAuth, prompt: "hello", maxRetries: 0 }).text;
+      assert.equal(new Headers(seenInit?.headers).get("authorization"), null);
     }
   });
 });

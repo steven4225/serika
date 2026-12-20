@@ -1,8 +1,8 @@
 import React, { useEffect } from "react";
 import type { PendingApproval } from "../../shared/ui-contract.js";
-import { describeComputerApproval } from "../../shared/computer.js";
+import { describeComputerApproval } from "../../shared/execution-records.js";
 import { userWaitLabel } from "@serika/assistant/browser";
-import { humanFacingTitle } from "../../shared/human-title.js";
+import { humanFacingTitle } from "../../shared/ui-contract.js";
 import { presentReminderConfirmation } from "./reminder-copy.js";
 
 const TOOL_LABELS: Record<string, string> = {

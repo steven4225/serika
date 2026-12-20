@@ -29,7 +29,7 @@
 
 ## 3. 前后数字
 
-统计范围为基线到最终验证源码，逐文件数据见 [line-changes.json](evidence/architecture-v2-a1/line-changes.json)。可用 `git diff --numstat ae5cf67344e277058a8da3864b566a11f089efeb 052a530091407348b0572c2d33b3f30096a5db4d` 复算；文档和运行证据另列，不计产品代码。
+统计范围为基线到最终验证源码，逐文件数据见 line-changes.json (`evidence/architecture-v2-a1/line-changes.json`)。可用 `git diff --numstat ae5cf67344e277058a8da3864b566a11f089efeb 052a530091407348b0572c2d33b3f30096a5db4d` 复算；文档和运行证据另列，不计产品代码。
 
 | 类别 | 新增 | 删除 | 净值 | 文件数 |
 |---|---:|---:|---:|---:|
@@ -60,9 +60,9 @@ SERIKA_CM6_VERIFY_OUTPUT=/tmp/serika-a1-unified-052a530 \
 
 每个时区的三个测试进程分别为 runtime 1124 通过、7 跳过，desktop 623 通过，migration 12 通过。这里报告的是 macOS 实测，Linux 由审核方独立复现。
 
-- [统一原始报告](evidence/architecture-v2-a1/unified/docs/v2-pilot/evidence/cm-step6/verification.json) SHA-256：`de1ffac6e66356318b23d8c2e934fe04b5e6328b807f91a5fbbb7d551ca0d3f3`。
-- [汇总及证据 hash 清单](evidence/architecture-v2-a1/final-checks.json) SHA-256：`cee50721b2f4bd9480cf9d24d7b93e9588c9b7bcca13831d9ba6af7258ce298f`。其中保留当次随机 runId、源码提交、命令、逐文件统计和证据 SHA。
-- [运行命令记录](evidence/architecture-v2-a1/runner.log) 与 [Electron 运行证据及截图](evidence/architecture-v2-a1/unified/docs/v2-pilot/evidence/electron-smoke/result.json)。
+- 统一原始报告 (`evidence/architecture-v2-a1/unified/docs/v2-pilot/evidence/cm-step6/verification.json`) SHA-256：`de1ffac6e66356318b23d8c2e934fe04b5e6328b807f91a5fbbb7d551ca0d3f3`。
+- 汇总及证据 hash 清单 (`evidence/architecture-v2-a1/final-checks.json`) SHA-256：`cee50721b2f4bd9480cf9d24d7b93e9588c9b7bcca13831d9ba6af7258ce298f`。其中保留当次随机 runId、源码提交、命令、逐文件统计和证据 SHA。
+- 运行命令记录 (`evidence/architecture-v2-a1/runner.log`) 与 Electron 运行证据及截图 (`evidence/architecture-v2-a1/unified/docs/v2-pilot/evidence/electron-smoke/result.json`)。
 - 冒烟脚本 SHA-256 保持 `9a1d20f8297237fe313858188e4dce6744d9428f0e4e14b03f21d58b767b143f`；冻结检查器保持 `f45f10aa5f644fdc450d9e8ffef81d45d48f53f38d7455cca00c611b4e43c46a`。
 
 复现 CLI home 使用新建临时目录，构建后运行 `node apps/cli/dist/index.js --check --home "$probe_dir/home"`，目录应仍不存在；再运行 `node apps/cli/dist/index.js --tui --home "$probe_dir/home" --thread sample`，应创建选定 home，退出并重开后沿用同一配置和 transcripts。`probe_dir` 由 `mktemp -d` 取得。未配置真实模型时仅使用默认假模型；记忆工具持久化由上述离线用例验证。

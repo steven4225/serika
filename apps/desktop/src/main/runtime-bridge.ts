@@ -1,60 +1,36 @@
-import type { HomeSnapshot, ModuleNotification } from "@serika/assistant";
-import type { MemoryLibraryAction } from "@serika/assistant";
-import { BUILTIN_MODULE_IDS, validateChatAttachments } from "@serika/assistant";
-import type { RecipeChange } from "@serika/assistant";
-import { Writable } from "node:stream";
 import { lstat } from "node:fs/promises";
-import { readLoadedBuild } from "./build-identity.js";
-import { historyPage, type HistoryPageInput } from "../shared/history.js";
-import { ExecutionRecordStore } from "@serika/assistant";
-import type { DesktopThread } from "./desktop-identity.js";
-import type { MemoryEditInput, MemoryListInput } from "@serika/assistant";
-import type { MemoryAction } from "@serika/assistant";
-import type { AssistantRunOptions } from "@serika/assistant";
-import type { AutomationDiagnostics, SkillRunInput, SkillResult } from "@serika/assistant";
-import type { AutomationScheduleAction, ScheduleSkillInput } from "@serika/assistant";
-import type { DreamingChangeInput } from "@serika/assistant";
-import type { AssistantController, AssistantEvent, AssistantSnapshot, AssistantState } from "@serika/assistant";
-import type { RuntimeApp } from "@serika/assistant";
-import type { RssAction } from "@serika/assistant";
-import type { ExecutionRunRecord } from "@serika/assistant";
-import { ShellProgressBuffer } from "../shared/shell-progress.js";
-import { sanitizeWorkTaskInput, type WorkTask, type WorkTaskInputs, type WorkTaskOperationMethods, type WorkTaskResult } from "../shared/work-tasks.js";
-import type { WorkTaskReadInput, WorkTaskArtifactInput, WorkTaskReadResult, WorkTaskDeliveryDraft, WorkTaskArtifactPreview } from "../shared/work-tasks.js";
-import type { WorkTaskContinuation } from "../shared/work-tasks.js";
+import { Writable } from "node:stream";
 import {
-  toGetRunResponse,
-  toListRunsResponse,
-  wrapExecutionQuery,
-} from "../shared/execution-records.js";
-import type { MemoryResult } from "@serika/assistant";
-import type {
-  AppInfo,
-  CommandResponse,
-  ConfirmInput,
-  ConfirmResponse,
-  GetRunResponse,
-  ListRunsResponse,
-  MainToRenderer,
-  RunResponse,
-  UiSnapshot,
-  UiState,
+  BUILTIN_MODULE_IDS, ExecutionRecordStore, validateChatAttachments,
+  type AssistantController, type AssistantEvent, type AssistantRunOptions,
+  type AutomationDiagnostics, type AutomationScheduleAction, type DreamingChangeInput,
+  type ExecutionRunRecord, type HomeSnapshot, type MemoryAction, type MemoryEditInput,
+  type MemoryLibraryAction, type MemoryListInput, type MemoryResult, type ModuleNotification,
+  type RecipeChange, type RssAction, type RuntimeApp, type ScheduleSkillInput,
+  type SelectHerdrTargetInput, type SkillResult, type SkillRunInput,
+} from "@serika/assistant";
+import { ShellProgressBuffer, toGetRunResponse, toListRunsResponse, wrapExecutionQuery } from "../shared/execution-records.js";
+import {
+  historyPage,
+  type AppInfo, type CommandResponse, type ConfirmInput, type ConfirmResponse,
+  type GetRunResponse, type HistoryPageInput, type InspectedModelsView, type ListRunsResponse,
+  type MainToRenderer, type ModelThinkingMode, type RunResponse, type UiSnapshot,
 } from "../shared/ui-contract.js";
+import {
+  sanitizeWorkTaskInput, type WorkTask, type WorkTaskArtifactInput, type WorkTaskArtifactPreview,
+  type WorkTaskContinuation, type WorkTaskDeliveryDraft, type WorkTaskInputs,
+  type WorkTaskOperationMethods, type WorkTaskReadInput, type WorkTaskReadResult, type WorkTaskResult,
+} from "../shared/work-tasks.js";
+import { readLoadedBuild } from "./build-identity.js";
+import type { DesktopThread } from "./desktop-identity.js";
 
-const TUI_DEFAULT_TOTAL_TIMEOUT_MS = 120_000;
-const TUI_DEFAULT_SHELL_TIMEOUT_MS = 30_000;
-
-function validTaskRead(input: unknown): input is WorkTaskReadInput {
-  return typeof input === "object" && input !== null && "id" in input && typeof input.id === "string" &&
-    input.id.trim().length > 0 && "expectedRevision" in input && Number.isSafeInteger(input.expectedRevision) && (input.expectedRevision as number) > 0;
-}
+const validTaskRead = (input: unknown): input is WorkTaskReadInput =>
+  typeof input === "object" && input !== null && "id" in input && typeof input.id === "string" &&
+  input.id.trim().length > 0 && "expectedRevision" in input &&
+  Number.isSafeInteger(input.expectedRevision) && (input.expectedRevision as number) > 0;
 
 export type Send = (message: MainToRenderer) => void;
 
-/**
- * Writable passed to `createRuntimeApp`. Every chunk is teed into
- * `controller.recordOutput` so reload snapshots keep command/Home/module text.
- */
 export class TeeOutput extends Writable {
   #send: Send;
   #controller: AssistantController | undefined;
@@ -76,26 +52,15 @@ export class TeeOutput extends Writable {
     this.#home = true;
     this.#send({ type: "home", snapshot: null });
   }
-
-  endHome(): void {
-    this.#home = false;
-  }
-
-  /** The structured Home for the panel; its CLI text still goes through _write to the output log. */
+  endHome(): void { this.#home = false; }
   homeSnapshot(snapshot: HomeSnapshot): void {
     if (this.#home) this.#send({ type: "home", snapshot });
   }
-
-  /** A module notification; its `[module:id]` text still goes through _write to the output log. */
   moduleNotification(notification: ModuleNotification): void {
     this.#send({ type: "module-notification", moduleId: notification.moduleId, message: notification.message });
   }
 
-  override _write(
-    chunk: string | Buffer,
-    _encoding: BufferEncoding,
-    callback: (error?: Error | null) => void,
-  ): void {
+  override _write(chunk: string | Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
     const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
     if (this.#controller !== undefined) this.#controller.recordOutput(text);
     else this.#pending.push(text);
@@ -103,101 +68,38 @@ export class TeeOutput extends Writable {
   }
 }
 
-export function toUiState(state: AssistantState): UiState {
-  return state;
-}
-
 const WORK_TASK_METHODS: WorkTaskOperationMethods = {
-  createWorkTask: "create",
-  runWorkTask: "run",
-  submitWorkTaskDelivery: "submitDelivery",
-  recordHumanAcceptance: "recordHumanAcceptance",
-  reconcileWorkTask: "reconcile",
-  cancelWorkTask: "cancel",
-  requestWorkTaskChanges: "requestChanges",
+  createWorkTask: "create", runWorkTask: "run", submitWorkTaskDelivery: "submitDelivery",
+  recordHumanAcceptance: "recordHumanAcceptance", reconcileWorkTask: "reconcile",
+  cancelWorkTask: "cancel", requestWorkTaskChanges: "requestChanges",
 };
-function invalidInput(message: string): MemoryResult<never> {
-  return { ok: false, error: { code: "INVALID_INPUT", message } };
-}
 
-/**
- * Map a controller event onto the renderer channel.
- * Unknown events stay in the exhaustive default and are not silently ignored.
- */
+const invalidInput = (message: string): MemoryResult<never> => ({ ok: false, error: { code: "INVALID_INPUT", message } });
+
 export function assistantEventToRenderer(event: AssistantEvent): MainToRenderer | null {
   switch (event.type) {
-    case "state":
-      return { type: "state", state: toUiState(event.state) };
-    case "approval":
-      return { type: "approval", approval: event.approval };
-    case "approval-cleared":
-      return { type: "approval-cleared", approvalId: event.approvalId };
-    case "herdr-selection":
-      return { type: "herdr-selection", selection: event.selection };
-    case "herdr-selection-cleared":
-      return { type: "herdr-selection-cleared", selectionId: event.selectionId };
-    case "steer":
-      return { type: "steer", steer: event.steer };
-    case "run-event":
-      return { type: "event", phase: event.phase, event: event.event };
-    case "run-result":
-      return { type: "result", phase: event.phase, result: event.result };
-    case "shell-progress":
-      return {
-        type: "shell-progress",
-        phase: event.phase,
-        runId: event.runId,
-        progress: event.progress,
-      };
-    case "memory-updated":
-      return { type: "memory-updated", reason: event.reason };
-    case "memory-references-changed":
-      return { type: "memory-references-changed" };
-    case "work-task-updated":
-      return { type: "work-task-updated", task: event.task };
-    case "output":
-      return { type: "output", text: event.text };
-    case "error":
-      return { type: "error", message: event.message };
-    default: {
-      const exhaustive: never = event;
-      return exhaustive;
-    }
+    case "state": return { type: "state", state: event.state };
+    case "approval": return { type: "approval", approval: event.approval };
+    case "approval-cleared": return { type: "approval-cleared", approvalId: event.approvalId };
+    case "herdr-selection": return { type: "herdr-selection", selection: event.selection };
+    case "herdr-selection-cleared": return { type: "herdr-selection-cleared", selectionId: event.selectionId };
+    case "steer": return { type: "steer", steer: event.steer };
+    case "run-event": return { type: "event", phase: event.phase, event: event.event };
+    case "run-result": return { type: "result", phase: event.phase, result: event.result };
+    case "shell-progress": return { type: "shell-progress", phase: event.phase, runId: event.runId, progress: event.progress };
+    case "memory-updated": return { type: "memory-updated", reason: event.reason };
+    case "memory-references-changed": return { type: "memory-references-changed" };
+    case "work-task-updated": return { type: "work-task-updated", task: event.task };
+    case "output": return { type: "output", text: event.text };
+    case "error": return { type: "error", message: event.message };
   }
 }
 
-function toUiSnapshot(snapshot: AssistantSnapshot, shellProgress: UiSnapshot["shellProgress"]): UiSnapshot {
-  return {
-    state: toUiState(snapshot.state),
-    canSubmit: snapshot.canSubmit,
-    canSteer: snapshot.canSteer,
-    steers: snapshot.steers,
-    pendingApproval: snapshot.pendingApproval,
-    pendingHerdrSelection: snapshot.pendingHerdrSelection ?? null,
-    recentOutput: snapshot.recentOutput,
-    outputTruncated: snapshot.outputTruncated,
-    toolActivity: snapshot.toolActivity,
-    lastPrimaryResult: snapshot.lastPrimaryResult,
-    resultTextTruncated: snapshot.resultTextTruncated,
-    shellProgress,
-  };
+interface BridgeIdentity {
+  modelAlias: string; modelId?: string; thinking?: ModelThinkingMode; models?: InspectedModelsView;
+  identitySource?: "saved" | "explicit"; entryMode?: "daily" | "test"; temporaryThread: boolean; temporaryDirectory: boolean;
 }
 
-export interface BridgeIdentity {
-  modelAlias: string;
-  modelId?: string;
-  thinking?: import("../shared/ui-contract.js").ModelThinkingMode;
-  models?: import("../shared/ui-contract.js").InspectedModelsView;
-  identitySource?: "saved" | "explicit";
-  entryMode?: "daily" | "test";
-  temporaryThread: boolean;
-  temporaryDirectory: boolean;
-}
-
-/**
- * Thin IPC adapter over AssistantController. Owns the Shell progress buffer
- * used to survive renderer reloads; it does not run a second AgentLoop.
- */
 export class RuntimeBridge {
   readonly #app: RuntimeApp;
   readonly #controller: AssistantController;
@@ -207,20 +109,16 @@ export class RuntimeBridge {
   readonly #send: Send;
   readonly #unsubscribe: () => void;
 
-  constructor(
-    app: RuntimeApp,
-    controller: AssistantController,
-    identity: BridgeIdentity,
-    output: TeeOutput,
-    send: Send,
-  ) {
+  constructor(app: RuntimeApp, controller: AssistantController, identity: BridgeIdentity, output: TeeOutput, send: Send) {
     this.#app = app;
     this.#controller = controller;
     this.#identity = identity;
     this.#output = output;
     this.#send = send;
     this.#unsubscribe = controller.subscribe((event) => {
-      if (event.type === "state" && event.state.kind === "running" && event.state.phase === "primary" && event.state.runId === null) this.#shell.clear();
+      if (event.type === "state" && event.state.kind === "running" && event.state.phase === "primary" && event.state.runId === null) {
+        this.#shell.clear();
+      }
       if (event.type === "shell-progress") this.#shell.apply(event.progress);
       const message = assistantEventToRenderer(event);
       if (message !== null) send(message);
@@ -229,29 +127,20 @@ export class RuntimeBridge {
 
   info(): AppInfo {
     const autoConsolidate = this.#app.memoryExtraction !== undefined;
+    const cfg = this.#app.moduleConfig;
     return {
       build: readLoadedBuild(),
       ...(this.#app.getCapabilities ? { capabilities: this.#app.getCapabilities() } : {}),
-      modules: BUILTIN_MODULE_IDS.map(id => ({
-        id,
-        enabled: this.#app.moduleConfig?.enabled[id] === true,
-      })),
+      modules: BUILTIN_MODULE_IDS.map((id) => ({ id, enabled: cfg?.enabled[id] === true })),
       autonomy: { enabled: this.#app.desktopAutonomyEnabled === true, directory: this.#app.projectDirectory ?? null },
-      ...(this.#app.moduleConfig?.terminalTarget ? { terminalTarget: this.#app.moduleConfig.terminalTarget } : {}),
-      configPath: this.#app.moduleConfig?.configPath ?? null,
-      moduleOptions: {
-        webSearch: this.#app.moduleConfig?.webSearchEnabled === true,
-        webFeed: this.#app.moduleConfig?.webFeedEnabled === true,
-        autoConsolidate,
-      },
+      ...(cfg?.terminalTarget ? { terminalTarget: cfg.terminalTarget } : {}),
+      configPath: cfg?.configPath ?? null,
+      moduleOptions: { webSearch: cfg?.webSearchEnabled === true, webFeed: cfg?.webFeedEnabled === true, autoConsolidate },
       modelAlias: this.#identity.modelAlias,
       ...(this.#identity.modelId === undefined ? {} : { modelId: this.#identity.modelId }),
       ...(this.#identity.thinking === undefined ? {} : { thinking: this.#identity.thinking }),
       ...(this.#identity.models === undefined ? {} : { models: this.#identity.models }),
-      computer: {
-        enabled: this.#app.moduleConfig?.enabled.computer === true,
-        allowedBundleIds: this.#app.moduleConfig?.computer?.allowedBundleIds ?? [],
-      },
+      computer: { enabled: cfg?.enabled.computer === true, allowedBundleIds: cfg?.computer?.allowedBundleIds ?? [] },
       ...(this.#identity.identitySource === undefined ? {} : { identitySource: this.#identity.identitySource }),
       entryMode: this.#identity.entryMode ?? "daily",
       threadId: this.#app.threadId,
@@ -261,49 +150,37 @@ export class RuntimeBridge {
       workspaceRoot: this.#app.workspaceRoot ?? null,
       projectDirectory: this.#app.projectDirectory ?? null,
       project: this.#app.project,
-      authorizedDirectories: this.#app.moduleConfig?.authorizedDirectories ?? [],
+      authorizedDirectories: cfg?.authorizedDirectories ?? [],
       tuiMode: this.#app.tuiMode,
       commands: [...new Set([
         ...(this.#app.commands ? [...this.#app.commands.keys()] : []),
         ...(this.#app.resume ? ["resume"] : []),
         "skills", "hooks", "skill",
       ])].sort(),
-
       hasResume: this.#app.resume !== undefined,
-      totalTimeoutMs: this.#app.moduleConfig?.totalTimeoutMs ?? TUI_DEFAULT_TOTAL_TIMEOUT_MS,
-      shellTimeoutMs: this.#app.moduleConfig?.shellTimeoutMs ?? TUI_DEFAULT_SHELL_TIMEOUT_MS,
-      memory: {
-        enabled: this.#app.moduleConfig?.enabled.memory === true && this.#app.memoryStore !== undefined,
-        autoConsolidate,
-      },
+      totalTimeoutMs: cfg?.totalTimeoutMs ?? 120_000,
+      shellTimeoutMs: cfg?.shellTimeoutMs ?? 30_000,
+      memory: { enabled: cfg?.enabled.memory === true && this.#app.memoryStore !== undefined, autoConsolidate },
       workTasks: this.#app.workTasks !== undefined,
     };
   }
 
   snapshot(): UiSnapshot {
-    return toUiSnapshot(this.#controller.getSnapshot(), this.#shell.snapshot());
+    const s = this.#controller.getSnapshot();
+    return { ...s, pendingHerdrSelection: s.pendingHerdrSelection ?? null, shellProgress: this.#shell.snapshot() };
   }
-
-  history() {
-    return this.#controller.getHistory();
-  }
+  history() { return this.#controller.getHistory(); }
 
   async historyPage(input?: HistoryPageInput) {
     const page = historyPage(await this.#controller.getHistory(), this.#app.threadId, input);
     const receipts = await this.#controller.memory.getReceipts();
-    if (!receipts.ok) return { ...page, memoryReceipts: [], memoryReceiptError: receipts.error.message };
-    // Latest batch is bounded. Return its full projection so loading an older
-    // page cannot erase receipts already attached to newer loaded messages.
-    return { ...page, memoryReceipts: receipts.value };
+    return receipts.ok
+      ? { ...page, memoryReceipts: receipts.value }
+      : { ...page, memoryReceipts: [], memoryReceiptError: receipts.error.message };
   }
 
-  getContextDiagnostics() {
-    return this.#controller.getContextDiagnostics();
-  }
-
-  getAutomationDiagnostics(): AutomationDiagnostics {
-    return this.#controller.automation.getDiagnostics();
-  }
+  getContextDiagnostics() { return this.#controller.getContextDiagnostics(); }
+  getAutomationDiagnostics(): AutomationDiagnostics { return this.#controller.automation.getDiagnostics(); }
   getAutomationOverview() { return this.#controller.automation.getOverview(); }
   scheduleSkill(input: ScheduleSkillInput) { return this.#controller.automation.scheduleSkill(input); }
   changeAutomationSchedule(input: AutomationScheduleAction) { return this.#controller.automation.changeSchedule(input); }
@@ -311,16 +188,15 @@ export class RuntimeBridge {
   dream() { return this.#controller.dreaming.dream(); }
   changeLearnedSkill(input: DreamingChangeInput) { return this.#controller.dreaming.changeLearnedSkill(input); }
   getLearnedSkillReferences() { return this.#controller.dreaming.getLearnedSkillReferences(); }
+  runSkill(input: SkillRunInput): Promise<SkillResult<{ runId: string }>> { return this.#controller.automation.runSkill(input); }
 
-  /** Pass the complete invocation to strict host validation; never drop forged authority fields. */
-  runSkill(input: SkillRunInput): Promise<SkillResult<{ runId: string }>> {
-    return this.#controller.automation.runSkill(input);
-  }
   getMemoryLibrary() { return this.#controller.memory.getLibrary(); }
   readMemoryDocument(id: string) { return this.#controller.memory.readDocument(id); }
   changeMemoryLibrary(input: MemoryLibraryAction) { return this.#controller.memory.changeLibrary(input); }
   listMemories(input?: MemoryListInput) {
-    if (input !== undefined && (typeof input !== "object" || input === null || Array.isArray(input))) return Promise.resolve(invalidInput("Invalid Memory page"));
+    if (input !== undefined && (typeof input !== "object" || input === null || Array.isArray(input))) {
+      return Promise.resolve(invalidInput("Invalid Memory page"));
+    }
     return this.#controller.memory.list(input);
   }
   getMemory(id: string) {
@@ -352,101 +228,103 @@ export class RuntimeBridge {
   }
 
   async run(text: string, options?: AssistantRunOptions): Promise<RunResponse> {
-    // No renderer-supplied metadata, model options or authority may cross this boundary.
     const attachments = validateChatAttachments(options?.attachments);
-    const safeOptions = { ...(options?.memoryConsolidation === "exclude" ? { memoryConsolidation: "exclude" as const } : {}), ...(attachments.length ? { attachments } : {}) };
-    return this.#runWithOptions(text, { ...safeOptions, desktopEntry: true });
+    return this.#runWithOptions(text, {
+      ...(options?.memoryConsolidation === "exclude" ? { memoryConsolidation: "exclude" as const } : {}),
+      ...(attachments.length ? { attachments } : {}),
+      desktopEntry: true,
+    });
   }
 
-  /** Trusted gateway clock, deliberately separate from renderer run options. */
   telegramAutonomyEnabled() { return this.#app.telegramAutonomyEnabled?.() === true; }
   telegramAutonomyThreadBound() { return this.#app.moduleConfig?.telegramAutonomy?.threadId !== undefined; }
 
   async runFromChannel(text: string, options?: { receivedAt?: string; memoryConsolidation?: "exclude" }): Promise<RunResponse> {
     const receivedAt = options?.receivedAt;
-    if (receivedAt !== undefined && (!/\+08:00$/.test(receivedAt) || !Number.isFinite(Date.parse(receivedAt)))) throw new Error("消息接收时间无效，未启动执行");
-    return this.#runWithOptions(text, { source: "telegram", ...(receivedAt ? { receivedAt } : {}),
-      ...(options?.memoryConsolidation === "exclude" ? { memoryConsolidation: "exclude" } : {}) });
+    if (receivedAt !== undefined && (!/\+08:00$/.test(receivedAt) || !Number.isFinite(Date.parse(receivedAt)))) {
+      throw new Error("消息接收时间无效，未启动执行");
+    }
+    return this.#runWithOptions(text, {
+      source: "telegram",
+      ...(receivedAt ? { receivedAt } : {}),
+      ...(options?.memoryConsolidation === "exclude" ? { memoryConsolidation: "exclude" } : {}),
+    });
   }
 
   async #runWithOptions(text: string, safeOptions?: AssistantRunOptions): Promise<RunResponse> {
     if (text.trim().length === 0 && !safeOptions?.attachments?.length) return { ok: false, reason: "empty" };
-    if (this.#controller.getSnapshot().state.kind !== "idle") {
-      return this.#controller.run(text, safeOptions);
-    }
-    this.#shell.clear();
+    if (this.#controller.getSnapshot().state.kind === "idle") this.#shell.clear();
     return this.#controller.run(text, safeOptions);
   }
 
-  cancel(): Promise<void> {
-    return this.#controller.cancel();
-  }
+  cancel(): Promise<void> { return this.#controller.cancel(); }
 
   steer(input: Parameters<AssistantController["steer"]>[0]): ReturnType<AssistantController["steer"]> {
-    // Forward only the controller-owned Run and request identity, never authority.
-    if (typeof input !== "object" || input === null || Array.isArray(input)) {
-      return Promise.resolve({ ok: false, reason: "invalid" });
-    }
+    if (typeof input !== "object" || input === null || Array.isArray(input)) return Promise.resolve({ ok: false, reason: "invalid" });
     return this.#controller.steer({ expectedRunId: input.expectedRunId, id: input.id, text: input.text });
   }
 
   confirm(input: ConfirmInput): ConfirmResponse {
     if (typeof input !== "object" || input === null || typeof input.approvalId !== "string" ||
       (input.decision !== "allow" && input.decision !== "deny") ||
-      (input.remember !== undefined && input.remember !== true)) return { accepted: false };
+      (input.remember !== undefined && input.remember !== true)) {
+      return { accepted: false };
+    }
     const snapshot = this.#controller.getSnapshot();
-    const request: ConfirmInput = { approvalId: input.approvalId, decision: input.decision,
-      ...(input.remember === true ? { remember: true } : {}) };
+    const request: ConfirmInput = {
+      approvalId: input.approvalId, decision: input.decision, ...(input.remember === true ? { remember: true } : {}),
+    };
     const accepted = this.#controller.confirm(request);
-    this.#send({ type: "approval-decision", runId: snapshot.state.kind === "running" ? snapshot.state.runId : null,
+    this.#send({
+      type: "approval-decision", runId: snapshot.state.kind === "running" ? snapshot.state.runId : null,
       input: request, approval: snapshot.pendingApproval?.approvalId === request.approvalId ? snapshot.pendingApproval : null,
-      accepted, source: "runtime-bridge", decidedAt: new Date().toISOString() });
+      accepted, source: "runtime-bridge", decidedAt: new Date().toISOString(),
+    });
     return { accepted };
   }
 
-  selectHerdrTarget(input: import("@serika/assistant").SelectHerdrTargetInput): ConfirmResponse {
+  selectHerdrTarget(input: SelectHerdrTargetInput): ConfirmResponse {
     if (typeof input !== "object" || input === null || Array.isArray(input) ||
-      Object.keys(input).some(key => key !== "selectionId" && key !== "candidateId") ||
-      typeof input.selectionId !== "string" || !(input.candidateId === null || typeof input.candidateId === "string")) return { accepted: false };
+      Object.keys(input).some((key) => key !== "selectionId" && key !== "candidateId") ||
+      typeof input.selectionId !== "string" || !(input.candidateId === null || typeof input.candidateId === "string")) {
+      return { accepted: false };
+    }
     const snapshot = this.#controller.getSnapshot();
     const request = { selectionId: input.selectionId, candidateId: input.candidateId };
     const accepted = this.#controller.selectHerdrTarget(request);
-    this.#send({ type: "herdr-selection-decision", runId: snapshot.state.kind === "running" ? snapshot.state.runId : null,
+    this.#send({
+      type: "herdr-selection-decision", runId: snapshot.state.kind === "running" ? snapshot.state.runId : null,
       input: request, selection: snapshot.pendingHerdrSelection?.selectionId === request.selectionId ? snapshot.pendingHerdrSelection : null,
-      accepted, source: "runtime-bridge", decidedAt: new Date().toISOString() });
+      accepted, source: "runtime-bridge", decidedAt: new Date().toISOString(),
+    });
     return { accepted };
   }
 
-  command(line: string): Promise<CommandResponse> {
-    return this.#controller.command(line);
-  }
+  command(line: string): Promise<CommandResponse> { return this.#controller.command(line); }
 
   async listRuns(): Promise<ListRunsResponse> {
     const usage = await wrapExecutionQuery(async () => this.#controller.runs.listModelUsage?.());
     if (!usage.ok) return usage;
-    return toListRunsResponse(
-      await wrapExecutionQuery((): Promise<ExecutionRunRecord[]> => this.#controller.runs.list()),
-      usage.value,
-    );
+    return toListRunsResponse(await wrapExecutionQuery((): Promise<ExecutionRunRecord[]> => this.#controller.runs.list()), usage.value);
   }
 
   async getRun(runId: string): Promise<GetRunResponse> {
-    return toGetRunResponse(
-      await wrapExecutionQuery((): Promise<ExecutionRunRecord | null> => this.#controller.runs.get(runId)),
-    );
+    return toGetRunResponse(await wrapExecutionQuery((): Promise<ExecutionRunRecord | null> => this.#controller.runs.get(runId)));
   }
 
   listWorkTasks(): Promise<WorkTaskResult<WorkTask[]>> { return this.#controller.workTasks.list(); }
 
-  /** Registered identities only, read-only stores; never activate/recover another Controller. */
   async threadActivity(thread: DesktopThread) {
     const tasks = await this.#app.workTasks?.list({ threadId: thread.threadId, limit: 100 });
     if (tasks && !tasks.ok) throw new Error(`任务记录读取失败：${tasks.error.message}`);
-    let runs: ExecutionRunRecord[] = [];
     let directoryExists = true;
-    try { await lstat(thread.transcriptDirectory); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") directoryExists = false; else throw error; }
-    if (directoryExists) runs = await new ExecutionRecordStore(thread.transcriptDirectory).listRuns(thread.threadId, 50);
+    try {
+      await lstat(thread.transcriptDirectory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") directoryExists = false;
+      else throw error;
+    }
+    const runs = directoryExists ? await new ExecutionRecordStore(thread.transcriptDirectory).listRuns(thread.threadId, 50) : [];
     return { tasks: tasks?.value ?? [], runs };
   }
 
@@ -475,8 +353,9 @@ export class RuntimeBridge {
   async #writeTask<K extends Exclude<keyof WorkTaskInputs, "runWorkTask">>(operation: K, input: WorkTaskInputs[K]): Promise<WorkTaskResult<WorkTask>> {
     const sanitized = sanitizeWorkTaskInput(operation, input);
     if (!sanitized.ok) return sanitized;
-    if (this.#controller.getSnapshot().state.kind !== "idle") return { ok: false, error: { code: "WORK_TASK_INVALID_STATE", message: "Controller busy; task change was not queued" } };
-    // Sanitization preserves each method's input; the controller enforces Thread and revision.
+    if (this.#controller.getSnapshot().state.kind !== "idle") {
+      return { ok: false, error: { code: "WORK_TASK_INVALID_STATE", message: "Controller busy; task change was not queued" } };
+    }
     const method = this.#controller.workTasks[WORK_TASK_METHODS[operation]] as (value: WorkTaskInputs[K]) => Promise<WorkTaskResult<WorkTask>>;
     return method(sanitized.value);
   }
@@ -489,15 +368,16 @@ export class RuntimeBridge {
   requestWorkTaskChanges(input: WorkTaskInputs["requestWorkTaskChanges"]) { return this.#writeTask("requestWorkTaskChanges", input); }
 
   runWorkTask(input: WorkTaskInputs["runWorkTask"]): Promise<RunResponse> { return this.#startWorkTask(input); }
-
-  /** Trusted gateway only; deliberately absent from resident/renderer method dispatch. */
   runWorkTaskFromChannel(input: WorkTaskInputs["runWorkTask"]): Promise<RunResponse> { return this.#startWorkTask(input, "telegram"); }
 
   async #startWorkTask(input: WorkTaskInputs["runWorkTask"], source?: "telegram"): Promise<RunResponse> {
     const sanitized = sanitizeWorkTaskInput("runWorkTask", input);
     if (!sanitized.ok) return { ok: false, reason: "starting" };
     if (this.#controller.getSnapshot().state.kind !== "idle") return { ok: false, reason: "busy" };
-    return this.#controller.workTasks.run({ ...sanitized.value, ...(source ? { source } : {}) }, source === "telegram" ? undefined : { desktopEntry: true });
+    return this.#controller.workTasks.run(
+      { ...sanitized.value, ...(source ? { source } : {}) },
+      source === "telegram" ? undefined : { desktopEntry: true },
+    );
   }
 
   async shutdown(): Promise<void> {

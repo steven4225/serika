@@ -16,18 +16,18 @@ unknown 旧行为有意只提交正常返回的对话，最迟在 `265d8677` 的
 | --- | --- |
 | unknown 后下轮看到用户原话和回执 | `unknown write failure retains the original request and receipt in the next request, compaction and cold restart`，实际 Runtime、AgentLoop、JSONL，检查下一次 provider prompt；32,768 与 1,000,000 两档 |
 | 压缩后、冷启动后仍保留 | 同用例覆盖失败轮进入已压缩前缀、重新打开 JSONL；工具只执行一次，Run 仍失败 |
-| 备份先于演练和实际副本迁移 | [迁移结果](evidence/cm-step7/result.json)：源为 v4，222 个文件，267 个清单项；配置、identity、drafts、workspace、transcripts 一并归档；tar 留在私有目录，仓库仅提交清单和 SHA |
-| 完整回滚核对 | [备份清单](evidence/cm-step7/backup-manifest.json) 与 [回滚清单](evidence/cm-step7/rollback-manifest.json)，文件集合、SHA、mode、条目数逐项相等；旧条目 14、assertions 20、候选 25、游标 14、回执 13、transcript 文件 164 |
+| 备份先于演练和实际副本迁移 | 迁移结果 (`evidence/cm-step7/result.json`)：源为 v4，222 个文件，267 个清单项；配置、identity、drafts、workspace、transcripts 一并归档；tar 留在私有目录，仓库仅提交清单和 SHA |
+| 完整回滚核对 | 备份清单 (`evidence/cm-step7/backup-manifest.json`) 与 回滚清单 (`evidence/cm-step7/rollback-manifest.json`)，文件集合、SHA、mode、条目数逐项相等；旧条目 14、assertions 20、候选 25、游标 14、回执 13、transcript 文件 164 |
 | 14 行裁决 | 1、12 保留；9 保留并将授权实施／测试例外写入正文；10、11、13 转项目文档；2–8、14 不迁。得到 3 条偏好、3 份项目文档；见附表 A 与结果 `realData.rows` |
 | 来源、旧文档元数据、历史不生效 | 核验保留 source quote 确为对应 Thread 用户消息原文；旧游标先验证旧前缀 hash 再转新协议；保留 exclusions。原库无 folder/document；已有标题、顺序、归属、pin 的保留由迁移测试验证。旧候选及历史只归档，不进入 v6 当前事实 |
 | 一条写入路径、旧接口删除 | v6 store 不再 import `memory-store.ts`；旧结构源码和空入口已删。v1–v5 产品读写均返回 `MEMORY_MIGRATION_REQUIRED`，写前拒绝且不创建锁；一次性迁移脚本与产品路径分离 |
 | workspace 与 Thread 来源区别 | schema 仅 workspace，撤回／撤销恢复的仍是 workspace；source、进度与执行记录继续保留 Thread ID。管理视图只返回来源种类，不带原 quote/messageId |
 | 自动合并、置顶、撤销 | `overflow merge inherits real bound sources and pin state; cold undo restores every original`，两档；stale CAS、漏条件、取消、after-rename 未知提交分别断言拒绝／停下，不自动重试 |
-| 统一验证与冒烟 | 统一脚本退出 0；UTC 与 Asia/Shanghai 各 1,755 通过／0 失败／7 跳过，eval 101／101，真实 Electron＋假模型冒烟 8／8；[统一证据](evidence/cm-step7/unified/docs/v2-pilot/evidence/cm-step6/verification.json)、[Electron 结果](evidence/cm-step7/unified/docs/v2-pilot/evidence/electron-smoke/result.json) |
+| 统一验证与冒烟 | 统一脚本退出 0；UTC 与 Asia/Shanghai 各 1,755 通过／0 失败／7 跳过，eval 101／101，真实 Electron＋假模型冒烟 8／8；统一证据 (`evidence/cm-step7/unified/docs/v2-pilot/evidence/cm-step6/verification.json`)、Electron 结果 (`evidence/cm-step7/unified/docs/v2-pilot/evidence/electron-smoke/result.json`) |
 
 ## 3. 前后数字
 
-相对 `c8fade7` 到 `52636cd`，不含报告及生成证据。完整逐文件计数见 [code-stats.json](evidence/cm-step7/code-stats.json)。
+相对 `c8fade7` 到 `52636cd`，不含报告及生成证据。完整逐文件计数见 code-stats.json (`evidence/cm-step7/code-stats.json`)。
 
 | 分类 | 新增 | 删除 | 净变化 |
 | --- | ---: | ---: | ---: |
@@ -53,7 +53,7 @@ unknown 旧行为有意只提交正常返回的对话，最迟在 `265d8677` 的
 | `pnpm eval:test`，旧入口清理后定向 | 0，101／101；3 组历史 Oracle 定向 24／24，未改判定块 |
 | `node packages/assistant/scripts/cm-step7-migrate.mjs <日用源> <独立输出目录>` | 0，运行 `d1ce257e-b408-4bfd-9538-b09148afdaae`，先演练／回滚核对，再迁移真实备份副本 |
 | `SERIKA_CM6_VERIFY_OUTPUT=<仓库外目录> node packages/assistant/scripts/cm-step6-verify.mjs` | 0，runId `88794d3b-5b02-4800-85c1-06b6248ac8bd`，逐命令时间／退出码／输出 hash 见统一证据 |
-| `git diff --check`、冻结工具 SHA 核对、提交材料密钥前缀扫描 | 0；三个冻结 SHA 一致，交付材料密钥前缀扫描未命中，见 [最终核对](evidence/cm-step7/final-checks.json) |
+| `git diff --check`、冻结工具 SHA 核对、提交材料密钥前缀扫描 | 0；三个冻结 SHA 一致，交付材料密钥前缀扫描未命中，见 最终核对 (`evidence/cm-step7/final-checks.json`) |
 
 本轮统一证据的输出根为 `evidence/cm-step7/unified/`，其中保留脚本生成的完整 `docs/v2-pilot/evidence/...` 目录；JSON 的 `file` 字段相对此输出根解析。第 6 步旧证据未覆盖。冒烟输出目录随脚本一并带出的历史 README、第 4／5 步文件不是本次结果；当次以 `result.json`、`cm-step6-run.json`、`cleanup.json` 及对应截图为准。最终报告／证据提交不改源码，验证绑定源码 `52636cd`。
 
@@ -64,17 +64,17 @@ unknown 旧行为有意只提交正常返回的对话，最迟在 `265d8677` 的
 - 用户明确授权迁移真实数据的独立副本。`v6-review/workspace` 留在 `~/.serika-cm7-review-20261022-final` 私有迁移目录供审核；没有启动该副本，没有激活配置。备份配置仍有原绝对路径，不能当作新日用入口启动。日用原目录、main 和运行进程未由本轮改动。
 - 实际源是 v4，SHA 为 `0a3b46794629c9b2ca9437f2d79321321c3bad2548d57a35271da5f97df629a8`，与第 6 步早期取样 SHA 不同。脚本绑定当前实际文件及已批准的 14 行，不做通用旧格式猜测。旧格式完整保留为只读 `.pre-v6`，没有把它虚称为 v5。
 - 第一轮迁移因运行中的 worker 自然更新 health 文件而在最终源比较中失败，未据此宣称完成。最终运行只允许并报告 `workspace/.runloom/task-worker-health.json` 心跳变化，其余业务文件仍逐字一致。早期备份保留，最终证据以本报告 runId 为准。
-- 统一验证首轮退出 1，3 个旧测试未同步，保留 [失败证据](evidence/cm-step7/verification-first-failed.json)。两个 direct-loop unknown 断言改为 failed outcome，同时保留一次模型／一次工具、不 replay 检查；Thread 私有 Memory 用例随范围退役删除。之后重新提交并重跑完整门禁。
+- 统一验证首轮退出 1，3 个旧测试未同步，保留 失败证据 (`evidence/cm-step7/verification-first-failed.json`)。两个 direct-loop unknown 断言改为 failed outcome，同时保留一次模型／一次工具、不 replay 检查；Thread 私有 Memory 用例随范围退役删除。之后重新提交并重跑完整门禁。
 - 合并保守限制为同 category 且完全相同 literal subject/attribute/value，只去重复字面子句；宿主验证条件、例外及否定子句集合相同。它没有承担跨身份语义归并，也不自动裁决冲突值；仍超 4 KiB 就按需读。此边界与真实模型合并质量应分别审核。
-- 桌面阶段首轮退出 1，19 个备份测试和 1 个历史 hash 样本仍使用 v1 Memory。保留 [第二轮失败证据](evidence/cm-step7/verification-second-failed.json)。备份夹具改经真实 v6 Store 写入；当前备份正文必须等于源文件，SHA 必须等于源字节的独立 SHA-256。历史 `desktop-hashes.json` 未改；其退役的 v1 backup 样本从当前执行样本中移除，草稿与 Telegram 的金样继续比较。
-- 第三轮两个时区 pnpm test 均退出 0，随后 eval 因 5 个入口的旧存储 import 失败，见 [第三轮证据](evidence/cm-step7/verification-third-failed.json)。仍供冻结检查器使用的 M1 入口改接现有 v6 Store；旧 Memory acceptance 工具保留历史纯 Oracle 与分数，删除退役的执行／取证依赖，不将旧时态真值改成 v6 当前值。
+- 桌面阶段首轮退出 1，19 个备份测试和 1 个历史 hash 样本仍使用 v1 Memory。保留 第二轮失败证据 (`evidence/cm-step7/verification-second-failed.json`)。备份夹具改经真实 v6 Store 写入；当前备份正文必须等于源文件，SHA 必须等于源字节的独立 SHA-256。历史 `desktop-hashes.json` 未改；其退役的 v1 backup 样本从当前执行样本中移除，草稿与 Telegram 的金样继续比较。
+- 第三轮两个时区 pnpm test 均退出 0，随后 eval 因 5 个入口的旧存储 import 失败，见 第三轮证据 (`evidence/cm-step7/verification-third-failed.json`)。仍供冻结检查器使用的 M1 入口改接现有 v6 Store；旧 Memory acceptance 工具保留历史纯 Oracle 与分数，删除退役的执行／取证依赖，不将旧时态真值改成 v6 当前值。
 - 为保留旧消息可读与旧外部 Memory Skill 的拒绝保护，留下历史识别和拒绝 guard；没有注册旧写入口。旧 checkpoint 的 optional 字段仍可读，不再生成。`cm-replay.mjs` 依赖已删双时态 as-of 接口，一并退役，历史测量报告保留。
 - 统一 runner 的 `sourceHashes` 对经 Git 确认已删除的文件记 `null`，避免删除旧结构后 ENOENT；其他读取错误仍失败。checker、Oracle、手动故障工具与冒烟脚本均未改。
 - 已查旧约束的 non-idempotent unknown、不自动重试、不能冒充普通失败、JSONL 完成轮历史约定。本次只对用户明确要求的 unknown 保存原请求与回执，未放开普通模型失败提交。
 - 修复面向之后发生的 unknown 轮次；此前已经丢失的用户消息没有从缺失记录中重造，日用历史仍保持原样。
 - 本轮真实模型调用 0、费用 $0；既有合批累计 $1.72338444，余 $1.02661556。SQLite、日用迁移和三个非阻塞问题另列 pending。第 6 步本轮不重新评分。
 
-[决策轨迹](evidence/cm-step7/decisions.tsv) 的 loggedAt 是记录时间。pstack 的最小改动原则使 unknown 沿用唯一提交点；先迁移调用方再删旧 API 使旧结构整条退出；可复跑工具和真实产物验证原则使迁移采用完整清单／SHA／回滚，冒烟从临时干净检出生成。审查时重点核对新的 failed outcome 提交语义、合并子句保全规则，以及副本迁移的来源与游标前缀绑定。
+决策轨迹 (`evidence/cm-step7/decisions.tsv`) 的 loggedAt 是记录时间。pstack 的最小改动原则使 unknown 沿用唯一提交点；先迁移调用方再删旧 API 使旧结构整条退出；可复跑工具和真实产物验证原则使迁移采用完整清单／SHA／回滚，冒烟从临时干净检出生成。审查时重点核对新的 failed outcome 提交语义、合并子句保全规则，以及副本迁移的来源与游标前缀绑定。
 
 ### 附表 A：14 行执行裁决
 

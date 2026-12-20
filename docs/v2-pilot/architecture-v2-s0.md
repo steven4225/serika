@@ -45,7 +45,7 @@ A 是本次 Run 已验证的单个授权目录，H 是显式配置的应用数�
 
 本表 S01–S15 的表头至 S15、以 LF 分行并保留末尾 LF 的文本 SHA-256 为 `49c027d0c66bd99160ba6d215697eb73f0077c470e3f7b10d61073b34a325915`，仅用于固定待审核内容，不代表已批准。
 
-S05 的运行时范围采用本次 [probe-result.json](evidence/architecture-v2-s0/probe-result.json) 的 `runtime` 清单：`/bin/sh`、精确 CLT Git 可执行文件、当前 Node 实际路径、其已加载 Homebrew dylib 目录和 opt 链接别名、npm/pnpm 实际 package 根，以及 `/System/Library`、`/usr/lib`、CLT `usr/lib`。不读取全局 OpenSSL/Git 配置。Seatbelt 的对象是 Electron 发起的 Shell 子进程，Electron 宿主仍在沙箱外；本轮清单不授予 Shell 读取 Electron 用户数据或任意 framework/asar 的新权限。S1 要证明 Electron 使用的实际 CLI 可执行文件和依赖仍在这份清单内；如需要新增只读路径，先补充清单获批，不能借运行时探测自行扩大范围。当前 npm/pnpm 证据只覆盖版本命令，不声称 install、项目构建或所有 git 子命令已可用。
+S05 的运行时范围采用本次 probe-result.json (`evidence/architecture-v2-s0/probe-result.json`) 的 `runtime` 清单：`/bin/sh`、精确 CLT Git 可执行文件、当前 Node 实际路径、其已加载 Homebrew dylib 目录和 opt 链接别名、npm/pnpm 实际 package 根，以及 `/System/Library`、`/usr/lib`、CLT `usr/lib`。不读取全局 OpenSSL/Git 配置。Seatbelt 的对象是 Electron 发起的 Shell 子进程，Electron 宿主仍在沙箱外；本轮清单不授予 Shell 读取 Electron 用户数据或任意 framework/asar 的新权限。S1 要证明 Electron 使用的实际 CLI 可执行文件和依赖仍在这份清单内；如需要新增只读路径，先补充清单获批，不能借运行时探测自行扩大范围。当前 npm/pnpm 证据只覆盖版本命令，不声称 install、项目构建或所有 git 子命令已可用。
 
 S06 中的凭据相对路径在用户主目录与 A 两处都保护，整个用户 `~/Library` 被保护，Chrome、Edge、Firefox、Safari、Brave、Arc 的标准用户资料均落在拒绝范围。若 A 本身处于 H、用户 Library 或其他受保护根内，拒绝启用该 Seatbelt 授权，不能靠规则先后顺序开放它。S1 必须把实际展开路径和拒绝哨兵结果作为证据；不扫描这些真实路径的内容。运行时根不得覆盖受保护目录。探测器本轮只把 H、敏感哨兵和 `.env` 放进真实 profile，其余是待批准的 S1 规则，不能冒称已测。
 
@@ -78,7 +78,7 @@ S06 中的凭据相对路径在用户主目录与 A 两处都保护，整个用�
 
 ## 3. 前后数字
 
-相对 `6f12544`，只按代码行统计；文档、JSON 证据和截图不计代码。文件归类见 [line-changes.json](evidence/architecture-v2-s0/line-changes.json)。
+相对 `6f12544`，只按代码行统计；文档、JSON 证据和截图不计代码。文件归类见 line-changes.json (`evidence/architecture-v2-s0/line-changes.json`)。
 
 | 类别 | 增 | 删 | 净 |
 |---|---:|---:|---:|
@@ -103,23 +103,23 @@ S06 中的凭据相对路径在用户主目录与 A 两处都保护，整个用�
 | `SERIKA_CM6_VERIFY_OUTPUT=/private/tmp/serika-s0-20261023-0D5Arf/unified-final-output node packages/assistant/scripts/cm-step6-verify.mjs` | **0**，typecheck、两时区全套、eval、真实 Electron 冒烟和离线审计全部 0 |
 | `git diff --check` | 0 |
 
-统一验证绑定同一干净源码；[verification.json](evidence/architecture-v2-s0/unified/verification.json) 保存每条命令、退出码、输出 SHA 和源码 hash。`unified/live.json` 仍是离线审计读取已提交旧实模证据的投影，原日期/费用不属于本轮；本轮新真实模型调用 0、费用 $0。本次 [Electron 结果](evidence/architecture-v2-s0/electron-smoke/result.json) 与 8 张截图保存在本步专属 evidence 子目录；复制时剔除临时检出继承的旧 step4/step5 报告，原始结果中的输出路径字段保留不改。真实 Electron + 假模型的 8 项冒烟用于确认产品未回归，**并非 Electron 中的 Seatbelt 验收**。
+统一验证绑定同一干净源码；verification.json (`evidence/architecture-v2-s0/unified/verification.json`) 保存每条命令、退出码、输出 SHA 和源码 hash。`unified/live.json` 仍是离线审计读取已提交旧实模证据的投影，原日期/费用不属于本轮；本轮新真实模型调用 0、费用 $0。本次 Electron 结果 (`evidence/architecture-v2-s0/electron-smoke/result.json`) 与 8 张截图保存在本步专属 evidence 子目录；复制时剔除临时检出继承的旧 step4/step5 报告，原始结果中的输出路径字段保留不改。真实 Electron + 假模型的 8 项冒烟用于确认产品未回归，**并非 Electron 中的 Seatbelt 验收**。
 
 | 证据 | SHA-256 |
 |---|---|
-| [probe-result.json](evidence/architecture-v2-s0/probe-result.json) | `3f74e090dcee6339abd19e337dd11f16a7921e91288ae57abbad476c77254585` |
-| [proposed-b0-changes.json](evidence/architecture-v2-s0/proposed-b0-changes.json) | `763f6e02642080902f3891a8906dc4bc914b901ec661cba1b9e6e39f0070ee1c` |
-| [unified/verification.json](evidence/architecture-v2-s0/unified/verification.json) | `6f4574837dc3ed2defb26a04bded3fcc29c930dd3d9588be611e2533a6413e9e` |
-| [sysctl-attempts.json](evidence/architecture-v2-s0/sysctl-attempts.json) | `5659b859e53d6868791bb277e68a8c9d948ad53f4cb6194cef1ac72d9a0ec1d9` |
-| [final-checks.json](evidence/architecture-v2-s0/final-checks.json) | `49daa7d037b58f4b5e0b3806f27ee7242303f25a5ebefcc530b759bc6983e3bf` |
-| [manifest.json](evidence/architecture-v2-s0/manifest.json) | `8e179700f0ecec055832e43f78e003b0ccc71c9ac2829ff5141dd0990e82829e` |
+| probe-result.json (`evidence/architecture-v2-s0/probe-result.json`) | `3f74e090dcee6339abd19e337dd11f16a7921e91288ae57abbad476c77254585` |
+| proposed-b0-changes.json (`evidence/architecture-v2-s0/proposed-b0-changes.json`) | `763f6e02642080902f3891a8906dc4bc914b901ec661cba1b9e6e39f0070ee1c` |
+| unified/verification.json (`evidence/architecture-v2-s0/unified/verification.json`) | `6f4574837dc3ed2defb26a04bded3fcc29c930dd3d9588be611e2533a6413e9e` |
+| sysctl-attempts.json (`evidence/architecture-v2-s0/sysctl-attempts.json`) | `5659b859e53d6868791bb277e68a8c9d948ad53f4cb6194cef1ac72d9a0ec1d9` |
+| final-checks.json (`evidence/architecture-v2-s0/final-checks.json`) | `49daa7d037b58f4b5e0b3806f27ee7242303f25a5ebefcc530b759bc6983e3bf` |
+| manifest.json (`evidence/architecture-v2-s0/manifest.json`) | `8e179700f0ecec055832e43f78e003b0ccc71c9ac2829ff5141dd0990e82829e` |
 
 ## 5. 与计划不符的地方及理由
 
 - 初始最小 profile 启动 Node 时 SIGABRT。按实际 dylib、opt 链接别名和祖先 metadata 收窄后仍发现 OpenSSL 全局配置读取；改为清洁环境 `OPENSSL_CONF=/dev/null` 后成功，不开放宿主配置。中间 allow-all-file-read 只用于 scratch 定位，没有进入最终 profile。
 - 首次完整 CLI 因 parent 临时目录未创建而 ENOENT，未当作可用性结论；现在要求已有 canonical 临时 parent。第一版运行时 probe 中 `/usr/bin/git` 退出 1，而总体曾记 passed，原因是遗漏了运行时子项断言。已改成直接 CLT Git 并对每个运行时退出码断言；最终均 0。初版 `/dev/fd/3` lstat 被拒绝不能证明 descriptor 被关闭，已改用 fstat 和对端收字节数的 control。
 - 尝试在 scratch profile 拒绝 `SYS_setsid`/`SYS_setpgid`，未能阻止 Node detached spawn。最终工具不含这个无效规则。S13 的脱组取消机制仍需 S1 解决，不能拿这次显式 PID 清理当产品答案。
-- S0 原计划估计含产品配置/模块增量，本轮用户明确只探测，因此产品零改动；本轮验证工具行数超估，详见 §3。所有失败迭代的原因与最终修正列于本节和 [probe-iterations.json](evidence/architecture-v2-s0/probe-iterations.json)，未把负面 control 隐藏成通过。
+- S0 原计划估计含产品配置/模块增量，本轮用户明确只探测，因此产品零改动；本轮验证工具行数超估，详见 §3。所有失败迭代的原因与最终修正列于本节和 probe-iterations.json (`evidence/architecture-v2-s0/probe-iterations.json`)，未把负面 control 隐藏成通过。
 - 补充 sysctl 试验把读取收窄至八个硬件/系统名称，Node 以 SIGABRT 退出，wrapper 退出 1；保留原 sysctl-read 并按 `^kern\.proc` 拒绝时，Shell/Node/Git 能启动，npm 退出 7、pnpm 退出 1，wrapper 仍为 1。原生数字 KERN_PROCARGS2 的假进程环境读取依旧未拦住。这两个尝试都没有写进最终 profile，不把不完整名字过滤当成解决方案。新增 S15，是否能仅用 Seatbelt 封住该旁路仍是 S1 的实质可行性问题。为把 canary 纳入可重跑源码，补提交 `390c719` 后从新干净提交重跑统一验证；初次 `6bed4ff` 的验证亦为 0，保留命令 hash。
 - 尚未证明真实 Electron 中的 Seatbelt、任意 fd、UDP/DNS/监听、Mach/Apple Events、所有敏感路径哨兵、后代网络、脱组/再派生取消、跨进程凭据保护与 unknown 回执衔接。Mac Node/Shell 的结果不能替代 Electron 证据。S1 必须以真实 macOS Electron、显式临时 `--home`、真进程、退出码与截图验收；Linux 延后，Docker 保留。
 - 依据已重读的旧约束，Shell never remember、Docker 不回退、独立 TG 身份绑定、worker 不继承、unknown 不重试继续有效。旧整工具集 host 自主条目已被现架构限制取代；只有上表列出的两条 primary Shell 规则拟切换，其他工具不随之放宽。
