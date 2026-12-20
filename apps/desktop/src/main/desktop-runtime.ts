@@ -95,8 +95,9 @@ export class DesktopRuntime {
         this.#broadcast({ type: "state", state: { kind: "command", name: "thread-switch" } });
       },
       applySwitch: (threadId) => this.selectThread(threadId),
-      settleWithoutSwitch: (error) => {
-        if (error) this.#broadcast({ type: "error", message: error });
+      settleWithoutSwitch: (error, runId) => {
+        this.#broadcast({ type: "error", message: error });
+        this.#telegram?.notifyThreadSwitchFailed(runId);
         if (this.#available) this.#broadcast({ type: "state", state: this.#bridge.snapshot().state });
       },
     });
@@ -473,6 +474,12 @@ export class DesktopRuntime {
 
   selectThread(threadId: string) { return this.#replace(() => selectDesktopThread(this.#scope(), threadId)); }
 
+  #hasSavedDraft(identity: DesktopIdentityResolution) {
+    return new ConversationDraftStore(join(this.#options.applicationHome, "desktop"))
+      .hasSavedContent({ workspaceRoot: identity.workspaceRoot, directory: identity.transcriptDirectory, threadId: identity.threadId })
+      .catch(() => true);
+  }
+
   createThread(options?: { preserveDraft: boolean; taskDraft?: string; chatDraft?: string }) {
     return this.#replace(async () => {
       if (options !== undefined && (typeof options !== "object" || options === null || typeof options.preserveDraft !== "boolean")) {
@@ -484,7 +491,8 @@ export class DesktopRuntime {
         }
       }
       if (options?.taskDraft !== undefined && options.chatDraft !== undefined) throw new Error("Ambiguous draft target");
-      if (options?.taskDraft === undefined && options?.chatDraft === undefined && !options?.preserveDraft && (await this.#inspect(this.#identity)).emptyVerified) {
+      if (options?.taskDraft === undefined && options?.chatDraft === undefined && !options?.preserveDraft &&
+        (await this.#inspect(this.#identity)).emptyVerified && !(await this.#hasSavedDraft(this.#identity))) {
         return this.#identity;
       }
       const thread = await createDesktopThread(this.#scope());
