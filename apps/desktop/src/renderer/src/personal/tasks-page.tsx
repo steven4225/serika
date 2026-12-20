@@ -4,26 +4,13 @@ import { Clock, Plus } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
 import { formatRecordTime } from "../../../shared/execution-records.js";
 import { humanFacingTitle, type AppInfo, type ThreadSummary } from "../../../shared/ui-contract.js";
+import { threadTitle, visibleThreads } from "../../../shared/thread-list.js";
 import { workTaskPhase, type WorkTask } from "../../../shared/work-tasks.js";
 import { localWhen, reminderClock, reminderRows, scheduleStatusLabel, type ReminderDisplayRow, type ReminderSpeechClock } from "../reminder-copy.js";
 import { taskActions, taskNextAction, taskStatusLabels, taskVerificationSummary } from "../work-tasks.js";
 import { EntryCardContent, PageHeader } from "./today.js";
 
-export function visibleThreads(threads: readonly ThreadSummary[], currentId: string, drafts: ReadonlyMap<string, string> = new Map(), showEmpty = false): ThreadSummary[] {
-  return [...threads].reverse()
-    .filter((thread) => showEmpty || thread.threadId === currentId || drafts.has(thread.threadId) || thread.emptyVerified !== true || !!thread.error)
-    .sort((a, b) => {
-      if (a.threadId === b.threadId) return 0;
-      if (a.threadId === currentId) return -1;
-      if (b.threadId === currentId) return 1;
-      return (Date.parse(b.activityAt ?? b.savedAt ?? "") || 0) - (Date.parse(a.activityAt ?? a.savedAt ?? "") || 0);
-    });
-}
-
-export function threadTitle(thread: ThreadSummary, draft?: string): string {
-  const draftTitle = thread.emptyVerified && draft ? draft.replace(/\s+/g, " ").trim().slice(0, 48) : "";
-  return humanFacingTitle(draftTitle || thread.title, "当前对话");
-}
+export { threadTitle, visibleThreads };
 
 export function ThreadsPanel({ info, busy, onSelect, onChanged, drafts = new Map() }: {
   info: AppInfo; busy: boolean; onSelect?: (id: string) => Promise<void>;

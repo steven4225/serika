@@ -969,7 +969,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
         }
         const autonomous = entry === "desktop"
           ? desktopAutonomyEnabled
-          : entry === "telegram" && moduleConfig?.telegramAutonomy?.threadId === threadId && telegramAutonomyEnabled();
+          : entry === "telegram" && (!moduleConfig?.telegramAutonomy?.threadId || moduleConfig.telegramAutonomy.threadId === threadId) && telegramAutonomyEnabled();
         currentRun.foreground = { entry, autonomous, ...(request ? { request: structuredClone(request) } : {}) };
         return autonomous;
       },

@@ -107,15 +107,18 @@ export class DesktopRuntime {
     if (this.#telegram) throw new Error("Telegram already attached");
     this.#telegram = gateway;
   }
-  telegramStatus() {
-    return this.#telegramFailure
-      ? { ...telegramUnavailable(), available: true, connection: "failed" as const, lastError: this.#telegramFailure }
-      : this.#telegram?.status() ?? telegramUnavailable();
+  async telegramStatus() {
+    if (this.#telegramFailure) {
+      return { ...telegramUnavailable(), available: true, connection: "failed" as const, lastError: this.#telegramFailure };
+    }
+    if (this.#telegram && this.#available && !this.#changing) await this.#telegram.refreshThreadTitles().catch(() => undefined);
+    return this.#telegram?.status() ?? telegramUnavailable();
   }
   telegramFailed() {
     this.#telegramFailure = "Telegram 配置或记录无法读取，未接收消息。桌面助手仍可使用；请检查可信环境文件和通道状态文件后重启。不会重建绑定或重做执行。";
   }
   channelTelegramAutonomyEnabled() { return this.#available && this.#bridge.telegramAutonomyEnabled(); }
+  channelTelegramAutonomyThreadBound() { return this.#available && this.#bridge.telegramAutonomyThreadBound(); }
 
   async setTelegramAutonomyEnabled(input: TelegramAutonomySettingInput) {
     await this.#replaceConfig(async () => {
@@ -123,7 +126,12 @@ export class DesktopRuntime {
       if (!binding || binding.directory !== this.#bridge.info().projectDirectory) throw new Error("请先连接并核对当前工作区的 Telegram 私聊绑定");
       return changeTelegramAutonomySetting({
         configPath: this.#identity.configPath, input, cwd: this.#options.cwd, binding,
-        state: { enabled: this.#bridge.telegramAutonomyEnabled(), paused: this.#telegram?.autonomyPaused === true },
+        state: {
+          enabled: this.#bridge.telegramAutonomyEnabled(),
+          paused: this.#telegram?.autonomyPaused === true,
+          activeThreadId: this.#identity.threadId,
+          ownerThreadId: this.#telegram?.status().owner?.threadId,
+        },
       });
     });
     if (input.enabled) await this.#telegram?.setAutonomyPaused(false);
@@ -152,6 +160,12 @@ export class DesktopRuntime {
     return result.ok ? { ok: true as const, value: result.value?.recurringTask ?? null } : result;
   }
   channelScheduledTasks(input: TaskListInput) { return this.#channelTaskStore().list(input); }
+  channelListThreads() {
+    if (!this.#available) throw new Error(this.#recoveryError ?? "助手连接未恢复，请重新连接");
+    return this.listThreads();
+  }
+  channelSelectThread(threadId: string) { return this.selectThread(threadId); }
+  async channelCreateAndSelectThread() { await this.createThread(); return this.info().threadId; }
   async channelCreateThread() {
     this.#assertIdle();
     return createDesktopThread(this.#scope());

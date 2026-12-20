@@ -77,7 +77,7 @@ export interface TelegramAutonomyGrant {
   botId: number;
   userId: number;
   chatId: number;
-  threadId: string;
+  threadId?: string | undefined;
 }
 
 export interface AutomationConfig {
@@ -194,7 +194,7 @@ const tuiModuleConfigSchema = z.object({
     botId: z.number().int().positive().safe(),
     userId: z.number().int().positive().safe(),
     chatId: z.number().int().positive().safe(),
-    threadId: nonEmptyString,
+    threadId: nonEmptyString.optional(),
   }).strict().optional(),
   desktopAutonomy: z.object({ authorizedDirectory: nonEmptyString }).strict().optional(),
   fileAuthorizations: z.array(fileAuthorizationSchema).optional(),
@@ -507,7 +507,8 @@ async function resolveConfiguredMode(args: AssistantAssembly, configPath: string
     ...(config.telegramAutonomy?.authorizedDirectory === projectDirectory ? {
       telegramAutonomy: {
         directory: projectDirectory, botId: config.telegramAutonomy.botId,
-        userId: config.telegramAutonomy.userId, chatId: config.telegramAutonomy.chatId, threadId: config.telegramAutonomy.threadId,
+        userId: config.telegramAutonomy.userId, chatId: config.telegramAutonomy.chatId,
+        ...(config.telegramAutonomy.threadId !== undefined ? { threadId: config.telegramAutonomy.threadId } : {}),
       },
     } : {}),
     ...(config.desktopAutonomy?.authorizedDirectory === projectDirectory ? { desktopAutonomy: { directory: projectDirectory } } : {}),

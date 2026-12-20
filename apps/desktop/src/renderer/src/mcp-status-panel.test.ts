@@ -15,7 +15,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { contextOverview } from "../../shared/ui-contract.js";
 import { toListRunsResponse } from "../../shared/execution-records.js";
 import type { ResidentServiceState } from "../../shared/ui-contract.js";
-import { telegramUnavailable } from "../../shared/ui-contract.js";
+import { telegramUnavailable, type TelegramStatus } from "../../shared/ui-contract.js";
 import type { AppInfo, ExecutionRunRecord, ExecutionToolRecord } from "../../shared/ui-contract.js";
 import {
   CurrentMemoryDetails,
@@ -46,7 +46,9 @@ import {
   residentServiceLabel,
   settingsRefreshNeedsRemount,
   settingsRouteForInitial,
+  TelegramPanel,
   telegramConnectionLabel,
+  telegramOwnerSummary,
 } from "./personal/settings.js";
 import {
   PERSONAL_COMPACT_BREAKPOINT,
@@ -256,6 +258,26 @@ describe("settings panels: build, schedules, presets, memory, devices, services,
 
     assert.match(telegramConnectionLabel(telegramUnavailable()), /常驻助手/);
     assert.equal(telegramConnectionLabel({ ...telegramUnavailable(), available: true, lastError: null, enabled: true, connection: "online" }), "Telegram 已连接");
+    const uuid = "6f1c2a90-7b34-41d2-9abc-0d11e22f3344";
+    const tgStatus: TelegramStatus = {
+      ...telegramUnavailable(), available: true, tokenConfigured: true, enabled: true, connection: "online",
+      botUsername: "serika_test_bot", owner: { userId: 42, chatId: 42, name: "Owner", threadId: uuid },
+      activeThread: { threadId: uuid, title: "周末出行计划" }, autonomyEnabled: true, autonomyThreadBound: true,
+    };
+    assert.equal(telegramOwnerSummary(telegramUnavailable()), "");
+    assert.equal(telegramOwnerSummary(tgStatus), "已绑定：Owner · 当前对话：周末出行计划");
+    assert.equal(telegramOwnerSummary({ ...tgStatus, activeThread: { threadId: uuid, title: uuid } }), "已绑定：Owner · 当前对话：当前对话");
+    const prevTgWin = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = { runloom: { telegramStatus: async () => tgStatus, setTelegramAutonomyEnabled: async () => tgStatus, selectThread: async () => {} } };
+    try {
+      const tgHtml = renderToStaticMarkup(createElement(TelegramPanel, { busy: false, initialStatus: tgStatus }));
+      assert.match(tgHtml, /已绑定：Owner · 当前对话：周末出行计划/);
+      assert.equal(tgHtml.includes(uuid), false);
+      assert.match(tgHtml, /当前旧授权仅限原单条对话/);
+      assert.match(tgHtml, /升级为切换对话通用/);
+    } finally {
+      (globalThis as { window?: unknown }).window = prevTgWin;
+    }
     assert.equal(renderToStaticMarkup(createElement(RssPanel, { enabled: false, busy: false })), "");
     assert.match(renderToStaticMarkup(createElement(RssPanel, { enabled: true, busy: true })), /启用后台服务/);
     assert.equal(validPomodoroMinutes("25") && !validPomodoroMinutes("181"), true);
