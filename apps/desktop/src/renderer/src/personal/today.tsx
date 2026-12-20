@@ -188,7 +188,7 @@ export function ConversationSwitcher({ title, currentThreadId, threads, drafts, 
         <button type="button" className="ghost" onClick={() => {
           setOpen(false);
           onOpenAll();
-        }}>全部对话与详情</button>
+        }}>全部对话</button>
       </div>
     </div> : null}
   </div>;
@@ -558,7 +558,7 @@ export function buildTodayBrief(input: {
   if (summary.state === "disabled") {
     push(input.now, 5, { eyebrow: "任务", title: "工作任务未启用", body: { kind: "text", text: summary.message }, risk: null, actions: threadId ? [{ label: "聊聊这个", tone: "primary", target: threadTarget(threadId, "工作任务还没启用。我们用普通对话继续，先不创建任务。") }] : [] }, true);
   } else if (summary.state === "failed") {
-    push(input.now, 5, { eyebrow: "任务", title: "任务暂时读不出来", body: { kind: "text", text: humanError(summary.message, "任务读取失败。这不代表没有任务。") }, risk: "读取失败不代表没有任务。", actions: [] }, true);
+    push(input.now, 5, { eyebrow: "任务", title: "任务暂时读不出来", body: { kind: "text", text: humanError(summary.message, "任务读取失败，不代表没有任务。") }, risk: "不要据此判断没有任务，也不要重复创建。", actions: [] }, true);
   } else if (summary.state === "ready") {
     const active = input.tasks.filter((t) => ACTIVE_PHASES.has(workTaskPhase(t)));
     const directed = input.tasks.filter((t) => DIRECTION_PHASES.has(workTaskPhase(t)));

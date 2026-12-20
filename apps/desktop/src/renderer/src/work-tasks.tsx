@@ -377,7 +377,7 @@ export function useWorkTasks(enabled: boolean, busy: boolean, refreshToken: numb
         const list = await window.runloom.listWorkTasks();
         if (current !== request.current) return;
         if (!list.ok) {
-          setError(`${list.error.code}: ${list.error.message}`);
+          setError(`任务读取失败，不代表没有任务：${list.error.message}`);
           return;
         }
         setTasks(list.value);
@@ -397,7 +397,7 @@ export function useWorkTasks(enabled: boolean, busy: boolean, refreshToken: numb
             reread();
             return;
           }
-          setError(`${detail.error.code}: ${detail.error.message}`);
+          setError(`任务详情读取失败：${detail.error.message}`);
           return;
         }
         remember(detail.value.id);
@@ -405,7 +405,7 @@ export function useWorkTasks(enabled: boolean, busy: boolean, refreshToken: numb
         setTask(detail.value);
         setError(null);
       } catch {
-        if (current === request.current) setError("任务读取失败；旧内容不能用于操作，请重新读取。");
+        if (current === request.current) setError("任务读取失败，不代表没有任务；旧内容不能用于操作，请重新读取。");
       } finally {
         if (current === request.current) setLoading(false);
       }
@@ -868,12 +868,12 @@ export function TaskInbox({ enabled, busy, canAcknowledge = true, focus, onResul
         onResultsRead?.();
       } else {
         setPage(null);
-        setError(`${result.error.code}: ${result.error.message}`);
+        setError(`结果读取失败，不代表没有结果：${result.error.message}`);
       }
     } catch (cause) {
       if (request === generation.current) {
         setPage(null);
-        setError(`结果读取失败：${String(cause)}`);
+        setError(`结果读取失败，不代表没有结果：${String(cause)}`);
       }
     } finally {
       if (request === generation.current) setLoading(false);
@@ -906,7 +906,7 @@ export function TaskInbox({ enabled, busy, canAcknowledge = true, focus, onResul
         onResultOpened?.(result.value);
         onResultsRead?.();
       } else {
-        setError(`${result.error.code}: ${result.error.message}`);
+        setError(`详情读取失败：${result.error.message}`);
       }
     } catch (cause) {
       if (request === generation.current) setError(`详情读取失败：${String(cause)}`);
@@ -924,7 +924,7 @@ export function TaskInbox({ enabled, busy, canAcknowledge = true, focus, onResul
     try {
       const result = await window.runloom.acknowledgeTaskResult(id);
       if (!result.ok) {
-        setError(`${result.error.code}: ${result.error.message}`);
+        setError(`标为已读没有完成：${result.error.message}`);
         return;
       }
       setNotice("已标为已读。原始结果仍保留；不会重新执行任务。");
@@ -955,7 +955,7 @@ export function TaskInbox({ enabled, busy, canAcknowledge = true, focus, onResul
     <p className="hint">提醒、日报、资讯和定时 Skill 的结果都在这里。没有变化的检查可不通知；失败与中断不会被当成“没有内容”。</p>
     {!enabled ? <p className="hint">当前未连接工作区，不能读取定时结果。</p> : null}
     {loading ? <p role="status">正在读取结果…</p> : null}
-    {error ? <p className="error" role="alert">{error}。读取失败不代表没有结果。</p> : null}
+    {error ? <p className="error" role="alert">{error}</p> : null}
     {notice ? <p role="status">{notice}</p> : null}
     {enabled && !loading && !error && page?.tasks.length === 0 ? <p>没有未读的定时结果。排期中的任务不在此列表。</p> : null}
     {page?.tasks.map((task) => {
@@ -1065,7 +1065,7 @@ export function ReminderHome({ rows, other, truncated, loading, error, pendingCa
     <div className="card-head"><span>我的提醒</span></div>
     <p className="hint">已经设好的提醒在这里。到点后的结果在下面，不用再进设置。</p>
     {loading ? <p role="status">正在读取提醒…</p> : null}
-    {error ? <p className="error" role="alert">{error}。读取失败不代表没有提醒。</p> : null}
+    {error ? <p className="error" role="alert">{error}</p> : null}
     {!loading && !error && rows.length === 0 ? <p>还没有提醒。在对话里直接说，例如「每天 9:00 提醒我喝水」。</p> : null}
     {rows.map((row) => <div className="capability-row" key={`${row.kind}:${row.id}`}>
       <div><strong>{row.subject}</strong><p>{row.when} · {row.status}</p></div>
@@ -1108,7 +1108,7 @@ export function RemindersPanel({ enabled, busy, identity, refreshSequence }: { e
       if (!result.ok) {
         setRows([]);
         setOther(0);
-        setError(`${result.error.code}: ${result.error.message}`);
+        setError(`提醒读取失败，不代表没有提醒：${result.error.message}`);
         return;
       }
       const view = reminderRows(result.value, reminderClock());
@@ -1161,7 +1161,7 @@ export function RemindersPanel({ enabled, busy, identity, refreshSequence }: { e
       const result = await window.runloom.changeAutomationSchedule(action);
       if (captured !== context.current) return;
       if (!result.ok) {
-        setError(`${result.error.code}: ${result.error.message}`);
+        setError(`取消没有完成：${result.error.message}`);
       } else {
         setPendingCancel(null);
         await reload();

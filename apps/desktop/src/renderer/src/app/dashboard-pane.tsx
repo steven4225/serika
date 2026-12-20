@@ -184,8 +184,8 @@ export function DashboardPane(p: DashboardPaneProps) {
               <CapabilitiesPanel info={info} modules={modulesForSettingsRoute("advanced", info.modules)} busy={busy} initialError={p.initialSettings === "modules" ? p.initialSettingsError : null} />
               <RowGroup>
                 <NavigationRow title="上下文与压缩" description="查看长对话预算和压缩状态。" onOpen={() => p.openSettings("context")} />
-                <NavigationRow title="执行记录与用量" description="核对工具回执、未知效果和模型调用。" onOpen={() => p.openSettings("records")} />
-                <NavigationRow title="对话与历史" description="查找、登记或恢复当前工作区的旧对话。" onOpen={() => p.openDetails("threads")} />
+                <NavigationRow title="执行记录" description="核对工具回执、未知效果和模型调用。" onOpen={() => p.openSettings("records")} />
+                <NavigationRow title="全部对话" description="查找、登记或恢复当前工作区的旧对话。" onOpen={() => p.openDetails("threads")} />
               </RowGroup>
               <details className="card"><summary>命令与诊断</summary><div className="serika-command-list">{info.commands.map((name) => <button type="button" className="ghost" key={name} disabled={busy} onClick={() => {
                 p.setInput(`/${name} `);
@@ -217,7 +217,7 @@ export function DashboardPane(p: DashboardPaneProps) {
         <div hidden={detailTab !== "memory"}>
           {info ? <MemoryPanel key={`${info.workspaceRoot}:${info.threadId}`} memory={info.memory} temporaryThread={info.temporaryThread} libraryAvailable={info.memoryLibrary === true} onManage={() => p.openSettings("memory")} threadId={info.threadId} controllerIdle={!busy} refreshToken={p.memoryRefresh} /> : null}
         </div>
-        <div hidden={detailTab !== "pomodoro"}>{info ? (info.pomodoroControls === true ? <PomodoroPanel enabled={info.commands.includes("pomodoro")} busy={busy} output={p.output} /> : <p role="status">当前助手宿主仍是旧版本，请加载新版本后使用番茄钟。</p>) : null}</div>
+        <div hidden={detailTab !== "pomodoro"}>{info ? (info.pomodoroControls === true ? <PomodoroPanel enabled={info.commands.includes("pomodoro")} busy={busy} output={p.output} /> : <p role="status">需要更新 Serika 后才能使用番茄钟。</p>) : null}</div>
       </div>
     </section>
   </section>;

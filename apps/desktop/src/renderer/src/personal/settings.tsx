@@ -349,7 +349,7 @@ export function McpStatusPanel({ info }: { info: AppInfo }) {
     return <section className="setting-block" aria-label="静态 MCP 扩展">
       <div className="setting-head"><strong>静态 MCP 扩展</strong><span className="capability-status">未就绪</span></div>
       {unavailable ? <p className="error" role="status">连接未恢复。以下状态来自上次连接，不能当作当前生效状态。</p> : null}
-      <p className="hint">未收到宿主能力状态，请重新连接后再查看静态 MCP 扩展。</p>
+      <p className="hint">暂时读不到扩展状态，请重新连接后再查看静态 MCP 扩展。</p>
     </section>;
   }
   const servers = mcp.state === "unsupported_dynamic_registration" ? [] : mcp.servers;
