@@ -54,11 +54,13 @@ import {
   PERSONAL_COMPACT_BREAKPOINT,
   PERSONAL_SIDEBAR_KEY,
   PERSONAL_SPLIT_KEY,
+  backFrom,
+  backLabel,
   clampChatFraction,
   dashboardTabForDetail,
-  detailBackTarget,
   loadChatFraction,
   loadSidebarOpen,
+  pagesAfterOpen,
 } from "./personal/today.js";
 import {
   ModelUsagePanel,
@@ -127,8 +129,11 @@ describe("MCP status, execution timelines, model usage, and split-pane layout", 
     assert.equal(loadSidebarOpen(null), true);
     assert.equal(dashboardTabForDetail("home"), "设置");
     assert.equal(dashboardTabForDetail("pomodoro"), "手札");
-    assert.equal(dashboardTabForDetail("reminders"), null);
-    assert.equal(detailBackTarget("arrangements"), "reminders");
+    assert.equal(dashboardTabForDetail("reminders"), "手札");
+    assert.equal(dashboardTabForDetail("arrangements"), "手札");
+    const reminderStack = pagesAfterOpen({ stack: [], current: { tab: "reminders", route: "home" }, next: { tab: "arrangements", route: "home" }, fresh: false });
+    assert.equal(backLabel(reminderStack), "返回提醒");
+    assert.deepEqual(backFrom(reminderStack).page, { tab: "reminders", route: "home" });
     assert.equal(SETTINGS_OTHER_ROWS.some((r) => r.route === "advanced"), true);
   });
 

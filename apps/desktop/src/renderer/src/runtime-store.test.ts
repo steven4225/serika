@@ -383,9 +383,9 @@ describe("RuntimeStore state transitions, receipts, history pagination, and star
     const renderAppr = (p: PendingApproval) =>
       renderToStaticMarkup(createElement(ApprovalCard, { approval: p, deciding: false, onDecision: () => { throw new Error("no auto"); } }));
     const baseAppr: PendingApproval = { approvalId: "a1", toolCallId: "c1", toolName: "computer_observe", input: { bundleId: "com.apple.TextEdit" }, preview: "" };
-    assert.match(renderAppr(baseAppr), /class="allow" disabled=""/);
+    assert.match(renderAppr(baseAppr), /class="btn-primary" disabled=""/);
     assert.match(renderAppr({ ...baseAppr, toolName: "task_reschedule" }), /正在生成预览/);
-    assert.doesNotMatch(renderAppr({ ...baseAppr, preview: "观察窗口" }), /class="allow" disabled=""/);
+    assert.doesNotMatch(renderAppr({ ...baseAppr, preview: "观察窗口" }), /class="btn-primary" disabled=""/);
     assert.match(renderAppr({ ...baseAppr, toolName: "read_file", preview: "读 a.txt", remember: { label: "本次对话内不再询问 read_file" } }), /允许并在本次对话内记住/);
     const oneShotAppr = renderAppr({ ...baseAppr, toolName: "read_file", preview: "读 a.txt" });
     assert.match(oneShotAppr, /等你确认：读取文件[\s\S]*只批准这一次；如有沿用，以下方说明为准/);

@@ -17,6 +17,7 @@ interface ActiveNavigationRun {
   source: DesktopThread;
   blocked: boolean;
   stagedThreadId?: string | undefined;
+  createdThread?: DesktopThread | undefined;
 }
 
 interface ArmedThreadSwitch {
@@ -47,7 +48,7 @@ export class DesktopThreadNavigation implements ThreadNavigationHost {
     preemptBackground: () => Promise<void>;
     beginSwitchState: () => void;
     applySwitch: (threadId: string) => Promise<void>;
-    settleWithoutSwitch: (error?: string) => void;
+    settleWithoutSwitch: (error: string, runId: string) => void;
   }) {}
 
   async withChannelContext<T>(context: { task: boolean; forwarded: boolean }, fn: () => Promise<T>): Promise<T> {
@@ -141,17 +142,20 @@ export class DesktopThreadNavigation implements ThreadNavigationHost {
       };
     }
     if (target.action === "create") {
-      let created: DesktopThread;
-      try {
-        created = await this.deps.createThreadTarget();
-      } catch {
-        return {
-          ok: false,
-          error: {
-            code: "THREAD_CREATE_FAILED",
-            message: "当前工作区对话数量已达上限或无法创建新对话，未切换对话。",
-          },
-        };
+      let created = active.createdThread;
+      if (!created) {
+        try {
+          created = await this.deps.createThreadTarget();
+        } catch {
+          return {
+            ok: false,
+            error: {
+              code: "THREAD_CREATE_FAILED",
+              message: "当前工作区对话数量已达上限或无法创建新对话，未切换对话。",
+            },
+          };
+        }
+        active.createdThread = created;
       }
       active.stagedThreadId = created.threadId;
       return {
@@ -214,15 +218,18 @@ export class DesktopThreadNavigation implements ThreadNavigationHost {
     }
     if (message.type === "state") {
       if (this.#preparing) return true;
-      if (message.state.kind === "idle" && this.#armed) {
-        const armed = this.#armed;
-        this.#armed = undefined;
-        this.#preparing = true;
-        this.deps.beginSwitchState();
-        this.#applying = this.#executeArmed(armed).finally(() => {
-          this.#applying = undefined;
-        });
-        return true;
+      if (message.state.kind === "idle") {
+        this.#active = undefined;
+        if (this.#armed) {
+          const armed = this.#armed;
+          this.#armed = undefined;
+          this.#preparing = true;
+          this.deps.beginSwitchState();
+          this.#applying = this.#executeArmed(armed).finally(() => {
+            this.#applying = undefined;
+          });
+          return true;
+        }
       }
     }
     return false;
@@ -240,13 +247,13 @@ export class DesktopThreadNavigation implements ThreadNavigationHost {
         !receipt.tools.some((item) => item.status === "unknown" || item.status === "started");
       if (!cleanCompletion) {
         this.#preparing = false;
-        this.deps.settleWithoutSwitch("本轮存在结果未知或未完成的操作，已保留在当前对话以便核对。");
+        this.deps.settleWithoutSwitch("本轮存在结果未知或未完成的操作，已保留在当前对话以便核对。", armed.runId);
         return;
       }
       await this.deps.preemptBackground();
       if (this.deps.currentIdentity().threadId !== armed.source.threadId || !this.deps.isIdle()) {
         this.#preparing = false;
-        this.deps.settleWithoutSwitch("会话状态已变化，未自动切换对话。");
+        this.deps.settleWithoutSwitch("会话状态已变化，未自动切换对话。", armed.runId);
         return;
       }
       this.#preparing = false;
@@ -254,7 +261,7 @@ export class DesktopThreadNavigation implements ThreadNavigationHost {
       await transition;
     } catch (error) {
       this.#preparing = false;
-      this.deps.settleWithoutSwitch(error instanceof Error ? error.message : "对话切换未完成");
+      this.deps.settleWithoutSwitch(error instanceof Error ? error.message : "对话切换未完成", armed.runId);
     }
   }
 }

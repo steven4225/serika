@@ -398,11 +398,11 @@ export function FormalMemories({ enabled, controllerIdle, refreshToken }: { enab
             <p className="error">删除后不能撤销。旧对话不会因此删除。</p>
             <div className="actions">
               <button className="ghost" disabled={busy} onClick={() => setConfirmDelete(false)}>取消</button>
-              <button className="deny" disabled={!ready} onClick={() => void apply({ id: current.id, expectedRevision: current.revision ?? 1, operation: "delete" }, "已删除这条记忆。")}>确认删除</button>
+              <button className="btn-danger" disabled={!ready} onClick={() => void apply({ id: current.id, expectedRevision: current.revision ?? 1, operation: "delete" }, "已删除这条记忆。")}>确认删除</button>
             </div>
           </section> : editText !== null ? <div className="actions">
             <button className="ghost" disabled={busy} onClick={() => setEditText(null)}>取消</button>
-            <button className="allow" disabled={!ready || !editText.trim() || editText === current.text} onClick={() => void apply({ id: current.id, expectedRevision: current.revision ?? 1, operation: "correct", text: editText }, "已保存。")}>保存</button>
+            <button className="btn-primary" disabled={!ready || !editText.trim() || editText === current.text} onClick={() => void apply({ id: current.id, expectedRevision: current.revision ?? 1, operation: "correct", text: editText }, "已保存。")}>保存</button>
           </div> : <div className="memory-quick-actions">
             <button type="button" className="ghost" disabled={!ready || !current.text} onClick={() => {
               setNotice(null);

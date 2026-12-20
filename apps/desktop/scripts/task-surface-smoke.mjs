@@ -110,7 +110,7 @@ async function openWorkTask(page) {
 }
 
 async function allowPending(page, assertCreate) {
-  const button = page.locator('button.allow', { hasText: /允许本次调用|确认保存/ }).first();
+  const button = page.locator('button.btn-primary', { hasText: /允许本次调用|确认保存/ }).first();
   await expect(button).toBeEnabled();
   const preview = await page.locator('.approval .prompt').innerText().catch(() => '');
   if (assertCreate && preview.includes('改动范围可接受')) {
@@ -125,7 +125,7 @@ async function allowPending(page, assertCreate) {
 async function until(page, done, assertCreate = false) {
   const deadline = Date.now() + 90_000;
   while (Date.now() < deadline) {
-    const pending = await page.locator('button.allow', { hasText: /允许本次调用|确认保存/ }).count();
+    const pending = await page.locator('button.btn-primary', { hasText: /允许本次调用|确认保存/ }).count();
     if (pending) { await allowPending(page, assertCreate); continue; }
     if (await done()) return;
     await page.waitForTimeout(200);
