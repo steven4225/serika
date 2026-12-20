@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resolveTuiModuleConfig } from '@serika/assistant/internal/tui-module-config.js';
@@ -66,7 +66,7 @@ test('memory snapshots isolate clones, errors redact secrets, approver waits for
   approve(ev);
   assert.equal(approvals.length, 1);
 
-  const root = await mkdtemp(join(tmpdir(), 'serika-eval-e2e-test-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'serika-eval-e2e-test-')));
   try {
     const workspace = join(root, 'workspace');
     await mkdir(join(workspace, '.runloom'), { recursive: true });
