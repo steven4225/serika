@@ -15,11 +15,43 @@ async function installFixture() {
   const applicationsDirectory = join(root, "Applications");
   const bundle = async (version, owner = desktop) => {
     const path = join(owner, "dist", `local-${version}`, "Serika.app");
-    await mkdir(join(path, "Contents/Resources"), { recursive: true });
+    const helperDir = join(path, "Contents/Resources/Serika Notifications.app/Contents/MacOS");
+    await mkdir(join(path, "Contents/MacOS"), { recursive: true });
+    await mkdir(join(path, "Contents/Resources/app"), { recursive: true });
+    await mkdir(helperDir, { recursive: true });
+    await mkdir(join(owner, "out/main"), { recursive: true });
+    await mkdir(join(owner, "out/preload"), { recursive: true });
+    await mkdir(join(owner, "out/renderer"), { recursive: true });
+    await writeFile(join(path, "Contents/Info.plist"), "<plist/>");
+    await writeFile(join(path, "Contents/MacOS/Serika"), "#!/bin/sh\n", { mode: 0o755 });
+    await writeFile(join(path, "Contents/Resources/app/package.json"), JSON.stringify({ name: "@aisdk-agent/desktop", main: "index.cjs" }));
+    await writeFile(join(path, "Contents/Resources/app/index.cjs"), "module.exports = {};\n");
+    await writeFile(join(helperDir, "SerikaNotifications"), "#!/bin/sh\n", { mode: 0o755 });
     await writeFile(join(path, "Contents/Resources/serika-local.json"), JSON.stringify({ desktop: owner, version }));
+    await writeFile(join(owner, "out/main/index.js"), "export {};\n");
+    await writeFile(join(owner, "out/main/resident-entry.js"), "export {};\n");
+    await writeFile(join(owner, "out/preload/index.cjs"), "module.exports = {};\n");
+    await writeFile(join(owner, "out/renderer/index.html"), "<!doctype html><title>Serika</title>\n");
+    await writeFile(join(owner, "out/main/build-identity.json"), JSON.stringify({
+      schemaVersion: 1,
+      id: "0123456789abcdef",
+      version: "0.1.0",
+      builtAt: "2026-12-20T00:00:00.000Z",
+      frontendSource: { revision: null, dirty: null },
+      backendSource: { revision: null, dirty: null },
+      backendDistFingerprint: "a".repeat(64),
+    }));
     return path;
   };
-  return { root, desktop, applicationsDirectory, bundle };
+  return {
+    root,
+    desktop,
+    applicationsDirectory,
+    bundle,
+    verifySignature: () => {},
+    registerHelper: () => {},
+    unregister: () => {},
+  };
 }
 
 test("local launcher registers task-result scheme once, preserves cached markers, and rejects foreign checkouts", async () => {
