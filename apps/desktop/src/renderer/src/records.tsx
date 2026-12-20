@@ -225,7 +225,7 @@ export function RecordsPanel({ records, detail, onRefresh, onOpen, onBack, focus
     <div className="card-head">
       {selectedId ? <button className="ghost" onClick={onBack}>返回执行列表</button> : <span>执行记录</span>}
       <span className="hint">步骤、确认与工具回执 · 不自动重放</span>
-      <button className="ghost" onClick={onRefresh} disabled={records.status === "loading"}>刷新</button>
+      <button className="btn-secondary" onClick={onRefresh} disabled={records.status === "loading"}>刷新</button>
     </div>
     {records.status === "loading" ? <div className="muted">正在读取执行记录…</div> : null}
     {records.status === "unavailable" ? <div className="error">{EXECUTION_RECORDS_UNAVAILABLE}{records.message ? <div className="hint">{records.message}</div> : null}</div> : null}

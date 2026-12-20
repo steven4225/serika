@@ -196,7 +196,7 @@ export function DashboardPane(p: DashboardPaneProps) {
                 <Identity info={info} />
                 <dl className="session-facts"><dt>配置</dt><dd>{info.configPath ?? "未指定"}</dd><dt>工作区</dt><dd>{info.workspaceRoot ?? "未配置"}</dd><dt>对话记录</dt><dd>{info.directory}</dd></dl>
               </section>
-              <details className="card"><summary>已保存的项目进度</summary><button className="ghost" disabled={busy} onClick={() => void window.runloom.home().then((res) => {
+              <details className="card"><summary>已保存的项目进度</summary><button className="btn-secondary" disabled={busy} onClick={() => void window.runloom.home().then((res) => {
                 if (!res.ok) setError(commandError(res));
               }).catch(() => setError("概览读取失败"))}>刷新</button><HomeBody view={p.homeView} /></details>
             </> : null}

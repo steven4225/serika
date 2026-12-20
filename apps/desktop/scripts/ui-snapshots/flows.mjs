@@ -166,7 +166,7 @@ await scenario("steer-recheck", async ({ p, shot, send }) => {
 await scenario("brief-continue", async ({ p, shot }) => {
   await p.getByRole("button", { name: "手札", exact: true }).last().click({ timeout: 2000 });
   await p.waitForTimeout(500);
-  await p.locator(".today-chat-button").first().click({ timeout: 2000 });
+  await p.locator(".today-actions .btn-primary").first().click({ timeout: 2000 });
   await p.waitForTimeout(1000);
   await shot("continued");
 });

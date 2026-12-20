@@ -63,7 +63,7 @@ export function ThreadsPanel({ info, busy, onSelect, onChanged, drafts = new Map
     : threads;
   const shown = visibleThreads(matched, info.threadId, drafts, showEmpty);
   return <section className="thread-list">
-    <div className="thread-search"><label htmlFor="conversation-search">搜索对话</label><input id="conversation-search" type="search" autoComplete="off" maxLength={200} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="输入聊过的内容或任务关键词" /><button className="ghost" disabled={working || loading} onClick={() => void refresh()}>刷新</button></div>
+    <div className="thread-search"><label htmlFor="conversation-search">搜索对话</label><input id="conversation-search" type="search" autoComplete="off" maxLength={200} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="输入聊过的内容或任务关键词" /><button className="btn-secondary" disabled={working || loading} onClick={() => void refresh()}>刷新</button></div>
     {info.identitySource === "explicit" ? <p className="hint">这次启动使用了环境变量指定的会话。移除 RUNLOOM_THREAD / RUNLOOM_TRANSCRIPTS 覆盖后，才按列表里的选择启动。</p> : null}
     {error ? <p role="alert" className="error">{error}</p> : null}
     <p className="thread-list-caption">{query ? "搜索当前工作区已登记的完整对话正文和任务目标" : "最近使用的对话"}{busy ? " · 当前处理结束后可切换" : ""}</p>

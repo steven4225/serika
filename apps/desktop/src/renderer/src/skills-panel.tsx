@@ -161,7 +161,7 @@ export function AutomationPanel({ busy, identity, onRun, refreshSequence }: { bu
   const selected = textSkills.find((skill) => skill.id === draft.skillId);
 
   return <section className="card" aria-label="其他定时安排">
-    <div className="card-head"><span>其他定时安排</span><button className="ghost" disabled={loading || working} onClick={() => void reload()}>刷新安排</button></div>
+    <div className="card-head"><span>其他定时安排</span><button className="btn-secondary" disabled={loading || working} onClick={() => void reload()}>刷新安排</button></div>
     <p className="hint">同一份 Skill 可以手动执行、由对话事件触发或按时间执行。排期不会授予工具权限，也不会自动使用对话或长期记忆。</p>
     {loading ? <p role="status">正在读取安排…</p> : null}
     {error ? <FailureAlert text={error} /> : null}
@@ -346,7 +346,7 @@ export function RssPanel({ enabled, busy, showInbox = true }: { enabled: boolean
   if (!enabled) return null;
   const disabled = busy || pending;
   return <section className="card rss-panel">
-    <div className="card-head"><span>资讯订阅</span><button className="ghost" disabled={pending} onClick={() => {
+    <div className="card-head"><span>资讯订阅</span><button className="btn-secondary" disabled={pending} onClick={() => {
       setPreview(null);
       void reload();
     }}>刷新</button></div>
@@ -402,7 +402,7 @@ export function RssPanel({ enabled, busy, showInbox = true }: { enabled: boolean
       </div> : null}
     </details>
     {showInbox ? <>
-      <div className="card-head"><span>未确认的资讯结果</span><button className="ghost" disabled={pending} onClick={() => void reloadInbox()}>刷新结果</button></div>
+      <div className="card-head"><span>未确认的资讯结果</span><button className="btn-secondary" disabled={pending} onClick={() => void reloadInbox()}>刷新结果</button></div>
       <p className="hint">已排期 ≠ 已执行 ≠ 已收到通知。completed 只表示 Run 正常结束，不保证内容正确。</p>
       {inboxError ? <p role="alert">{inboxError}</p> : null}
       {inbox?.tasks.length === 0 ? <p>没有未确认的资讯结果。</p> : null}
