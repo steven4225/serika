@@ -20,7 +20,8 @@ export default defineConfig({
     }],
   },
   preload: {
-    plugins: [externalizeDepsPlugin()],
+    // Sandboxed preload scripts can only require("electron"); inline workspace imports so unused re-exports tree-shake out.
+    plugins: [externalizeDepsPlugin({ exclude: ["@serika/assistant"] })],
     build: {
       rollupOptions: {
         // Electron sandboxed preload scripts must be CommonJS. The package is
