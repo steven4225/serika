@@ -39,6 +39,7 @@ import {
   type DesktopIdentityResolution,
 } from "./desktop-identity.js";
 import { RuntimeBridge, TeeOutput, type Send } from "./runtime-bridge.js";
+import { DesktopThreadNavigation } from "./desktop-thread-navigation.js";
 import type { TelegramGateway } from "./telegram-gateway.js";
 
 interface Options {
@@ -61,8 +62,13 @@ export class DesktopRuntime {
   #telegram: TelegramGateway | undefined;
   #telegramFailure: string | undefined;
   #sourceBarrier: ((record: RunRecord) => Promise<void>) | undefined;
+  #threadNavigation: DesktopThreadNavigation;
   #channelListeners = new Set<Send>();
   #send: Send = (message) => {
+    if (this.#threadNavigation.interceptBridgeMessage(message)) return;
+    this.#broadcast(message);
+  };
+  #broadcast: Send = (message) => {
     for (const listener of this.#channelListeners) listener(message);
     this.#options.send(message);
   };
@@ -70,6 +76,19 @@ export class DesktopRuntime {
   private constructor(options: Options) {
     this.#options = options;
     this.#pomodoroService = options.pomodoroService ?? createPomodoroService();
+    this.#threadNavigation = new DesktopThreadNavigation({
+      currentIdentity: () => ({ threadId: this.#identity.threadId, transcriptDirectory: this.#identity.transcriptDirectory }),
+      listThreads: (query) => this.listThreads(query),
+      isIdle: () => this.#available && !this.#changing && this.#bridge.snapshot().state.kind === "idle",
+      applySwitch: async (target) => {
+        if (target.action === "create") await this.createThread({ preserveDraft: true });
+        else await this.selectThread(target.threadId);
+      },
+      settleWithoutSwitch: (error) => {
+        if (error) this.#broadcast({ type: "error", message: error });
+        if (this.#available) this.#broadcast({ type: "state", state: this.#bridge.snapshot().state });
+      },
+    });
   }
 
   static async create(options: Options): Promise<DesktopRuntime> {
@@ -152,7 +171,14 @@ export class DesktopRuntime {
       this.#channelListeners.delete(listener);
     };
   }
-  channelSnapshot() { return { info: this.info(), snapshot: this.#bridge.snapshot() }; }
+  channelSnapshot() {
+    const snapshot = this.#bridge.snapshot();
+    const switching = this.#changing || this.#threadNavigation.isSwitching();
+    return {
+      info: this.info(),
+      snapshot: switching ? { ...snapshot, state: { kind: "command" as const, name: "thread-switch" } } : snapshot,
+    };
+  }
   #channelTaskStore() { return createTaskStore(assistantDataPaths(this.#dataDir()).tasks); }
   channelScheduledTask(id: string) { return this.#channelTaskStore().get(id); }
   async channelRecurringTask(id: string) {
@@ -178,27 +204,33 @@ export class DesktopRuntime {
   async channelRun(
     threadId: string, text: string, task: boolean,
     bind: (record: RunRecord, taskId: string | null) => Promise<void>,
-    options?: { receivedAt?: string; memoryConsolidation?: "exclude" },
+    options?: { receivedAt?: string; memoryConsolidation?: "exclude"; forwarded?: true },
   ) {
     let response: Awaited<ReturnType<RuntimeBridge["run"]>> = { ok: false, reason: "starting" };
     await this.#replace(() => selectDesktopThread(this.#scope(), threadId), true, undefined, async () => {
-      let taskId: string | null = null;
-      this.#sourceBarrier = (record) => bind(record, taskId);
-      try {
-        if (task) {
-          const created = await this.#bridge.createWorkTask({
-            goal: text,
-            acceptance: [{ id: "user-quality", description: "用户确认任务结果符合需求", required: true, method: "human", verification: { kind: "human" } }],
-          });
-          if (!created.ok) throw new Error("工作任务未能保存，未启动执行");
-          taskId = created.value.id;
-          response = await this.#bridge.runWorkTaskFromChannel({ id: taskId, expectedRevision: created.value.revision });
-        } else {
-          response = await this.#bridge.runFromChannel(text, options);
+      await this.#threadNavigation.withChannelContext({ task, forwarded: options?.forwarded === true }, async () => {
+        let taskId: string | null = null;
+        this.#sourceBarrier = (record) => bind(record, taskId);
+        try {
+          if (task) {
+            const created = await this.#bridge.createWorkTask({
+              goal: text,
+              acceptance: [{ id: "user-quality", description: "用户确认任务结果符合需求", required: true, method: "human", verification: { kind: "human" } }],
+            });
+            if (!created.ok) throw new Error("工作任务未能保存，未启动执行");
+            taskId = created.value.id;
+            response = await this.#bridge.runWorkTaskFromChannel({ id: taskId, expectedRevision: created.value.revision });
+          } else {
+            const runOptions = {
+              ...(options?.receivedAt ? { receivedAt: options.receivedAt } : {}),
+              ...(options?.memoryConsolidation ? { memoryConsolidation: options.memoryConsolidation } : {}),
+            };
+            response = await this.#bridge.runFromChannel(text, runOptions);
+          }
+        } finally {
+          this.#sourceBarrier = undefined;
         }
-      } finally {
-        this.#sourceBarrier = undefined;
-      }
+      });
     });
     return response;
   }
@@ -248,12 +280,15 @@ export class DesktopRuntime {
       ...(selectedModel.backgroundModel ? { backgroundModel: selectedModel.backgroundModel } : {}),
       output, env: this.#options.env, cwd: this.#options.cwd,
       project: await selectProject({ dataDirectory, defaultDirectory: config.configuredProjectDirectory }),
-      pomodoroService: this.#pomodoroService, allowDirectoryTaskReads: true,
+      pomodoroService: this.#pomodoroService, threadNavigation: this.#threadNavigation, allowDirectoryTaskReads: true,
       desktopAutonomyHost: { home: this.#options.applicationHome },
       onHomeSnapshot: (snapshot) => output.homeSnapshot(snapshot),
       onModuleNotification: (notification) => output.moduleNotification(notification),
       authorizeTelegramAutonomy: (grant) => this.#telegram?.matchesAutonomyGrant(grant) === true,
-      beforePrimaryRunCreate: (record) => this.#sourceBarrier?.(record) ?? Promise.resolve(),
+      beforePrimaryRunCreate: async (record) => {
+        this.#threadNavigation.onPrimaryRunCreate(record);
+        await this.#sourceBarrier?.(record);
+      },
       afterTaskArrangementSaved: (saved) => this.#telegram?.arrangementSaved(saved) ?? Promise.resolve(),
       taskArrangementDestination: () => this.#telegram?.arrangementDestination() ?? null,
       ...(this.#options.taskAutomation ? { taskAutomation: this.#options.taskAutomation } : {}),
@@ -546,6 +581,7 @@ export class DesktopRuntime {
   shutdown(): Promise<void> {
     return (this.#shutdown ??= (async () => {
       await this.#telegram?.close();
+      await this.#threadNavigation.settle();
       await this.#transition?.catch(() => undefined);
       try {
         if (this.#available) await this.#bridge.shutdown();

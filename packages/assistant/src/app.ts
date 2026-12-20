@@ -74,6 +74,7 @@ import { beginRoundOutputTiming } from "./round-output-timing.js";
 import type { ModelPurpose } from "./model-usage.js";
 import { createWebModule } from "./modules/web-module.js";
 import { createComputerModule } from "./modules/computer-module.js";
+import { createThreadNavigationModule, type ThreadNavigationHost } from "./modules/thread-navigation-module.js";
 import { assembleMcp } from "./modules/mcp-module.js";
 import { capabilityStatus, formatCapabilityStatus, formatCapabilitySummary, scrubCapabilityTools, type CapabilityStatus } from "./capability-status.js";
 import { RecipeStore } from "./recipe-store.js";
@@ -138,6 +139,7 @@ export interface RuntimeAppOptions {
   afterTaskArrangementSaved?: (saved: SavedTaskArrangement) => Promise<void>;
   taskArrangementDestination?: () => string | null;
   pomodoroService?: PomodoroService;
+  threadNavigation?: ThreadNavigationHost;
   beforePrimaryRunCreate?: (record: RunRecord) => Promise<void>;
   demoTools?: boolean;
 }
@@ -238,8 +240,17 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
     foreground: undefined, workTaskMessage: undefined, workTask: undefined, memorySource: undefined,
     ordinaryUser: undefined, readMaterialMessageId: undefined, readMaterials: [], resume: undefined,
   };
+  const threadNavAllowed = () =>
+    currentRun.workTask === undefined &&
+    currentRun.ordinaryUser !== undefined &&
+    (currentRun.foreground?.entry === "desktop" || currentRun.foreground?.entry === "telegram") &&
+    options.threadNavigation?.canNavigate?.() !== false;
   const visibleToolNames = (names: readonly string[]) => names.filter(name =>
-    name !== "work_task_create" || (currentRun.workTask === undefined && currentRun.ordinaryUser !== undefined));
+    name === "work_task_create"
+      ? (currentRun.workTask === undefined && currentRun.ordinaryUser !== undefined)
+      : name === "thread_list" || name === "thread_switch"
+        ? threadNavAllowed()
+        : true);
   const taskTrust = createTaskTrust();
   const foregroundHerdr = moduleConfig?.enabled.terminal && options.desktopAutonomyHost && projectDirectory
     ? new ForegroundHerdrTargets({
@@ -464,6 +475,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
           },
         } : {}),
       }))] : []),
+      ...(options.threadNavigation ? [createThreadNavigationModule({ host: options.threadNavigation, allowed: threadNavAllowed })] : []),
     ], { notify: notifyModule }) : undefined;
   } catch (error) {
     mcp?.dispose();
