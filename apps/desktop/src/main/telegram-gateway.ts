@@ -1630,7 +1630,10 @@ export class TelegramGateway {
             saved.taskId = taskId;
           });
         },
-        { ...(input.receivedAt ? { receivedAt: input.receivedAt } : {}), ...(input.forwarded ? { memoryConsolidation: "exclude" } : {}) },
+        {
+          ...(input.receivedAt ? { receivedAt: input.receivedAt } : {}),
+          ...(input.forwarded ? { memoryConsolidation: "exclude" as const, forwarded: true as const } : {}),
+        },
       );
       if (!result.ok) await settleFailure("本条未启动执行；请查看桌面连接或任务错误，不会自动重试。");
     } catch {

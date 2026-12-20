@@ -63,6 +63,8 @@ export const BUILTIN_RESERVED_TOOL_NAMES = new Set([
   "task_repeat_resume",
   "task_repeat_cancel",
   "work_task_create",
+  "thread_list",
+  "thread_switch",
 ]);
 
 export const MCP_INSTRUCTIONS =
