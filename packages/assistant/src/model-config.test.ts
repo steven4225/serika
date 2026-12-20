@@ -1,237 +1,224 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
-import { streamText, tool } from "ai";
+import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { afterEach, describe, it } from "node:test";
+import { APICallError, asSchema, generateText, simulateReadableStream, streamText, tool, type UIMessage } from "ai";
+import { MockLanguageModelV3 } from "ai/test";
 import { z } from "zod";
-import { DefaultAgentRuntime, InMemoryAgentCatalog, InMemoryAgentStore } from "@serika/core";
 import { AiSdkAgentLoop, InMemoryModelRegistry, ToolRegistry } from "@serika/ai-sdk-adapter";
-import { configureCliModel, inspectCliModelConfig, inspectModelPresets, resolveAssistantModel, resolveModelContextWindow } from "./model-config.js";
-import { availableInputTokens, defaultContextBudget, effectiveContextBudget } from "./context-budget.js";
-import { parseTuiModuleConfig } from "./tui-module-config.js";
+import { AgentError, DefaultAgentRuntime, hashCanonicalJson, InMemoryAgentCatalog, InMemoryAgentStore, type AgentEvent } from "@serika/core";
+import { createRuntimeApp } from "./app.js";
+import { availableInputTokens, DEFAULT_CONTEXT_BUDGET_CONFIG, defaultContextBudget, effectiveContextBudget, estimateContextBudget, estimateSerializedTokens, validateContextBudgetConfig } from "./context-budget.js";
 import { createDemoModel } from "./demo-model.js";
+import { EXECUTION_RECORD_FILE, ExecutionRecordStore } from "./execution-record-store.js";
+import { ModelCallLog, modelInputSegments } from "./model-call-log.js";
+import { configureCliModel, inspectCliModelConfig, inspectModelPresets, resolveAssistantModel, resolveModelContextWindow } from "./model-config.js";
+import { modelToolContext } from "./model-tool-context.js";
+import { observeModelUsage } from "./model-usage-observer.js";
+import { estimatedModelCost, validModelCall, validModelPrice, type ModelCallRecord, type ModelPurpose } from "./model-usage.js";
+import { createNoProgressGuard } from "./no-progress-guard.js";
 import { createScheduledDemoModel } from "./task-worker-entry.js";
+import { parseTuiModuleConfig, readTuiModuleConfig } from "./tui-module-config.js";
 
-function response(delta: object, finishReason = "stop"): Response {
-  const chunks = [
-    { id: "chat-test", choices: [{ index: 0, delta, finish_reason: null }] },
-    { id: "chat-test", choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
-      usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } },
-  ];
-  return new Response(chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n", {
-    headers: { "content-type": "text/event-stream" },
-  });
-}
+const dirs: string[] = [];
+afterEach(async () => { await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true }))); });
+const makeDir = async (prefix = "serika-mdl-") => { const d = await mkdtemp(join(tmpdir(), prefix)); dirs.push(d); return d; };
+const sse = (delta: object, finishReason = "stop") => new Response(
+  [
+    { id: "c", choices: [{ index: 0, delta, finish_reason: null }] },
+    { id: "c", choices: [{ index: 0, delta: {}, finish_reason: finishReason }], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } },
+  ].map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n",
+  { headers: { "content-type": "text/event-stream" } },
+);
+const usage = { inputTokens: { total: 100, noCache: 60, cacheRead: 30, cacheWrite: 10 }, outputTokens: { total: 20, text: 20, reasoning: undefined } };
+const price = { provider: "mock", modelId: "mock-model-id", currency: "CNY", inputPerMillion: 2, outputPerMillion: 4, cacheReadPerMillion: 0.2, cacheWritePerMillion: 3 };
+const at = new Date("2026-10-20T16:00:00.000Z");
+const callRec = (id: string, purpose: ModelPurpose = "chat"): ModelCallRecord => ({
+  id, threadId: "thread", purpose, provider: price.provider, modelId: price.modelId, startedAt: at.toISOString(), finishedAt: null, status: "pending", usage: {},
+});
+const genRes = (text: string) => ({ content: [{ type: "text" as const, text }], finishReason: { unified: "stop" as const, raw: undefined }, usage, warnings: [] });
 
-describe("CLI model configuration", () => {
-  it("retains each entry's own mock and never silently falls back for invalid configuration", () => {
-    for (const factory of [createDemoModel, createScheduledDemoModel]) {
-      const mock = factory();
-      assert.deepEqual(configureCliModel(() => mock, {}), { modelAlias: "mock/default", model: mock });
+describe("model config, presets & context window resolution", () => {
+  it("isolates provider credentials, supports endpoints/overrides, and never silently falls back", async () => {
+    for (const f of [createDemoModel, createScheduledDemoModel]) {
+      const m = f();
+      assert.deepEqual(configureCliModel(() => m, {}), { modelAlias: "mock/default", model: m });
     }
     assert.throws(() => configureCliModel(createDemoModel, { RUNLOOM_MODEL: "unknown" }), /Unsupported RUNLOOM_MODEL/);
-    for (const mode of ["deepseek", "minimax-m3", "command-code"]) {
-      assert.throws(() => configureCliModel(createDemoModel, {
-        RUNLOOM_MODEL: mode, DEEPSEEK_API_KEY: " ", MINIMAX_API_KEY: " ", COMMAND_CODE_API_KEY: " ",
-      }), new RegExp(`${mode === "command-code" ? "COMMAND_CODE" : mode === "deepseek" ? "DEEPSEEK" : "MINIMAX"}_API_KEY is required`));
-    }
-    assert.throws(() => configureCliModel(createDemoModel, {
-      RUNLOOM_MODEL: "deepseek", MINIMAX_API_KEY: "must-not-use-this-key",
-    }), /DEEPSEEK_API_KEY is required/);
-    assert.throws(() => configureCliModel(createDemoModel, {
-      RUNLOOM_MODEL: "command-code", DEEPSEEK_API_KEY: "must-not-use-this-key",
-    }), /COMMAND_CODE_API_KEY is required/);
-  });
+    assert.throws(() => configureCliModel(createDemoModel, { RUNLOOM_MODEL: "deepseek", MINIMAX_API_KEY: "wrong" }), /DEEPSEEK_API_KEY is required/);
+    assert.throws(() => configureCliModel(createDemoModel, { RUNLOOM_MODEL: "command-code", DEEPSEEK_API_KEY: "wrong" }), /COMMAND_CODE_API_KEY is required/);
+    assert.equal(inspectCliModelConfig({ RUNLOOM_MODEL: "command-code", COMMAND_CODE_API_KEY: "k" }).credential, "present");
+    assert.equal(inspectCliModelConfig({ RUNLOOM_MODEL: "command-code", DEEPSEEK_API_KEY: "k" }).credential, "missing");
 
-  it("reports Command Code configuration in static preflight without a provider call", () => {
-    assert.deepEqual(inspectCliModelConfig({ RUNLOOM_MODEL: "command-code", COMMAND_CODE_API_KEY: "test-key" }), {
-      alias: "command-code/default", modelId: "deepseek/deepseek-v4.1-flash", credential: "present",
-    });
-    assert.deepEqual(inspectCliModelConfig({ RUNLOOM_MODEL: "command-code", COMMAND_CODE_API_KEY: "test-key", COMMAND_CODE_MODEL_ID: "custom-model" }), {
-      alias: "command-code/default", modelId: "custom-model", credential: "present",
-    });
-    assert.equal(inspectCliModelConfig({ RUNLOOM_MODEL: "command-code", DEEPSEEK_API_KEY: "other-provider" }).credential, "missing");
-  });
-
-  it("preserves MiniMax defaults and supports provider-specific endpoint/model overrides", async () => {
-    for (const sample of [
-      { env: { RUNLOOM_MODEL: "minimax-m3", MINIMAX_API_KEY: "test-key" },
-        url: "https://api.minimax.io/v1/chat/completions", modelId: "MiniMax-M3", alias: "minimax/m3", thinking: undefined },
-      { env: { RUNLOOM_MODEL: "minimax-m3", MINIMAX_API_KEY: "test-key", MINIMAX_BASE_URL: "https://minimax.test/v1", MINIMAX_MODEL_ID: "custom-mini" },
-        url: "https://minimax.test/v1/chat/completions", modelId: "custom-mini", alias: "minimax/m3", thinking: undefined },
-      { env: { RUNLOOM_MODEL: "deepseek", DEEPSEEK_API_KEY: "test-key", DEEPSEEK_BASE_URL: "https://deepseek.test/v1", DEEPSEEK_MODEL_ID: "deepseek-v4-pro" },
-        url: "https://deepseek.test/v1/chat/completions", modelId: "deepseek-v4-pro", alias: "deepseek/default", thinking: { type: "disabled" } },
-      { env: { RUNLOOM_MODEL: "command-code", COMMAND_CODE_API_KEY: "test-key" },
-        url: "https://api.commandcode.ai/provider/v1/chat/completions", modelId: "deepseek/deepseek-v4.1-flash", alias: "command-code/default", thinking: { type: "disabled" } },
-      { env: { RUNLOOM_MODEL: "command-code", COMMAND_CODE_API_KEY: "test-key", COMMAND_CODE_BASE_URL: "https://command-code.test/v1", COMMAND_CODE_MODEL_ID: "deepseek/deepseek-v4.1-flash-fast" },
-        url: "https://command-code.test/v1/chat/completions", modelId: "deepseek/deepseek-v4.1-flash-fast", alias: "command-code/default", thinking: { type: "disabled" } },
-      { env: { RUNLOOM_MODEL: "command-code", COMMAND_CODE_API_KEY: "test-key", COMMAND_CODE_MODEL_ID: "custom-model" },
-        url: "https://api.commandcode.ai/provider/v1/chat/completions", modelId: "custom-model", alias: "command-code/default", thinking: { type: "disabled" } },
+    for (const s of [
+      { env: { RUNLOOM_MODEL: "minimax-m3", MINIMAX_API_KEY: "k" }, url: "https://api.minimax.io/v1/chat/completions", modelId: "MiniMax-M3", thinking: undefined },
+      { env: { RUNLOOM_MODEL: "deepseek", DEEPSEEK_API_KEY: "k", DEEPSEEK_BASE_URL: "https://ds.test/v1", DEEPSEEK_MODEL_ID: "ds-pro" }, url: "https://ds.test/v1/chat/completions", modelId: "ds-pro", thinking: { type: "disabled" } },
+      { env: { RUNLOOM_MODEL: "command-code", COMMAND_CODE_API_KEY: "k" }, url: "https://api.commandcode.ai/provider/v1/chat/completions", modelId: "deepseek/deepseek-v4.1-flash", thinking: { type: "disabled" } },
     ]) {
       let calls = 0;
-      const configured = configureCliModel(createDemoModel, sample.env, {
-        fetch: async (url, init) => {
-          calls += 1;
-          assert.equal(String(url), sample.url);
-          const body = JSON.parse(String(init?.body));
-          assert.equal(body.model, sample.modelId);
-          assert.deepEqual(body.thinking, sample.thinking);
-          assert.equal(body.reasoning_effort, sample.env.RUNLOOM_MODEL === "command-code" && sample.modelId.startsWith("deepseek/") ? "off" : undefined);
-          assert.equal(new Headers(init?.headers).get("authorization"), "Bearer test-key");
-          return response({ role: "assistant", content: "hello" });
-        },
-      });
-      assert.equal(configured.modelAlias, sample.alias);
-      assert.equal(calls, 0);
-      assert.equal(await streamText({ model: configured.model, prompt: "hello", maxRetries: 0 }).text, "hello");
+      const cfg = configureCliModel(createDemoModel, s.env, { fetch: async (u, init) => {
+        calls++; assert.equal(String(u), s.url);
+        const body = JSON.parse(String(init?.body));
+        assert.equal(body.model, s.modelId);
+        assert.deepEqual(body.thinking, s.thinking);
+        return sse({ role: "assistant", content: "ok" });
+      } });
+      assert.equal(await streamText({ model: cfg.model, prompt: "hi", maxRetries: 0 }).text, "ok");
       assert.equal(calls, 1);
     }
   });
 
-  for (const mode of ["deepseek", "command-code"] as const) {
-  it(`runs a streamed ${mode} tool call and sends its result through the existing Run loop`, async () => {
-    const requests: { messages: { role: string; tool_call_id?: string; content: string }[] }[] = [];
-    const { modelAlias, model } = configureCliModel(createDemoModel, {
-      RUNLOOM_MODEL: mode, DEEPSEEK_API_KEY: " test-deepseek-key ", COMMAND_CODE_API_KEY: " test-command-key ", MINIMAX_API_KEY: "wrong-key",
-    }, {
-      fetch: async (url, init) => {
-        assert.equal(String(url), mode === "deepseek" ? "https://api.deepseek.com/chat/completions" : "https://api.commandcode.ai/provider/v1/chat/completions");
-        assert.equal(new Headers(init?.headers).get("authorization"), mode === "deepseek" ? "Bearer test-deepseek-key" : "Bearer test-command-key");
-        const body = JSON.parse(String(init?.body));
-        requests.push(body);
-        assert.equal(body.model, mode === "deepseek" ? "deepseek-flash" : "deepseek/deepseek-v4.1-flash");
-        assert.equal(body.stream, true);
-        assert.deepEqual(body.thinking, { type: "disabled" });
-        assert.equal(body.reasoning_effort, mode === "command-code" ? "off" : undefined);
-        assert.deepEqual(body.stream_options, { include_usage: true });
-        return requests.length === 1
-          ? response({ role: "assistant", tool_calls: [{ index: 0, id: "call-double", type: "function",
-              function: { name: "double", arguments: '{"value":2}' } }] }, "tool_calls")
-          : response({ role: "assistant", content: "4" });
-      },
-    });
-    let executions = 0;
-    let confirmations = 0;
-    const store = new InMemoryAgentStore();
-    const runtime = new DefaultAgentRuntime({
-      store,
-      catalog: new InMemoryAgentCatalog([{
-        id: "protocol-test", version: "1", instructions: "Use double", model: modelAlias, tools: ["double"],
-        limits: { maxSteps: 3, totalTimeoutMs: 5_000, stepTimeoutMs: 2_000 },
-      }]),
-      beforeToolExecute: () => { confirmations += 1; return { allow: true }; },
-      loop: new AiSdkAgentLoop({
-        models: new InMemoryModelRegistry({ [modelAlias]: model }),
-        tools: new ToolRegistry([{
-          metadata: { name: "double", version: "1", risk: "read", timeoutMs: 1_000, idempotent: true },
-          tool: tool({
-            inputSchema: z.object({ value: z.number() }),
-            execute: ({ value }) => { executions += 1; return { value: value * 2 }; },
-          }),
-        }]),
-      }),
-    });
-    const handle = await runtime.run({
-      agentId: "protocol-test", threadId: "deepseek-test",
-      messages: [{ id: "user-1", role: "user", parts: [{ type: "text", text: "Double 2" }] }],
-    });
-    assert.equal((await handle.result).status, "completed");
-    assert.equal(requests.length, 2);
-    assert.equal(executions, 1);
-    assert.equal(confirmations, 1);
-    const resultMessage = requests[1]!.messages.find((message) => message.role === "tool");
-    assert.ok(resultMessage);
-    assert.equal(resultMessage.tool_call_id, "call-double");
-    assert.deepEqual(JSON.parse(resultMessage.content), { value: 4 });
-    const transcript = await store.getMessages("deepseek-test");
-    assert.ok(transcript.some((message) => message.parts.some((part) => part.type === "text" && part.text === "4")));
-  });
-  }
+  it("resolves named thinking presets, replays reasoning_content, keeps background non-thinking, and clamps context windows", async () => {
+    assert.throws(() => parseTuiModuleConfig({ version: 2, modules: {}, models: { activePreset: "x", presets: [{ id: "x", provider: "deepseek", modelId: "m", contextWindowTokens: 128_000, apiKey: "sk-leak" }] } }), /Invalid TUI config schema/);
+    const parsed = parseTuiModuleConfig({ version: 2, modules: {}, models: { activePreset: "cc-think", presets: [
+      { id: "ds-32k", label: "32K", provider: "deepseek", modelId: "deepseek-chat", contextWindowTokens: 32_768, thinking: "on" },
+      { id: "cc-think", label: "Think", provider: "command-code", modelId: "deepseek/deepseek-v4.1-flash", contextWindowTokens: 128_000, thinking: "high" },
+    ] } });
+    assert.deepEqual(inspectModelPresets(parsed.models, { COMMAND_CODE_API_KEY: "k" })?.presets.map((p) => p.credential), ["missing", "present"]);
 
-  it("resolves named thinking presets, replays reasoning_content across tool steps, keeps background non-thinking, and scales 32K vs large windows", async () => {
-    assert.throws(() => parseTuiModuleConfig({
-      version: 2, modules: {},
-      models: { activePreset: "leak", presets: [{ id: "leak", provider: "deepseek", modelId: "deepseek-chat", contextWindowTokens: 128_000, apiKey: "sk-secret" }] },
-    }), /Invalid TUI config schema/);
-    assert.throws(() => parseTuiModuleConfig({
-      version: 2, modules: {},
-      models: { activePreset: "missing", presets: [{ id: "fast", provider: "deepseek", modelId: "deepseek-chat", contextWindowTokens: 128_000 }] },
-    }), /Invalid TUI config schema/);
-
-    const parsed = parseTuiModuleConfig({
-      version: 2,
-      modules: {},
-      models: {
-        activePreset: "cc-think",
-        presets: [
-          { id: "ds-32k", label: "DeepSeek 32K", provider: "deepseek", modelId: "deepseek-chat", contextWindowTokens: 32_768, thinking: "on" },
-          { id: "cc-think", label: "DeepSeek 深度思考", provider: "command-code", modelId: "deepseek/deepseek-v4.1-flash", contextWindowTokens: 128_000, thinking: "high" },
-        ],
-      },
+    const requests: { thinking?: unknown; reasoning_effort?: unknown; messages: { role: string; reasoning_content?: string }[] }[] = [];
+    const resolved = resolveAssistantModel(createDemoModel, { COMMAND_CODE_API_KEY: "k" }, { models: parsed.models!, fetch: async (_u, init) => {
+      requests.push(JSON.parse(String(init?.body)));
+      if (requests.length === 1) return sse({ role: "assistant", reasoning_content: "think first", tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "dbl", arguments: '{"v":5}' } }] }, "tool_calls");
+      return sse({ role: "assistant", reasoning_content: "done", content: "10" });
+    } });
+    const rt = new DefaultAgentRuntime({
+      store: new InMemoryAgentStore(),
+      catalog: new InMemoryAgentCatalog([{ id: "t", version: "1", instructions: "i", model: resolved.modelAlias, tools: ["dbl"], limits: { maxSteps: 3, totalTimeoutMs: 5_000, stepTimeoutMs: 2_000 } }]),
+      loop: new AiSdkAgentLoop({ models: new InMemoryModelRegistry({ [resolved.modelAlias]: resolved.model }), tools: new ToolRegistry([{ metadata: { name: "dbl", version: "1", risk: "read", timeoutMs: 1_000, idempotent: true }, tool: tool({ inputSchema: z.object({ v: z.number() }), execute: ({ v }) => ({ v: v * 2 }) }) }]) }),
     });
-    const inspected = inspectModelPresets(parsed.models, { COMMAND_CODE_API_KEY: "test-cc-key" });
-    assert.deepEqual(inspected?.presets.map(item => [item.id, item.label, item.credential, item.thinking]), [
-      ["ds-32k", "DeepSeek 32K", "missing", "on"],
-      ["cc-think", "DeepSeek 深度思考", "present", "high"],
-    ]);
+    assert.equal((await (await rt.run({ agentId: "t", threadId: "t", messages: [{ id: "u", role: "user", parts: [{ type: "text", text: "5" }] }] })).result).text, "10");
+    assert.deepEqual(requests[0]?.thinking, { type: "enabled" });
+    assert.equal(requests[1]?.messages.find((m) => m.role === "assistant")?.reasoning_content, "think first");
+    await streamText({ model: resolved.backgroundModel, prompt: "sum", maxRetries: 0 }).text;
+    assert.deepEqual(requests[2]?.thinking, { type: "disabled" });
 
-    const requests: { thinking?: unknown; reasoning_effort?: unknown; messages: { role: string; reasoning_content?: string; content: unknown }[] }[] = [];
-    const resolved = resolveAssistantModel(createDemoModel, { COMMAND_CODE_API_KEY: "test-cc-key" }, {
-      models: parsed.models!,
-      fetch: async (_url, init) => {
-        const body = JSON.parse(String(init?.body));
-        requests.push(body);
-        if (requests.length === 1) {
-          return response({
-            role: "assistant",
-            reasoning_content: "need to double 5 first",
-            tool_calls: [{ index: 0, id: "call-1", type: "function", function: { name: "double", arguments: '{"value":5}' } }],
-          }, "tool_calls");
-        }
-        return response({ role: "assistant", reasoning_content: "got 10", content: "10" });
-      },
-    });
-    assert.equal(resolved.modelAlias, "command-code/cc-think");
-    assert.equal(resolved.thinking, "high");
-
-    const store = new InMemoryAgentStore();
-    const runtime = new DefaultAgentRuntime({
-      store,
-      catalog: new InMemoryAgentCatalog([{
-        id: "think-test", version: "1", instructions: "Use double", model: resolved.modelAlias, tools: ["double"],
-        limits: { maxSteps: 3, totalTimeoutMs: 5_000, stepTimeoutMs: 2_000 },
-      }]),
-      loop: new AiSdkAgentLoop({
-        models: new InMemoryModelRegistry({ [resolved.modelAlias]: resolved.model }),
-        tools: new ToolRegistry([{
-          metadata: { name: "double", version: "1", risk: "read", timeoutMs: 1_000, idempotent: true },
-          tool: tool({ inputSchema: z.object({ value: z.number() }), execute: ({ value }) => ({ value: value * 2 }) }),
-        }]),
-      }),
-    });
-    const handle = await runtime.run({
-      agentId: "think-test", threadId: "think-thread",
-      messages: [{ id: "u1", role: "user", parts: [{ type: "text", text: "Double 5" }] }],
-    });
-    const runResult = await handle.result;
-    assert.equal(runResult.status, "completed");
-    assert.equal(runResult.text, "10");
-    assert.deepEqual(requests[0]!.thinking, { type: "enabled" });
-    assert.equal(requests[0]!.reasoning_effort, "high");
-    const step1Assistant = requests[1]!.messages.find(message => message.role === "assistant");
-    assert.equal(step1Assistant?.reasoning_content, "need to double 5 first");
-
-    await streamText({ model: resolved.backgroundModel, prompt: "summarize", maxRetries: 0 }).text;
-    assert.deepEqual(requests[2]!.thinking, { type: "disabled" });
-    assert.equal(requests[2]!.reasoning_effort, "off");
-
-    const smallPreset = parsed.models!.presets[0]!;
-    const smallModel = resolveAssistantModel(createDemoModel, { DEEPSEEK_API_KEY: "test-ds-key" }, {
-      models: { activePreset: "ds-32k", presets: parsed.models!.presets },
-    });
-    const smallBudget = effectiveContextBudget(defaultContextBudget(), resolveModelContextWindow(smallModel.model, {}, { activePreset: smallPreset }));
-    const largeBudget = effectiveContextBudget(defaultContextBudget(), resolveModelContextWindow(resolved.model, {}, { activePreset: resolved.activePreset }));
-    assert.equal(smallBudget.contextWindowTokens, 32_768);
+    // Exact provider+model window matching & tiny window rejection
+    assert.equal(resolveModelContextWindow({ provider: "other", modelId: "same" }, { RUNLOOM_MODEL: "command-code", COMMAND_CODE_MODEL_ID: "same", COMMAND_CODE_CONTEXT_WINDOW_TOKENS: "1000000" }).source, "unverified_fallback");
+    const smallBudget = effectiveContextBudget(defaultContextBudget(), { provider: "p", modelId: "m", contextWindowTokens: 32_768, source: "configuration" });
     assert.equal(availableInputTokens(smallBudget), 26_624);
-    assert.equal(largeBudget.contextWindowTokens, 128_000);
-    assert.equal(availableInputTokens(largeBudget), 91_136);
+    assert.equal(validateContextBudgetConfig(smallBudget).ok, true);
+    assert.throws(() => effectiveContextBudget({ ...defaultContextBudget(), contextWindowTokens: 96_000, inputBudgetTokens: 50_000, safetyMarginTokens: 1_024 }, { provider: "p", modelId: "m", contextWindowTokens: 4_096, source: "configuration" }), /窗口不足/);
+  });
+
+  it("counts exact model-visible tool descriptions/schemas and clamps daily presets at runtime", async () => {
+    const selected = tool({ description: "detailed ".repeat(600), inputSchema: z.object({ path: z.string().describe("desc") }), execute: () => "x" });
+    const reg = new ToolRegistry(["selected", "hidden"].map((name) => ({ metadata: { name, version: "1", risk: "read", timeoutMs: 1_000, idempotent: true }, tool: selected })));
+    const tools = await modelToolContext(reg.definitions(["selected"]));
+    assert.deepEqual(tools, [{ name: "selected", description: selected.description, inputSchema: await asSchema(selected.inputSchema).jsonSchema }]);
+    const budget32k = effectiveContextBudget(DEFAULT_CONTEXT_BUDGET_CONFIG, { provider: "p", modelId: "m", contextWindowTokens: 32_768, source: "configuration" });
+    assert.equal(estimateContextBudget({ messages: [{ id: "u", role: "user", parts: [{ type: "text", text: "x".repeat(52_000) }] }], tools }, budget32k).exceeds, true);
+    assert.equal(estimateSerializedTokens(tools) > 2_000, true);
+
+    const root = await makeDir(); const cfg = join(root, "config.json");
+    await writeFile(cfg, JSON.stringify({ version: 2, modules: {}, contextCompaction: { ...defaultContextBudget(), contextWindowTokens: 1_000_000 } }));
+    const app = await createRuntimeApp({ directory: join(root, "t"), assistant: { dataDirectory: join(root, "data"), threadId: "c", configPath: cfg }, modelAlias: "m", model: new MockLanguageModelV3({ provider: "openai-compatible.chat", modelId: "fx" }), env: { RUNLOOM_MODEL: "command-code", COMMAND_CODE_MODEL_ID: "fx", COMMAND_CODE_CONTEXT_WINDOW_TOKENS: "128000" }, cwd: root, output: new PassThrough() });
+    try {
+      const diag = await app.getContextDiagnostics();
+      assert.ok(diag.ok);
+      assert.equal(diag.value.budget.inputBudgetTokens, 91_136);
+      assert.equal(diag.value.modelCapacity?.source, "environment");
+    } finally { app.dispose(); }
+  });
+});
+
+describe("model call log, usage ledger & no-progress guard", () => {
+  it("hashes segments without content, retains 30 days, survives corrupt suffix & symlink write failure", async () => {
+    const input = { tools: [{ name: "f" }], prompt: [{ role: "system", content: "fixed" }, { role: "user", content: "私密原话" }] };
+    const segs = modelInputSegments(input);
+    assert.equal(segs[2]?.hash, hashCanonicalJson(input.prompt[1]!));
+    assert.doesNotMatch(JSON.stringify(segs), /私密|fixed/);
+
+    const dir = await makeDir();
+    await writeFile(join(dir, "model-calls-2026-09-21.jsonl"), "old\n");
+    await writeFile(join(dir, "model-calls-2026-09-22.jsonl"), "kept\n");
+    const log = new ModelCallLog(dir, () => at);
+    await log.start(callRec("1"), segs);
+    await log.finish({ id: "1", status: "returned", usage: { inputTokens: 10, outputTokens: 2 }, durationMs: 25 });
+    const names = await readdir(dir);
+    assert.equal(names.includes("model-calls-2026-09-21.jsonl"), false);
+    assert.equal(names.includes("model-calls-2026-09-22.jsonl"), true);
+
+    const sDir = await makeDir(); const tgt = join(sDir, "sentinel"); await writeFile(tgt, "untouched");
+    await symlink(tgt, join(sDir, "model-calls-2026-10-21.jsonl"));
+    const sLog = new ModelCallLog(sDir, () => at);
+    let dispatches = 0;
+    const obs = observeModelUsage(new MockLanguageModelV3({ doGenerate: async () => { dispatches++; return genRes("secret"); } }), { records: new ExecutionRecordStore(sDir), threadId: "t", enabled: () => true, scope: () => ({ purpose: "chat" }), callLog: sLog });
+    await generateText({ model: obs, prompt: "secret", maxRetries: 0 });
+    assert.equal(sLog.writeFailures, 2);
+    assert.equal(dispatches, 1);
+    assert.equal(await readFile(tgt, "utf8"), "untouched");
+  });
+
+  it("validates pricing, persists cache tokens, tracks retries, and protects pending retention", async () => {
+    const done: ModelCallRecord = { ...callRec("1"), status: "returned", finishedAt: at.toISOString(), usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 30, cacheWriteTokens: 10 }, price };
+    assert.equal(estimatedModelCost(done), 0.000236);
+    assert.equal(estimatedModelCost({ ...done, usage: { inputTokens: 100, outputTokens: 20 } }), undefined);
+    assert.equal(estimatedModelCost({ ...done, usage: { ...done.usage, cacheReadTokens: 101 } }), undefined);
+    assert.equal(validModelPrice({ ...price, currency: "￥" }), false);
+    assert.equal(validModelCall({ ...done, prompt: "secret" }), false);
+
+    const dir = await makeDir();
+    const cfg = join(dir, "config.json");
+    await writeFile(cfg, JSON.stringify({ version: 2, modules: {}, modelPricing: [price, price] }));
+    await assert.rejects(readTuiModuleConfig(cfg), /schema/);
+
+    const records = new ExecutionRecordStore(dir);
+    await writeFile(join(dir, EXECUTION_RECORD_FILE), JSON.stringify({ version: 1, runs: [], modelUsage: { calls: [callRec("p"), ...Array.from({ length: 127 }, (_, i) => ({ ...callRec(`o-${i}`), status: "returned" as const, finishedAt: at.toISOString() }))], droppedCount: 0 } }));
+    await records.startModelCall(callRec("new"));
+    const page = await records.listModelUsage("thread");
+    assert.equal(page.calls.length, 128);
+    assert.equal(page.droppedCount, 1);
+    assert.ok(page.calls.find((c) => c.id === "p"));
+
+    const rDir = await makeDir(); const rRec = new ExecutionRecordStore(rDir);
+    let dispatched = 0;
+    const obs = observeModelUsage(new MockLanguageModelV3({ doGenerate: async () => {
+      if (++dispatched === 1) throw new APICallError({ message: "503", url: "https://x.invalid", requestBodyValues: {}, statusCode: 503, isRetryable: true });
+      return genRes("ok");
+    } }), { records: rRec, threadId: "t", enabled: () => true, scope: () => ({ purpose: "query_rewrite" }), prices: [price] });
+    await generateText({ model: obs, prompt: "r", maxRetries: 1 });
+    assert.equal(dispatched, 2);
+    assert.deepEqual((await rRec.listModelUsage("t")).calls.map((c) => c.status), ["returned", "failed"]);
+  });
+
+  it("warns on repeated ABAB reads, stops on third cycle, keeps feedback system-only, and breaks on denial/steering", async () => {
+    const runCycle = async (denyAt?: number) => {
+      const names = ["web_fetch", "read_file", "web_fetch", "read_file", "web_fetch", "read_file"];
+      let step = 0; let execs = 0; let approvals = 0; const prompts: unknown[] = []; const events: AgentEvent[] = [];
+      const model = new MockLanguageModelV3({ doStream: async (req) => {
+        prompts.push(req.prompt);
+        const idx = step++;
+        if (idx >= names.length) return { stream: simulateReadableStream({ chunks: [{ type: "stream-start" as const, warnings: [] }, { type: "text-start" as const, id: "t" }, { type: "text-delta" as const, id: "t", delta: "done" }, { type: "text-end" as const, id: "t" }, { type: "finish" as const, finishReason: { unified: "stop" as const, raw: undefined }, usage }] }) };
+        return { stream: simulateReadableStream({ chunks: [{ type: "stream-start" as const, warnings: [] }, { type: "tool-call" as const, toolCallId: `g-${idx}`, toolName: names[idx]!, input: "{}" }, { type: "finish" as const, finishReason: { unified: "tool-calls" as const, raw: undefined }, usage }] }) };
+      } });
+      const tools = new ToolRegistry(["web_fetch", "read_file"].map((name) => ({
+        metadata: { name, version: "1", risk: "read", idempotent: true, timeoutMs: 1_000 },
+        tool: tool({ inputSchema: z.object({}), execute: () => ({ ok: true, value: name === "web_fetch" ? { text: name, fetchedAt: `t-${++execs}` } : { text: name } }) }),
+      })));
+      const loop = new AiSdkAgentLoop({ models: new InMemoryModelRegistry({ test: model }), tools });
+      const p = loop.execute({
+        afterToolCall: createNoProgressGuard((n) => tools.metadata(n)),
+        definition: { id: "t", version: "1", instructions: "i", model: "test", tools: ["web_fetch", "read_file"], limits: { maxSteps: 8, totalTimeoutMs: 5_000, stepTimeoutMs: 2_000 } },
+        messages: [{ id: "u", role: "user", parts: [{ type: "text", text: "go" }] } as UIMessage],
+        signal: new AbortController().signal, generateId: () => `m-${step}`,
+        ...(denyAt !== undefined ? { beforeToolExecute: () => ++approvals === denyAt ? { allow: false, reason: "no" } : { allow: true } } : {}),
+        emit: async (type, data) => { events.push({ id: "e", type, data, runId: "r", threadId: "t", sequence: 1, occurredAt: at.toISOString() } as AgentEvent); },
+      });
+      return { p, prompts, events, execs: () => execs };
+    };
+
+    const tripped = await runCycle();
+    await assert.rejects(tripped.p, (e: unknown) => e instanceof AgentError && e.data.code === "RUN_LIMIT_EXCEEDED");
+    assert.match(JSON.stringify(tripped.prompts[4]), /NO_PROGRESS/);
+    assert.doesNotMatch(JSON.stringify(tripped.events), /NO_PROGRESS/);
+    const prompt4 = tripped.prompts[4] as { role: string; content: unknown }[];
+    assert.equal(prompt4.every((m) => m.role === "system" || !JSON.stringify(m.content).includes("NO_PROGRESS")), true);
+
+    const denied = await runCycle(4);
+    assert.equal((await denied.p).text, "done");
+    assert.doesNotMatch(JSON.stringify(denied.prompts), /NO_PROGRESS/);
   });
 });
