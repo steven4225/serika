@@ -40,6 +40,7 @@ import {
 import {
   SCHEDULE_TEMPLATES,
   TasksPage,
+  ThreadsPanel,
   groupTaskRows,
   nextComposerText,
   nextTaskInstruction,
@@ -141,6 +142,15 @@ describe("personal tasks, scheduled items, and composer handoffs", () => {
     const detailErr = renderTasksPage({ segment: "scheduled", reminders: sched.rows, openedReminder: sched.rows[0], pendingCancel: sched.rows[0], remindersError: "取消结果未确认" });
     assert.match(detailErr, /取消结果未确认[\s\S]*不会自动重试/);
     assert.doesNotMatch(detailErr, /task_hidden_water/);
+    const cancelList = renderTasksPage({ segment: "scheduled", reminders: sched.rows, remindersError: "取消结果未确认，请刷新核对；不会自动重试。" });
+    assert.match(cancelList, /<p class="task-warning" role="alert">取消结果未确认，请刷新核对；不会自动重试。<\/p>/);
+    assert.doesNotMatch(cancelList, /读取失败不代表没有提醒|。。/);
+    const schedReadFail = renderTasksPage({ segment: "scheduled", reminders: [], remindersError: "提醒读取失败，不代表没有提醒。" });
+    assert.match(schedReadFail, /<p class="task-warning" role="alert">提醒读取失败，不代表没有提醒。<\/p>/);
+    assert.doesNotMatch(schedReadFail, /。。/);
+    const taskReadFail = renderTasksPage({ segment: "tasks", error: "任务读取失败，不代表没有任务：文件损坏。" });
+    assert.match(taskReadFail, /<p class="task-warning" role="alert">任务读取失败，不代表没有任务：文件损坏。<\/p>/);
+    assert.doesNotMatch(taskReadFail, /。。/);
 
     const settled = settledReminderRows([{ id: "task_hidden_done", promptPreview: "复核", resultPreview: "复核完成", status: "completed", runAt: at(12, 16), arrangement: { kind: "reminder" } }], clock);
     assert.equal(settled[0]?.canCancel, false);
@@ -194,6 +204,10 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     const sum = todayTaskSummary(info, tasks, false, null);
     assert.equal(sum.state === "ready" && workTaskPhase(sum.current!), "needs_review");
     assert.doesNotMatch(renderToday({ info: null }), /today-task-counts/);
+    const failedBrief = buildTodayBrief({ now: briefNow, info, tasks: [], tasksLoading: false, tasksError: "WORK_TASK_FILE_INVALID", feeds: offFeeds });
+    const failedCard = failedBrief.sections[0]?.cards.find((c) => c.title === "任务暂时读不出来");
+    assert.deepEqual(failedCard?.body, { kind: "text", text: "任务读取失败，不代表没有任务。" });
+    assert.equal(failedCard?.risk, "不要据此判断没有任务，也不要重复创建。");
 
     const storeMap = new Map<string, string>();
     const box = { getItem: (k: string) => storeMap.get(k) ?? null, setItem: (k: string, v: string) => { storeMap.set(k, v); }, removeItem: (k: string) => { storeMap.delete(k); } };
@@ -274,10 +288,20 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     assert.match(deferredSearchHint("file"), /文件还不能在这里搜索/);
 
     const threads: ThreadSummary[] = [
-      { threadId: "t1", transcriptDirectory: "/t", title: "重构状态", messageCount: 2, preview: "继续 thread_9f3ac0d1e2", matchesQuery: true },
+      { threadId: "t1", transcriptDirectory: "/t", title: "重构状态", messageCount: 2, runCount: 3, preview: "继续 thread_9f3ac0d1e2", matchesQuery: true },
       { threadId: "t2", transcriptDirectory: "/t", title: "坏记录", messageCount: 0, error: "STORAGE_CORRUPT", matchesQuery: false },
       { threadId: "t3", transcriptDirectory: "/t", title: "新对话", messageCount: 0, emptyVerified: true },
+      { threadId: "t4", transcriptDirectory: "/t", title: "损坏记录", error: "TRANSCRIPT_TRUNCATED" },
     ];
+    const threadsHtml = renderToStaticMarkup(createElement(ThreadsPanel, {
+      info: { threadId: "t1", workspaceRoot: "/w", entryMode: "test" } as AppInfo,
+      busy: false,
+      initialThreads: threads,
+    }));
+    assert.match(threadsHtml, /2 条已保存消息 · 3 条执行记录/);
+    assert.match(threadsHtml, /0 条已保存消息 · 执行记录数未知/);
+    assert.match(threadsHtml, /消息数未知 · 执行记录数未知/);
+    assert.doesNotMatch(threadsHtml, /未知 条/);
     assert.deepEqual(filterQuickThreads({ threads, currentThreadId: "t1", drafts: new Map([["t3", "部署脚本"]]), query: "部署" }).map((t) => t.threadId), ["t3"]);
     const stripHtml = renderToStaticMarkup(createElement(WorkspaceContextStrip, {
       info: { project: { id: "p", name: "serika-v2", directory: "/w", createdAt: "", updatedAt: "" }, autonomy: { enabled: true, directory: "/w" } } as unknown as AppInfo,

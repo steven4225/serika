@@ -553,7 +553,10 @@ if (process.argv[2] === "--child") {
 
     it("enforces task trust scoping/expiry and workspace task read symlink/identity policy", async () => {
       assert.equal(userWaitLabel({ herdr: true, toolName: "terminal_exec" }), "在等你：选 Pi 目标");
-      assert.equal(browserUserWaitLabel({ toolName: "write_file" }), "在等你：批 写入文件");
+      assert.equal(userWaitLabel({ toolName: "terminal_exec" }), "等你确认：主机命令");
+      assert.equal(browserUserWaitLabel({ toolName: "write_file" }), "等你确认：写入文件");
+      assert.equal(userWaitLabel({ toolName: "task_create" }), "等你确认：这次操作");
+      assert.equal(userWaitLabel({}), null);
       let now = 0;
       const trust = createTaskTrust(() => now);
       const key = trust.noteRunStart({ threadId: "thread" });

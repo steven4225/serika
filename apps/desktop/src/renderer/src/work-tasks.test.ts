@@ -266,6 +266,13 @@ describe("saved task notice banner, reminder copy, inbox presentation, and Beiji
     assert.doesNotMatch(presentHomeTaskItem({ text: "x", task: { status: "scheduled", id: "task-w", prompt: "喝水", runAt: "2026-10-11T01:00:00Z", detail: null } }, clock).primary, /task-w|scheduled/);
     assert.equal(inboxPrimaryLine({ promptPreview: "喝水", status: "completed", runAt: "2026-10-11T01:00:00Z", finishedAt: "2026-10-11T01:00:05Z", arrangement: { kind: "reminder" } }, clock).status, "执行结束");
     assert.doesNotMatch(renderToStaticMarkup(createElement(ReminderHome, { rows: [{ id: "task-w", subject: "喝水", when: "每天 9:00", status: "重复", kind: "recurring", canCancel: true }], other: 0, truncated: false, loading: false, error: "", pendingCancel: null, working: false, onCancel() {}, onConfirmCancel() {}, onDismissCancel() {} })), /task-w/);
+    const renderRemHome = (error: string) => renderToStaticMarkup(createElement(ReminderHome, { rows: [{ id: "task-w", subject: "喝水", when: "每天 9:00", status: "重复", kind: "recurring", canCancel: true }], other: 0, truncated: false, loading: false, error, pendingCancel: null, working: false, onCancel() {}, onConfirmCancel() {}, onDismissCancel() {} }));
+    const remCancelErr = renderRemHome("取消没有完成：连接断开");
+    assert.match(remCancelErr, /<p class="error" role="alert">取消没有完成：连接断开<\/p>/);
+    assert.doesNotMatch(remCancelErr, /读取失败不代表没有提醒|。。/);
+    const remReadErr = renderRemHome("提醒读取失败，不代表没有提醒。请稍后重试。");
+    assert.match(remReadErr, /<p class="error" role="alert">提醒读取失败，不代表没有提醒。请稍后重试。<\/p>/);
+    assert.doesNotMatch(remReadErr, /。。/);
     assert.equal(taskResultPresentation(saved({ arrangement: { kind: "skill", source: "none", notification: "always", declarationVersion: 1, skillId: "brief", skillHash: "a".repeat(64) } })).kind, "Skill brief");
 
     const prevTZ = process.env.TZ;

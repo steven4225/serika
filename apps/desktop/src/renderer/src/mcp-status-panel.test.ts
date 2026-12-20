@@ -109,6 +109,9 @@ describe("MCP status, execution timelines, model usage, and split-pane layout", 
     assert.match(populated, /只读 · 已启用 3\/4[\s\S]*mcp_docs__search[\s\S]*外部服务返回协议错误/);
     assert.doesNotMatch(populated, /SECRET_99|RAW_MARKER|VENDOR_88|<\/?script|<button|<input/i);
     assert.match(renderToStaticMarkup(createElement(McpStatusPanel, { info: mkMcpInfo(undefined, { runtimeRecovery: { state: "failed", message: "断开" } }) })), /未就绪[\s\S]*连接未恢复/);
+    const unreadyMcp = renderToStaticMarkup(createElement(McpStatusPanel, { info: mkMcpInfo(undefined, { runtimeRecovery: { state: "failed", message: "断开" } }) }));
+    assert.match(unreadyMcp, /暂时读不到扩展状态，请重新连接后再查看静态 MCP 扩展。/);
+    assert.doesNotMatch(unreadyMcp, /宿主/);
 
     assert.match(describeMcpFailure("Unable to spawn MCP server x: ENOENT"), /未找到服务可执行文件/);
     assert.match(describeMcpFailure("MCP server docs process error: spawn /opt/secret-bin EACCES"), /缺少运行权限/);
@@ -224,7 +227,9 @@ describe("settings panels: build, schedules, presets, memory, devices, services,
     assert.match(renderToStaticMarkup(createElement(CurrentMemoryDetails, { current: memEntry })), /复盘先给结论[\s\S]*工作区记忆/);
     const refSnap: MemoryReferenceSnapshot & { runId: string } = { runId: "r", messageId: "m", preparedAt: "2026-10-04T00:00:00Z", selected: [{ id: "m1", revision: 2, text: "正文", reason: "snapshot" }], truncated: false, referenceBytes: 64, eligibleCount: 1 };
     assert.match(renderToStaticMarkup(createElement(MemoryReferenceDetails, { reference: refSnap })), /revision 2[\s\S]*正文/);
-    assert.match(renderToStaticMarkup(createElement(MemoryPanel, { memory: { enabled: true, autoConsolidate: true }, temporaryThread: false, controllerIdle: true, refreshToken: 0 })), /宿主需要更新/);
+    const unreadyMem = renderToStaticMarkup(createElement(MemoryPanel, { memory: { enabled: true, autoConsolidate: true }, temporaryThread: false, controllerIdle: true, refreshToken: 0 }));
+    assert.match(unreadyMem, /需要更新 Serika 后才能使用记忆文件夹。/);
+    assert.doesNotMatch(unreadyMem, /宿主/);
     assert.match(renderToStaticMarkup(createElement(MemoryFolders, { onOpen() {}, library: { revision: 1, folders: [{ id: "f1", name: "设定" }], documents: [{ id: "d1", title: "Char", folderId: "f1", preview: "好", active: true, missing: false, updatedAt: null, scope: { kind: "workspace" } }] } })), /设定[\s\S]*1 篇/);
     const mkFile = (name: string, b: Uint8Array) => ({ name, size: b.byteLength, arrayBuffer: async () => b.buffer } as File);
     assert.equal((await readMemoryFile(mkFile("Note.md", new TextEncoder().encode("# Hi\n")))).title, "Note");

@@ -14,5 +14,5 @@ const WAIT_NAMES: Record<string, string> = {
 export function userWaitLabel(input: { herdr?: boolean; toolName?: string | undefined }): string | null {
   if (input.herdr) return "在等你：选 Pi 目标";
   if (!input.toolName) return null;
-  return `在等你：批 ${WAIT_NAMES[input.toolName] ?? "这次操作"}`;
+  return `等你确认：${WAIT_NAMES[input.toolName] ?? "这次操作"}`;
 }

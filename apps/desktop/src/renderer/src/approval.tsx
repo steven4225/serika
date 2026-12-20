@@ -39,7 +39,7 @@ export function ApprovalCard({ approval, deciding, onDecision }: {
   }, [allowDisabled, onDecision]);
   return (
     <section className="card approval" aria-label={reminder ? "提醒确认" : "工具调用确认"} aria-live="polite">
-      <div className="card-head"><strong>{userWaitLabel({ toolName: approval.toolName }) ?? "等待你确认"}</strong><span className="hint">{approval.remember ? "可选：本次对话内记住" : "不写入本次对话记住；沿用范围以下方说明为准"}</span></div>
+      <div className="card-head"><strong>{userWaitLabel({ toolName: approval.toolName }) ?? "等待你确认"}</strong><span className="hint">{approval.remember ? "可选：本次对话内记住" : "只批准这一次；如有沿用，以下方说明为准"}</span></div>
       <div className="approval-content">
         {computer ? <>
           <h3>{computer.title}</h3>

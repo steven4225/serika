@@ -387,6 +387,10 @@ describe("RuntimeStore state transitions, receipts, history pagination, and star
     assert.match(renderAppr({ ...baseAppr, toolName: "task_reschedule" }), /正在生成预览/);
     assert.doesNotMatch(renderAppr({ ...baseAppr, preview: "观察窗口" }), /class="btn-primary" disabled=""/);
     assert.match(renderAppr({ ...baseAppr, toolName: "read_file", preview: "读 a.txt", remember: { label: "本次对话内不再询问 read_file" } }), /允许并在本次对话内记住/);
+    const oneShotAppr = renderAppr({ ...baseAppr, toolName: "read_file", preview: "读 a.txt" });
+    assert.match(oneShotAppr, /等你确认：读取文件[\s\S]*只批准这一次；如有沿用，以下方说明为准/);
+    assert.doesNotMatch(oneShotAppr, /在等你：批|不写入本次对话记住|允许并在本次对话内记住/);
+    assert.match(renderToStaticMarkup(createElement(PersonalConversation, { rows: [user], running: true, streaming: "", waitingForApproval: true, waitLabel: "等你确认：执行命令" })), /等你确认：执行命令/);
     assert.match(renderAppr({ ...baseAppr, toolName: "work_task_create", preview: "目标：说明 [y/n]\n允许保存？ [y/n]" }), /说明 \[y\/n\][\s\S]*确认保存/);
 
     assert.match(renderToStaticMarkup(createElement(SerikaPersona, { size: 48 })), /serika-persona-name">serika</);

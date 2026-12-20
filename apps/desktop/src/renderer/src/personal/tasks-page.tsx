@@ -12,12 +12,13 @@ import { EntryCardContent, PageHeader } from "./today.js";
 
 export { threadTitle, visibleThreads };
 
-export function ThreadsPanel({ info, busy, onSelect, onChanged, drafts = new Map() }: {
+export function ThreadsPanel({ info, busy, onSelect, onChanged, drafts = new Map(), initialThreads }: {
   info: AppInfo; busy: boolean; onSelect?: (id: string) => Promise<void>;
   onCreate?: () => Promise<void>; onChanged?: () => void; drafts?: ReadonlyMap<string, string>;
+  initialThreads?: readonly ThreadSummary[];
 }) {
-  const [threads, setThreads] = useState<ThreadSummary[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [threads, setThreads] = useState<ThreadSummary[]>(initialThreads ? [...initialThreads] : []);
+  const [loading, setLoading] = useState(initialThreads === undefined);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
@@ -77,7 +78,7 @@ export function ThreadsPanel({ info, busy, onSelect, onChanged, drafts = new Map
           <span className="conversation-list-preview">{thread.error ? "记录暂不可读，请查看详情" : drafts.has(thread.threadId) ? `草稿：${drafts.get(thread.threadId)}` : thread.preview || (thread.taskCount ? "已创建工作任务，打开后查看下一步" : thread.runCount ? "有执行记录，打开后查看结果" : "尚未发送消息")}</span>
           <span className="conversation-list-tags">{current ? <span className="conversation-tag current">当前对话</span> : null}{drafts.has(thread.threadId) ? <span className="conversation-tag draft">未发送草稿</span> : null}{thread.taskCount ? <span className="conversation-tag">{thread.taskCount} 项工作任务</span> : null}</span>
         </button>
-        <details className="conversation-list-details"><summary aria-label={`记录详情：${thread.title}`}>记录详情</summary><p>{title}</p>{thread.error ? <p role="alert" className="error">{thread.error}</p> : null}<p className="hint">{thread.messageCount ?? "未知"} 条已保存消息 · {thread.runCount ?? "未知"} 条执行记录</p><code>{thread.transcriptDirectory}</code><p className="hint">Thread：{thread.threadId}</p></details>
+        <details className="conversation-list-details"><summary aria-label={`记录详情：${thread.title}`}>记录详情</summary><p>{title}</p>{thread.error ? <p role="alert" className="error">{thread.error}</p> : null}<p className="hint">{thread.messageCount == null ? "消息数未知" : `${thread.messageCount} 条已保存消息`} · {thread.runCount == null ? "执行记录数未知" : `${thread.runCount} 条执行记录`}</p><code>{thread.transcriptDirectory}</code><p className="hint">Thread：{thread.threadId}</p></details>
       </article>;
     }) : null}
     {!query ? <label className="thread-empty-toggle"><input type="checkbox" checked={showEmpty} onChange={(e) => setShowEmpty(e.target.checked)} />显示未使用的对话（不删除记录）</label> : null}
@@ -285,7 +286,7 @@ function WorkTaskList(props: TasksPageProps & { now: Date }) {
   return <>
     {!props.tasksEnabled ? <p className="task-note">工作任务还没启用。你仍然可以直接说想做什么。</p> : null}
     {props.loading ? <p className="task-note" role="status">正在读取任务…</p> : null}
-    {props.error ? <p className="task-warning" role="alert">{props.error}。读取失败不代表没有任务。</p> : null}
+    {props.error ? <p className="task-warning" role="alert">{props.error}</p> : null}
     {!props.loading && !props.error && props.tasksEnabled && groups.length === 0 ? <p className="task-note">还没有任务</p> : null}
     {groups.map((group) => <section className="task-group" key={group.bucket} aria-label={group.bucket}>
       <h2>{group.bucket}</h2>
@@ -302,7 +303,7 @@ function ScheduledTaskList(props: TasksPageProps & { now: Date }) {
   const empty = !props.remindersLoading && !props.remindersError && props.reminders.length === 0;
   return <>
     {props.remindersLoading ? <p className="task-note" role="status">正在读取定时任务…</p> : null}
-    {props.remindersError ? <p className="task-warning" role="alert">{props.remindersError}。读取失败不代表没有提醒。</p> : null}
+    {props.remindersError ? <p className="task-warning" role="alert">{props.remindersError}</p> : null}
     {groups.map((group) => <section className="task-group" key={group.bucket} aria-label={group.bucket}>
       <h2>{group.bucket}</h2>
       {group.items.map((item) => <button type="button" className="task-row" key={`${item.kind}:${item.id}`} disabled={props.cancelling === true} onClick={() => props.onOpenReminder(item.id)}><span>{item.title}</span><small>{item.family === "schedule" ? `${item.kindLabel} · ${item.when} · ${item.status}` : `${item.when} · ${item.status}`}</small></button>)}
