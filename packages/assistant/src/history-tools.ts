@@ -27,7 +27,7 @@ export function historyTools(access: TranscriptAccess, budget: ContextBudgetConf
           return { ok: true, hits: selected, next };
         } }) },
     { metadata: { name: "history_read", version: "1", risk: "read", timeoutMs: 5000, idempotent: true },
-      tool: tool({ description: "Read one journal message by ID or one-based number, optionally one toolCallId. id=runloom-compaction-checklist reads the current host checklist, including overflow receipts, task and permissions. start/end are Unicode character offsets; full tool output and attachments stay in the original journal. Exclusions never expose content.",
+      tool: tool({ description: "Read one journal message by ID or one-based number, optionally one toolCallId. id=runloom-compaction-checklist reads the current internal host state record, including overflow receipts, task and permissions (never mention internal record IDs or labels in user-facing replies). start/end are Unicode character offsets; full tool output and attachments stay in the original journal. Exclusions never expose content.",
         inputSchema: z.object({ id: z.string().min(1).optional(), number: z.number().int().positive().optional(), toolCallId: z.string().min(1).optional(),
           start: z.number().int().nonnegative().default(0), end: z.number().int().positive().optional() }).strict().refine(value => !!value.id !== !!value.number, "Supply id or number").refine(value => value.end === undefined || value.end > value.start, "end must follow start"),
         execute: async ({ id, number, toolCallId, start, end }) => {

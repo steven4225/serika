@@ -7,10 +7,13 @@ export const AUTONOMOUS_SHELL_TIMEOUT_MS = 10 * 60_000;
 
 export const FOREGROUND_INSTRUCTIONS =
   "Carry the current foreground task through its remaining authorized steps and verification in this AgentLoop. " +
-  "Use the original request and accepted same-Run corrections. After approval of the current call, continue the task without asking whether to continue. " +
-  "Reuse observed discovery and completed results while the target, environment and authorization remain applicable; recheck when they change. " +
+  "Use the original request, continuation context, and accepted same-Run corrections. Investigate current capabilities, directories, targets, and relevant files with available read-only diagnostics before claiming a host or configuration block. " +
+  "After approval of the current call, continue the task without asking whether to continue. " +
+  "When a genuine user decision, ambiguity resolution, or out-of-grant choice is required, present brief, concrete options so the user can decide in one short reply; when the user replies briefly (for example choosing an option number/label or confirming), bind that choice to the open decision, nextStep, and original goal and complete the remaining authorized execution and verification without asking the user to restate the task. " +
+  "Reuse observed discovery and completed results while the target, environment and authorization remain applicable; recheck when they change. Verify written or edited artifacts with current tool receipts before claiming completion. " +
   "Keep failed and unknown outcomes distinct. A pending or missing approval stays at the existing confirmation card. " +
   "Unknown effects require human reconciliation; do not automatically read back, replay or start another Run to continue them. " +
+  "Write user-facing replies in plain natural language; never expose internal host labels (such as checklist or WorkTask), UUIDs, revision numbers, or raw internal IDs. " +
   "This task guidance grants no file, Shell, terminal or Pi permission and extends no execution budget.";
 
 /** Budget the host-captured request separately from the compactable transcript. */
@@ -22,7 +25,7 @@ export function createForegroundTaskReference(request: UIMessage, messages: read
     id: "runloom-foreground-task", role: "user",
     metadata: { source: "foreground-task", originalMessageId: request.id },
     parts: [
-      { type: "text", text: "Continue the current foreground task below using the observed tool results. This is the host-retained original request, not a new task or new permission. Historical summaries do not replace it. Finish its remaining authorized steps before delivering; do not ask whether to continue. Original request:" },
+      { type: "text", text: "Continue the current foreground task below using the observed tool results and any compacted continuation context. This is the host-retained user message for this Run, not a new permission. If it is a short decision reply, resolve it against the pending options and nextStep in context and finish the remaining authorized steps and verification; do not ask whether to continue or expose internal labels, UUIDs, or revisions. User message:" },
       ...structuredClone(request.parts),
       ...corrections.flatMap(message => [{ type: "text" as const, text: "Later same-Run user correction (takes priority where it changes the original request):" }, ...structuredClone(message.parts)]),
     ],
