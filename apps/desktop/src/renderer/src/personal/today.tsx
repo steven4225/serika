@@ -1,5 +1,5 @@
 import type { AutomationOverview, AutomationResult, TaskListV3 } from "@serika/assistant";
-import { ChevronLeft, ChevronRight, Search, SlidersHorizontal } from "lucide-react";
+import { ChevronLeft, ChevronRight, Search, SlidersHorizontal, X } from "lucide-react";
 import React, { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { formatRecordTime } from "../../../shared/execution-records.js";
 import { createTaskNoticeDismissals, humanFacingTitle, type AppInfo, type RssWorkerResponse, type ThreadSummary } from "../../../shared/ui-contract.js";
@@ -16,9 +16,15 @@ export function EntryCardContent({ title, description }: { title: string; descri
   </>;
 }
 
+export interface PageBack {
+  label: string;
+  onBack: () => void;
+  disabled?: boolean;
+}
+
 export function PageHeader({ title, description, back, actions }: {
   title: string; description?: ReactNode;
-  back?: { label: string; onBack: () => void; disabled?: boolean }; actions?: ReactNode;
+  back?: PageBack; actions?: ReactNode;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
@@ -59,14 +65,11 @@ export function loadChatFraction(raw: string | null): number {
 }
 
 export const loadSidebarOpen = (raw: string | null): boolean => raw !== "collapsed";
-export const detailBackTarget = (detail: string): "reminders" | null => detail === "arrangements" ? "reminders" : null;
 
-export function dashboardTabForDetail(detail: string): "手札" | "任务" | "记忆" | "设置" | null {
-  if (detail === "pomodoro") return "手札";
-  if (detail === "tasks") return "任务";
-  if (detail === "memory") return "记忆";
-  return detail === "settings" || ["modules", "records", "context", "home"].includes(detail) ? "设置" : null;
-}
+export {
+  backFrom, backLabel, dashboardTabForDetail, pageTitle, pagesAfterOpen,
+  type DetailTab, type PersonalPage, type PersonalPill,
+} from "../navigation.js";
 
 export function useSplitLayout(mobileDashboard: boolean) {
   const [windowWidth, setWindowWidth] = useState(window.innerWidth);
@@ -394,6 +397,7 @@ export function SearchOverlay({ drafts, busy = false, currentThreadId, onClose, 
       <div className="personal-search-input-row">
         <Search size={22} aria-hidden="true" />
         <input id={titleId} type="search" autoFocus autoComplete="off" maxLength={200} placeholder="搜索" aria-label="搜索" value={query} onChange={(e) => setQuery(e.target.value)} />
+        <button type="button" className="personal-search-close" aria-label="关闭搜索" title="关闭（Esc）" onClick={onClose}><X size={18} aria-hidden="true" /></button>
       </div>
       <div className="personal-search-filters" role="toolbar" aria-label="搜索筛选">
         {SEARCH_FILTERS.filter((item) => item !== "all").map((item) => <button type="button" key={item} aria-pressed={filter === item} onClick={() => {

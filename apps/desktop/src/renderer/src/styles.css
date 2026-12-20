@@ -489,6 +489,8 @@ button.chip { font-size: 12px; padding: 5px 9px; border-color: var(--line); }
 .personal-search-input-row { display: flex; align-items: center; gap: 12px; padding: 22px 22px 6px; color: #8d8794; }
 .personal-search-input-row input { flex: 1; min-width: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-size: 20px; outline: none; }
 .personal-search-input-row input::placeholder { color: #9a94a1; }
+.personal-search-close { display: grid; place-items: center; width: 32px; height: 32px; flex: none; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--muted); }
+.personal-search-close:hover { background: var(--sunken); color: var(--text); }
 .personal-search-filters { display: flex; align-items: center; gap: 6px; padding: 10px 16px 14px; }
 .personal-search-filters button { border: 0; background: transparent; color: var(--muted); font-size: 14px; font-weight: 500; padding: 6px 14px; }
 .personal-search-filters button[aria-pressed="true"] { background: #fff; color: var(--text); font-weight: 700; box-shadow: 0 1px 2px #39354214; }

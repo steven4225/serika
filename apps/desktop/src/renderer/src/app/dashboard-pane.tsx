@@ -1,5 +1,5 @@
 import { Search, Settings2 } from "lucide-react";
-import type { MutableRefObject, RefObject } from "react";
+import React, { type MutableRefObject, type RefObject } from "react";
 import { createTaskNoticeDismissals, type AppInfo } from "../../../shared/ui-contract.js";
 import { commandError, HomeBody, Identity, type BriefContinueTarget, type RuntimeStore } from "./runtime-store.js";
 import { MemoryPanel, MemorySetup } from "../formal-memories.js";
@@ -9,20 +9,18 @@ import {
   AutonomySetting, CapabilitiesPanel, ComputerConnectionSetting, ContextPanel, DirectorySettings,
   HerdrTargetSetting, McpStatusPanel, modulesForSettingsRoute, NavigationRow, ProjectSelection,
   RowGroup, SettingsAbout, SettingsFrame, SettingsGeneral, SettingsHome, SettingsNotifications,
-  SettingsShortcuts, TelegramPanel, type SettingsListTarget, type SettingsRoute,
+  SettingsShortcuts, TelegramPanel, type SettingsRoute,
 } from "../personal/settings.js";
 import { TasksHome, ThreadsPanel, type TaskComposerHandoff } from "../personal/tasks-page.js";
-import { dashboardTabForDetail, detailBackTarget, PageHeader, TodayPanel, type TodayBriefFeeds } from "../personal/today.js";
+import { backLabel, dashboardTabForDetail, type DetailTab, type PersonalPage } from "../navigation.js";
+import { PageHeader, TodayPanel, type TodayBriefFeeds } from "../personal/today.js";
 import { RecordsPanel, type RecordDetailState, type RecordsState } from "../records.js";
 import { AutomationPanel, PomodoroPanel, RssPanel, SkillsPanel } from "../skills-panel.js";
 import { RemindersPanel, TaskInbox, WorkTasksPanel, type useWorkTasks } from "../work-tasks.js";
 
-export const PAGE_TITLES = {
-  threads: "全部对话", tasks: "任务", reminders: "提醒", arrangements: "定时安排与订阅",
-  home: "工作区", records: "执行记录", memory: "记忆", pomodoro: "番茄钟", settings: "设置",
-} as const;
+export type { DetailTab };
 
-export const PAGE_DESCRIPTIONS = {
+export const PAGE_DESCRIPTIONS: Record<DetailTab, string> = {
   threads: "继续之前的对话，或开始一段新对话。",
   tasks: "把需要执行和验收的事放在这里；普通聊天不用创建任务。",
   reminders: "查看已经设好的提醒，以及刚刚触发的结果。",
@@ -32,9 +30,7 @@ export const PAGE_DESCRIPTIONS = {
   memory: "已经记住的偏好、项目和工作。",
   pomodoro: "专注计时，直接操作，不必发消息。",
   settings: "外观、偏好和应用信息",
-} as const;
-
-export type DetailTab = keyof typeof PAGE_TITLES;
+};
 
 export interface DashboardPaneProps {
   readonly info: AppInfo | null;
@@ -44,6 +40,7 @@ export interface DashboardPaneProps {
   readonly detailsOpen: boolean;
   readonly detailTab: DetailTab;
   readonly settingsRoute: SettingsRoute;
+  readonly pageStack: readonly PersonalPage[];
   readonly initialSettings: false | "modules" | "context" | "directories" | "models";
   readonly initialSettingsError: string | null;
   readonly searchOpen: boolean;
@@ -74,16 +71,14 @@ export interface DashboardPaneProps {
   readonly inspectorPositions: MutableRefObject<Map<string, number>>;
   readonly runtime: RuntimeStore;
   readonly setDetailsOpen: (v: boolean) => void;
-  readonly setDetailTab: (tab: DetailTab) => void;
   readonly setMobileDashboard: (v: boolean) => void;
   readonly setSearchOpen: (v: boolean) => void;
   readonly setError: (message: string | null) => void;
   readonly setInput: (text: string) => void;
   readonly inputRef: RefObject<HTMLTextAreaElement | null>;
-  readonly openDetails: (tab: DetailTab) => void;
-  readonly openSettings: (route: SettingsListTarget) => void;
-  readonly backSettings: () => void;
-  readonly openMemory: () => void;
+  readonly openDetails: (tab: DetailTab, fresh?: boolean) => void;
+  readonly openSettings: (route: SettingsRoute, fresh?: boolean) => void;
+  readonly goBack: () => void;
   readonly openTask: () => void;
   readonly composeTask: () => void;
   readonly applyTaskHandoff: (handoff: TaskComposerHandoff) => void;
@@ -110,15 +105,15 @@ export function DashboardPane(p: DashboardPaneProps) {
             p.setMobileDashboard(true);
           } else if (tab === "任务") {
             p.setTaskFocused(false);
-            p.openDetails("tasks");
+            p.openDetails("tasks", true);
           } else {
-            p.openMemory();
+            p.openDetails("memory", true);
           }
         }}>{tab}</button>)}
       </nav>
       <div className="personal-dashboard-actions">
         <button type="button" className="personal-circle" aria-label="搜索" title="搜索" aria-expanded={p.searchOpen} onClick={() => p.setSearchOpen(true)}><Search size={18} /></button>
-        <button type="button" className="personal-circle" aria-label="设置" title="设置" aria-current={detailsOpen && dashboardTabForDetail(detailTab) === "设置" ? "page" : undefined} onClick={() => p.openSettings("home")}><Settings2 size={18} /></button>
+        <button type="button" className="personal-circle" aria-label="设置" title="设置" aria-current={detailsOpen && dashboardTabForDetail(detailTab) === "设置" ? "page" : undefined} onClick={() => p.openSettings("home", true)}><Settings2 size={18} /></button>
       </div>
     </header>
     <div className="personal-today-scroll" hidden={detailsOpen}>
@@ -130,12 +125,7 @@ export function DashboardPane(p: DashboardPaneProps) {
       />
     </div>
     <section className="inspector" hidden={!detailsOpen} aria-label={p.pageTitle}>
-      {detailTab === "tasks" || detailTab === "settings" || detailTab === "memory" ? null : <PageHeader title={p.pageTitle} description={p.pageDescription} back={detailBackTarget(detailTab) === "reminders"
-        ? { label: "返回提醒", onBack: () => p.setDetailTab("reminders") }
-        : { label: "回到手札", onBack: () => {
-          p.setDetailsOpen(false);
-          p.setMobileDashboard(false);
-        } }} />}
+      {detailTab === "tasks" || detailTab === "settings" || detailTab === "memory" ? null : <PageHeader title={p.pageTitle} description={p.pageDescription} back={{ label: backLabel(p.pageStack), onBack: p.goBack }} />}
       <div className="inspector-pane" ref={p.inspectorScroll} onScroll={() => {
         if (p.inspectorScroll.current) p.inspectorPositions.current.set(p.inspectorKey, p.inspectorScroll.current.scrollTop);
       }}>
@@ -170,7 +160,7 @@ export function DashboardPane(p: DashboardPaneProps) {
           }} focus={p.taskResultFocus?.workspaceRoot === info?.workspaceRoot ? p.taskResultFocus : null} />
         </div>
         <div hidden={detailTab !== "settings"}>
-          <SettingsFrame route={settingsRoute} onBack={p.backSettings}>
+          <SettingsFrame route={settingsRoute} back={{ label: backLabel(p.pageStack), onBack: p.goBack }}>
             {settingsRoute === "home" ? <SettingsHome info={info} busy={busy} onOpen={p.openSettings} /> : null}
             {settingsRoute === "connectors" && info ? <><CapabilitiesPanel info={info} modules={modulesForSettingsRoute("connectors", info.modules)} busy={busy} /><McpStatusPanel info={info} /></> : null}
             {settingsRoute === "files" && info ? <><DirectorySettings key={JSON.stringify(info.authorizedDirectories)} info={info} busy={busy} /><CapabilitiesPanel info={info} modules={modulesForSettingsRoute("files", info.modules)} busy={busy} initialError={p.initialSettings === "directories" ? p.initialSettingsError : null} /></> : null}
@@ -184,7 +174,7 @@ export function DashboardPane(p: DashboardPaneProps) {
               <CapabilitiesPanel info={info} modules={modulesForSettingsRoute("advanced", info.modules)} busy={busy} initialError={p.initialSettings === "modules" ? p.initialSettingsError : null} />
               <RowGroup>
                 <NavigationRow title="上下文与压缩" description="查看长对话预算和压缩状态。" onOpen={() => p.openSettings("context")} />
-                <NavigationRow title="执行记录与用量" description="核对工具回执、未知效果和模型调用。" onOpen={() => p.openSettings("records")} />
+                <NavigationRow title="执行记录与用量" description="核对工具回执、未知效果和模型调用。" onOpen={() => p.openDetails("records")} />
                 <NavigationRow title="对话与历史" description="查找、登记或恢复当前工作区的旧对话。" onOpen={() => p.openDetails("threads")} />
               </RowGroup>
               <details className="card"><summary>命令与诊断</summary><div className="serika-command-list">{info.commands.map((name) => <button type="button" className="ghost" key={name} disabled={busy} onClick={() => {

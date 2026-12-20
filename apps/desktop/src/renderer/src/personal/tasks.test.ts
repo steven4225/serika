@@ -5,6 +5,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { AppInfo, ThreadSummary } from "../../../shared/ui-contract.js";
 import { workTaskPhase, type WorkTask, type WorkTaskPhase } from "../../../shared/work-tasks.js";
+import { DashboardPane, PAGE_DESCRIPTIONS, type DashboardPaneProps } from "../app/dashboard-pane.js";
 import {
   briefContinueTarget,
   clearBriefContinue,
@@ -25,7 +26,6 @@ import {
   SettingsFrame,
   SettingsHome,
   modulesForSettingsRoute,
-  settingsBackTarget,
   settingsCopy,
   settingsRefreshNeedsRemount,
   settingsRouteForInitial,
@@ -55,6 +55,7 @@ import {
   SearchResults,
   TodayPanel,
   WorkspaceContextStrip,
+  backLabel,
   buildTodayBrief,
   dashboardTabForDetail,
   deferredSearchHint,
@@ -64,6 +65,8 @@ import {
   messageSearchNotice,
   nextBriefSlot,
   nextSearchFilter,
+  pageTitle,
+  pagesAfterOpen,
   projectInboxFeeds,
   projectReminderFeeds,
   searchKeyAction,
@@ -196,12 +199,18 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     assert.equal(readBriefContinue(box), null);
     assert.equal(briefContinueTarget({ kind: "thread", threadId: "t", taskId: null, compose: true, draft: "x" }), null);
 
-    const settingsHtml = renderToStaticMarkup(createElement(SettingsFrame, { route: "home", onBack: noop }, createElement(SettingsHome, { info, busy: false, onOpen: noop })));
+    const settingsHtml = renderToStaticMarkup(createElement(SettingsFrame, { route: "home", back: { label: backLabel([]), onBack: noop } }, createElement(SettingsHome, { info, busy: false, onOpen: noop })));
+    assert.match(settingsHtml, /aria-label="回到手札"/);
     for (const label of ["连接应用", "文件与网页", "电脑控制", "技能", "Telegram", "通用", "记忆设置", "通知与后台", "高级", "快捷键", "关于"]) {
       assert.match(settingsHtml, new RegExp(label));
     }
-    assert.equal(settingsBackTarget("home"), "hand");
-    assert.equal(settingsBackTarget("connectors"), "home");
+    const connectorStack = pagesAfterOpen({ stack: [], current: { tab: "settings", route: "home" }, next: { tab: "settings", route: "connectors" }, fresh: false });
+    assert.equal(backLabel([]), "回到手札");
+    assert.equal(backLabel(connectorStack), "返回设置");
+    assert.match(
+      renderToStaticMarkup(createElement(SettingsFrame, { route: "connectors", back: { label: backLabel(connectorStack), onBack: noop } }, createElement("p", null, "连接详情"))),
+      /aria-label="返回设置"/,
+    );
     assert.equal(settingsCopy("connectors").title, "连接应用");
     assert.equal(dashboardTabForDetail("settings"), "设置");
     assert.equal(settingsRouteForInitial("modules"), "advanced");
@@ -212,6 +221,38 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     for (const id of modIds) {
       assert.deepEqual(SETTINGS_ROUTES.filter((r) => modulesForSettingsRoute(r, allMods).some((m) => m.id === id)), [settingsRouteForModule(id)]);
     }
+
+    const basePane: DashboardPaneProps = {
+      info, busy: false, sending: false, switchingThread: false, detailsOpen: true,
+      detailTab: "reminders", settingsRoute: "home", pageStack: [],
+      initialSettings: false, initialSettingsError: null, searchOpen: false,
+      appearance: "light", onAppearance: noop, output: "", showOutput: false, setShowOutput: noop,
+      memoryRefresh: 0, contextRefresh: 0, automationRefresh: 0,
+      records: { status: "ready", runs: [] }, recordDetail: { status: "idle" }, traceFocusTool: null,
+      homeView: { empty: true, sections: [] } as unknown as DashboardPaneProps["homeView"],
+      briefFeeds: offFeeds,
+      workTasks: { enabled: true, tasks: [], task: null, loading: false, acting: false, locked: false, error: null, notice: null, creationDraft: null, draftReady: true, draftError: null, reread: noop, retryDrafts: noop, select: noop, create: async () => false } as unknown as DashboardPaneProps["workTasks"],
+      taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, taskResultFocus: null,
+      threadDrafts: new Map(), pageTitle: pageTitle({ tab: "reminders", route: "home" }), pageDescription: PAGE_DESCRIPTIONS.reminders,
+      inspectorKey: "reminders", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
+      runtime: { openRecord: async () => {}, closeRecord: noop, reloadOpenRecords: async () => {}, refreshAutomation: noop, refreshThreads: noop } as unknown as DashboardPaneProps["runtime"],
+      setDetailsOpen: noop, setMobileDashboard: noop, setSearchOpen: noop, setError: noop, setInput: noop, inputRef: { current: null },
+      openDetails: noop, openSettings: noop, goBack: noop, openTask: noop, composeTask: noop,
+      applyTaskHandoff: noop, continueBrief: noop, selectConversation: async () => {}, newConversation: async () => {},
+    };
+    const remindersPaneHtml = renderToStaticMarkup(createElement(DashboardPane, basePane));
+    assert.match(remindersPaneHtml, /aria-current="page">手札<\/button>/);
+    assert.doesNotMatch(remindersPaneHtml, /aria-label="设置"[^>]*aria-current="page"/);
+    assert.match(remindersPaneHtml, /class="page-back"[^>]*aria-label="回到手札"/);
+
+    const contextStack = [{ tab: "settings" as const, route: "home" as const }, { tab: "settings" as const, route: "advanced" as const }];
+    const contextPaneHtml = renderToStaticMarkup(createElement(DashboardPane, {
+      ...basePane, detailTab: "settings", settingsRoute: "context", pageStack: contextStack,
+      pageTitle: pageTitle({ tab: "settings", route: "context" }), pageDescription: PAGE_DESCRIPTIONS.settings, inspectorKey: "settings:context",
+    }));
+    assert.match(contextPaneHtml, /aria-label="设置"[^>]*aria-current="page"/);
+    assert.doesNotMatch(contextPaneHtml, /aria-current="page">(?:手札|任务|记忆)<\/button>/);
+    assert.match(contextPaneHtml, /class="page-back"[^>]*aria-label="返回高级"/);
   });
 
   it("handles spotlight search keyboard/failure states, header quick-thread filtering, and attachment byte validation", async () => {
@@ -245,7 +286,9 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     const unavailHtml = renderToStaticMarkup(createElement(SearchResults, { hits: [], notice: "unavailable", index: -1, filter: "message" }));
     assert.match(unavailHtml, new RegExp(SEARCH_HISTORY_UNAVAILABLE));
     assert.doesNotMatch(unavailHtml, new RegExp(SEARCH_NO_MATCH.replace("。", "")));
-    assert.doesNotMatch(renderToStaticMarkup(createElement(SearchOverlay, { drafts: new Map(), onClose: noop, onOpenThread: noop })), /thread_|task_/);
+    const searchHtml = renderToStaticMarkup(createElement(SearchOverlay, { drafts: new Map(), onClose: noop, onOpenThread: noop }));
+    assert.doesNotMatch(searchHtml, /thread_|task_/);
+    assert.match(searchHtml, /class="personal-search-close"[^>]*aria-label="关闭搜索"/);
 
     const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]);
     const jpgBytes = new Uint8Array([255, 216, 255, 224, 0, 16, 74, 70, 73, 70]);
