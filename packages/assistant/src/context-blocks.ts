@@ -20,20 +20,25 @@ export function blockLimits(budget: ContextBudgetConfig) {
     section: Math.max(1, Math.floor(2_000 * scale)), totalSummary: Math.max(1, Math.floor(12_000 * scale)) };
 }
 export function summaryText(summary: ContextSummaryV2): string {
-  return [summary.goal.text, ...summary.constraints.map(item => item.text),
-    ...summary.decisions.map(item => `${item.source}/${item.status}: ${item.text}`),
-    ...summary.pending.map(item => item.text), ...summary.actions.filter(item => item.status !== "unknown" && item.status !== "failed").map(item => `${item.status} ${item.toolCallIds.join(",")}: ${item.text}`),
-    ...summary.files.map(item => `${item.path}: ${item.purpose}`), ...(summary.nextStep ? [summary.nextStep.text] : [])].join("\n");
+  return [
+    `Goal: ${summary.goal.text}`,
+    ...summary.constraints.map(item => `Constraint: ${item.text}`),
+    ...summary.decisions.map(item => `Decision (${item.source}/${item.status}): ${item.text}`),
+    ...summary.pending.map(item => `Pending: ${item.text}`),
+    ...summary.actions.filter(item => item.status !== "unknown" && item.status !== "failed").map(item => `Action (${item.status}${item.toolCallIds.length ? ` ${item.toolCallIds.join(",")}` : ""}): ${item.text}`),
+    ...summary.files.map(item => `File (${item.path}): ${item.purpose}`),
+    ...(summary.nextStep ? [`Next step: ${summary.nextStep.text}`] : []),
+  ].join("\n");
 }
 
 export function reduceSummarySection(summary: ContextSummaryV2, maxTokens: number): ContextSummaryV2 {
   const reduced = { ...summary, files: [...summary.files], actions: [...summary.actions] };
-  while (reduced.files.length && estimateSerializedTokens(summaryText(reduced)) > maxTokens) reduced.files.shift();
   while (estimateSerializedTokens(summaryText(reduced)) > maxTokens) {
-    const completed = reduced.actions.findIndex(action => action.status === "completed");
-    if (completed < 0) break;
-    reduced.actions.splice(completed, 1);
+    const completedIndex = reduced.actions.findIndex(action => action.status === "completed");
+    if (completedIndex < 0) break;
+    reduced.actions.splice(completedIndex, 1);
   }
+  while (reduced.files.length && estimateSerializedTokens(summaryText(reduced)) > maxTokens) reduced.files.shift();
   return reduced;
 }
 export function layerMessage(record: ContextCompactionRecord): UIMessage {
@@ -43,7 +48,7 @@ export function layerMessage(record: ContextCompactionRecord): UIMessage {
   const view = layers ? { index: layers.index.map(segment => ({ ...range(segment), text: segment.text })),
     recent: layers.recent.map(segment => ({ ...range(segment), text: summaryText(segment.summary) })) } : summaryText(record.summary);
   return { id: "runloom-context-summary", role: "assistant", metadata: { source: "context-compaction" },
-    parts: [{ type: "text", text: "Historical index and summaries; history_read/search gives originals:\n" + JSON.stringify(view) }] };
+    parts: [{ type: "text", text: "Historical index and summaries (internal continuation context; history_read/search gives originals; never expose internal labels, IDs, UUIDs, or revisions to the user):\n" + JSON.stringify(view) }] };
 }
 
 /** Opaque index text is retained: the host cannot identify its important clauses. */
@@ -54,7 +59,7 @@ export function fitSummaryLayer(record: ContextCompactionRecord, maxTokens: numb
     actions: summary.actions.filter(action => action.status === "not_executed") });
   const reduced = segments.map(segment => ({ ...segment, summary: { ...segment.summary } }));
   let message = original, reducedSegments = 0;
-  for (const segment of reduced) {
+  for (const segment of reduced.slice(0, -1)) {
     if (estimateMessageTokens([message]) <= maxTokens) break;
     segment.summary = { ...segment.summary, files: [], actions: segment.summary.actions.filter(action => action.status === "not_executed") };
     reducedSegments++;
@@ -62,20 +67,42 @@ export function fitSummaryLayer(record: ContextCompactionRecord, maxTokens: numb
   }
   // Exact duplicates can share one display copy; different wording/statuses stay distinct.
   const requiredLines = [...new Set(segments.flatMap(segment => essential(segment.summary).split("\n")))];
+  const fileLines = [...new Set(segments.flatMap(segment => segment.summary.files.map(item => `File (${item.path}): ${item.purpose}`)))];
+  const completedActionLines = [...new Set(segments.flatMap(segment =>
+    segment.summary.actions.filter(item => item.status === "completed")
+      .map(item => `Action (${item.status}${item.toolCallIds.length ? ` ${item.toolCallIds.join(",")}` : ""}): ${item.text}`)))];
   const indexLines = (record.layers?.index ?? []).flatMap(segment => segment.text.split("\n"));
-  const index = [...new Set(indexLines)].filter(line => !requiredLines.includes(line));
   const ranges = record.layers ? [...record.layers.index, ...segments].map(segment =>
     [segment.firstMessageId, segment.lastMessageId, segment.timeRange.map(stamp => stamp ? formatLocalTaskTime(new Date(stamp), MODEL_TIME_ZONE) : null)]) : [["1", record.firstKeptMessageIndex]];
-  const minimum: UIMessage = { ...original, parts: [{ type: "text", text:
-    "Historical continuation (exact duplicate clauses shown once); history_read/search gives originals.\n" +
-    `Ranges [first,last,time]: ${JSON.stringify(ranges)}\n` + requiredLines.join("\n") +
-    (index.length ? "\nFar index:\n" + index.join("\n") : "") }] };
-  const requiredTokens = estimateMessageTokens([minimum]);
+  const deduplicated = (extraLines: readonly string[] = []) => {
+    const bodyLines = [...requiredLines, ...extraLines.filter(line => !requiredLines.includes(line))];
+    const index = [...new Set(indexLines)].filter(line => !bodyLines.includes(line));
+    const candidate: UIMessage = { ...original, parts: [{ type: "text", text:
+      "Historical continuation (internal context; exact duplicate clauses shown once; history_read/search gives originals; never expose internal labels, IDs, UUIDs, or revisions to the user).\n" +
+      `Ranges [first,last,time]: ${JSON.stringify(ranges)}\n` + bodyLines.join("\n") +
+      (index.length ? "\nFar index:\n" + index.join("\n") : "") }] };
+    return { candidate, index };
+  };
+  const minimum = deduplicated();
+  const requiredTokens = estimateMessageTokens([minimum.candidate]);
   const compacted = estimateMessageTokens([message]) > maxTokens;
-  if (compacted) message = minimum;
+  let keptIndex = minimum.index;
+  if (compacted) {
+    const withFilesAndActions = deduplicated([...completedActionLines, ...fileLines]);
+    const withFiles = deduplicated(fileLines);
+    if (estimateMessageTokens([withFilesAndActions.candidate]) <= maxTokens) {
+      message = withFilesAndActions.candidate;
+      keptIndex = withFilesAndActions.index;
+    } else if (estimateMessageTokens([withFiles.candidate]) <= maxTokens) {
+      message = withFiles.candidate;
+      keptIndex = withFiles.index;
+    } else {
+      message = minimum.candidate;
+    }
+  }
   return { message, fits: estimateMessageTokens([message]) <= maxTokens,
     diagnostics: { originalTokens, requiredTokens, budget: maxTokens, reducedSegments, compacted,
-      indexDuplicateLines: compacted ? indexLines.length - index.length : 0 } };
+      indexDuplicateLines: compacted ? indexLines.length - keptIndex.length : 0 } };
 }
 
 export function emergencyFloorIds(messages: readonly UIMessage[]): Set<string> {
@@ -85,6 +112,10 @@ export function emergencyFloorIds(messages: readonly UIMessage[]): Set<string> {
     message.role === "user" && (message.metadata as { source?: string } | undefined)?.source === "steer").map(message => message.id));
   const latestTool = splitMessageCompactionUnits(messages).reverse().find(unit => unit.hasToolCall && unit.completeToolCalls);
   for (const message of latestTool?.messages ?? []) ids.add(message.id);
+  const previousReply = request > 0
+    ? splitMessageCompactionUnits(messages.slice(0, request)).reverse().find(unit => !unit.hasToolCall && unit.messages.every(message => message.role === "assistant"))
+    : undefined;
+  for (const message of previousReply?.messages ?? []) ids.add(message.id);
   return ids;
 }
 

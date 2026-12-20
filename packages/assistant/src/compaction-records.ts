@@ -118,12 +118,12 @@ export function createCompactionChecklist(input: CompactionChecklistSources & {
     ...(permissions.remembered.length ? { remembered: permissions.remembered } : {}),
   };
   const compose = (): UIMessage => ({ id: "runloom-compaction-checklist", role: "assistant", ...(input.maxTokens === undefined ? { metadata: { source: "compaction-checklist" } } : {}),
-    parts: [{ type: "text", text: "Host checklist:\n" + JSON.stringify({
+    parts: [{ type: "text", text: "Internal host state (reference only; never mention internal labels, IDs, UUIDs, or revisions in user-facing replies):\n" + JSON.stringify({
       ...(task ? { goal: task.goal, constraints: task.constraints } : {}),
       request: requestView ? literal(requestView) : null,
       ...(corrections.length ? { corrections: corrections.map(literal) } : {}),
-      ...(task ? { unfinished: { taskId: task.id, status: task.status,
-        criteria: task.acceptance.filter(criterion => criterion.status !== "passed").map(criterion => ({ id: criterion.id, description: criterion.description, status: criterion.status })),
+      ...(task ? { unfinished: { status: task.status,
+        criteria: task.acceptance.filter(criterion => criterion.status !== "passed").map(criterion => ({ description: criterion.description, status: criterion.status })),
         unresolved: task.delivery?.unresolved ?? [],
       } } : {}),
       ...(unknown.size ? { unknown: [...unknown.values()].map(compactReceipt) } : {}),
@@ -141,14 +141,14 @@ export function createCompactionChecklist(input: CompactionChecklistSources & {
         return { ...compose(), metadata: { overflowTokens: originalTokens } };
       }
       const overflow: UIMessage = { id: "runloom-compaction-checklist", role: "assistant", metadata: { overflowTokens: originalTokens },
-        parts: [{ type: "text", text: "Checklist overflow; never retry unknown effects.\n" + JSON.stringify({
+        parts: [{ type: "text", text: "Internal host state overflow (never retry unknown effects; never mention internal labels, IDs, UUIDs, or revisions in user-facing replies):\n" + JSON.stringify({
           unknown: unknown.size, failed: failed.size, messages: [1, input.messages.length],
           ...(unknownRequestViews.length ? { unknownRequests: unknownRequestViews } : {}),
-          read: "history_read id=runloom-compaction-checklist", ...(task ? { task: task.id } : {}),
+          read: "history_read id=runloom-compaction-checklist",
           request: requestView ? literal(requestView) : null,
           ...(corrections.length ? { corrections: corrections.map(literal) } : {}),
           ...(task ? { goal: task.goal, constraints: task.constraints, unfinished: {
-            status: task.status, criteria: task.acceptance.filter(criterion => criterion.status !== "passed"), unresolved: task.delivery?.unresolved ?? [],
+            status: task.status, criteria: task.acceptance.filter(criterion => criterion.status !== "passed").map(criterion => ({ description: criterion.description, status: criterion.status })), unresolved: task.delivery?.unresolved ?? [],
           } } : {}),
           ...(recent.length ? { recentReceipts: recent.map(compactReceipt) } : {}),
           ...(permissions ? { permissions: permissionView } : {}),

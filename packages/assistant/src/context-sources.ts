@@ -17,7 +17,7 @@ export function createTaskTimeSource(project: Project | null = null): ReferenceS
       const message = buildTaskContextMessage({ now, timeZone,
       ...(typeof (user?.metadata as Record<string, unknown> | undefined)?.receivedAt === "string"
         ? { receivedAt: (user!.metadata as { receivedAt: string }).receivedAt } : {}) });
-      message.parts.push({ type: "text", text: "Host-selected project: " + JSON.stringify(project) });
+      message.parts.push({ type: "text", text: "Host-selected project: " + JSON.stringify(project ? { name: project.name, directory: project.directory, kind: project.kind } : null) });
       return { messages: { "task-time": message } };
     },
   };

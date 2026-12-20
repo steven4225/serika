@@ -41,7 +41,8 @@ import { blockLimits, maskOldestBlock, fitMessage, fitMessageProjection, layerMe
 import { compactSummaryActions, createCompactionChecklist, type CompactionChecklistSources } from "./compaction-records.js";
 
 const SUMMARY_TIMEOUT_MS = 30_000;
-const FILE_TOOLS = new Set(["write_file", "edit_file"]);
+const WRITE_FILE_TOOLS = new Set(["write_file", "edit_file"]);
+const RECEIPT_FILE_TOOLS = new Set(["read_file", "write_file", "edit_file"]);
 
 export interface ContextCompactorOptions {
   store: MessageStore & ContextCompactionStore;
@@ -205,7 +206,7 @@ export function reconcilePublishedSummary(
     };
   });
   const keptPreviousActions = (previous?.actions ?? []).filter(
-    (action) => action.status !== "completed" && !action.toolCallIds.some((id) => factsById.has(id)),
+    (action) => !action.toolCallIds.some((id) => factsById.has(id)),
   );
   // Unfinished plans are not tool successes, but must survive compaction.
   // A modeled completed/failed action without a receipt is not evidence.
@@ -220,13 +221,20 @@ export function reconcilePublishedSummary(
     (fact) =>
       fact.status === "completed" &&
       fact.path !== undefined &&
-      FILE_TOOLS.has(fact.toolName),
+      RECEIPT_FILE_TOOLS.has(fact.toolName),
   );
-  const latestFileFacts = [...new Map(fileFacts.map(fact => [fact.path!, fact])).values()];
-  const newFiles: ContextSummaryFile[] = latestFileFacts.map((fact) => {
+  const latestFileFactsByPath = new Map<string, (typeof fileFacts)[number]>();
+  for (const fact of fileFacts) {
+    const existing = latestFileFactsByPath.get(fact.path!);
+    if (existing === undefined || WRITE_FILE_TOOLS.has(fact.toolName) || !WRITE_FILE_TOOLS.has(existing.toolName)) {
+      latestFileFactsByPath.set(fact.path!, fact);
+    }
+  }
+  const newFiles: ContextSummaryFile[] = [...latestFileFactsByPath.values()].map((fact) => {
     const modeled = summary.files.find((file) => file.path === fact.path);
+    const kind = WRITE_FILE_TOOLS.has(fact.toolName) ? "write" : "read";
     return {
-      text: `Historical successful write receipt, not current disk state: ${fact.text}`,
+      text: `Historical successful ${kind} receipt, not current disk state: ${fact.text}`,
       evidenceMessageIds: fact.evidenceMessageIds,
       path: fact.path!,
       purpose: modeled?.purpose ?? fact.toolName,
@@ -234,6 +242,12 @@ export function reconcilePublishedSummary(
   });
   const newPaths = new Set(newFiles.map((file) => file.path));
   const keptPreviousFiles = (previous?.files ?? []).filter((file) => !newPaths.has(file.path));
+  const pending = summary.pending.map(constrain);
+  const nextStep = summary.nextStep !== null
+    ? constrain(summary.nextStep)
+    : pending.length > 0
+      ? (previous?.nextStep !== null && previous?.nextStep !== undefined ? constrain(previous.nextStep) : pending[0]!)
+      : null;
 
   return {
     version: 2,
@@ -241,9 +255,9 @@ export function reconcilePublishedSummary(
     constraints: summary.constraints.map(constrain),
     decisions: summary.decisions.map((decision) => ({ ...decision, ...constrain(decision) })),
     actions: compactSummaryActions([...keptPreviousActions, ...fromFacts, ...unfinishedActions]),
-    pending: summary.pending.map(constrain),
+    pending,
     files: [...new Map([...keptPreviousFiles, ...newFiles].map(file => [file.path, file])).values()],
-    nextStep: summary.nextStep === null ? null : constrain(summary.nextStep),
+    nextStep,
   };
 }
 
@@ -493,9 +507,9 @@ export class ContextCompactor {
     const firstIndex = archive?.index[0] ?? archive?.oldest;
     const indexFraming = archive && firstIndex ? estimateSerializedTokens([{ firstMessageId: firstIndex.firstMessageId, lastMessageId: archive.oldest.lastMessageId,
       timeRange: [firstIndex.timeRange[0], archive.oldest.timeRange[1]], text: "" }]) : 0;
-    const task = `\nCurrent fixed reference: ${referenceText}\nRecent segment budget: ${limits.section} estimated tokens TOTAL across goal, constraints, decisions, pending, successful/unexecuted actions, file path/purpose and nextStep, including displayed status/tool IDs. This is one shared cap, not a cap per field. The segment estimator is ceil(displayed continuation text.length / 2), using UTF-16 code units; JSON framing and evidence IDs count against the separate output limit. Use concise clauses; remove repeated background and redundant successful reads, never explicit constraints or unfinished work. Host checklist separately retains all unknown/failed effects. The entire JSON response, including evidence IDs and syntax, must also fit ${this.#options.budget.summaryMaxOutputTokens} output tokens.` +
+    const task = `\nCurrent fixed reference: ${referenceText}\nRecent segment budget: ${limits.section} estimated tokens TOTAL across goal, constraints, decisions, pending, successful/unexecuted actions, file path/purpose and nextStep, including displayed status/tool IDs. This is one shared cap, not a cap per field. The segment estimator is ceil(displayed continuation text.length / 2), using UTF-16 code units; JSON framing and evidence IDs count against the separate output limit. Use concise clauses; remove repeated background and redundant successful reads, never explicit constraints or unfinished work. Host execution state separately retains all unknown/failed effects. Write natural-language text fields without internal record labels, UUIDs, or revisions. The entire JSON response, including evidence IDs and syntax, must also fit ${this.#options.budget.summaryMaxOutputTokens} output tokens.` +
       (archive ? `\nAlso return a farIndex string in the SAME JSON object, never an array/object: consolidate this previous index and oldest summary into a short searchable topic index, preserving confirmed goals, constraints, decisions, unfinished work, dates and message ranges. Far index budget: ${limits.section} estimated tokens INCLUDING ${indexFraming} tokens of host range/framing; its JSON-escaped text must fit the remaining ${Math.max(0, limits.section - indexFraming)} tokens. Do not copy the old summary or repeat background filler. Index material: ${JSON.stringify(archive)}` : "");
-    const promptFor = (block: UIMessage[]) => contextSummaryPrompt({ messages: block, location: { threadId: this.#options.threadId, project: this.#options.project ?? "current-workspace" } }) + task;
+    const promptFor = (block: UIMessage[]) => contextSummaryPrompt({ ...(persisted ? { previousSummary: persisted.summary } : {}), messages: block, location: { threadId: this.#options.threadId, project: this.#options.project ?? "current-workspace" } }) + task;
     const inputLimit = Math.min(contextBudgetThresholds(this.#options.budget).availableInputTokens,
       this.#options.budget.contextWindowTokens - this.#options.budget.summaryMaxOutputTokens - this.#options.budget.safetyMarginTokens);
     let block = original;
@@ -523,7 +537,7 @@ export class ContextCompactor {
       { cause: { finishReason: result.finishReason, schemaPaths: contextSummaryFailurePaths(result.text) } });
     const json = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(result.text)?.[1] ?? result.text;
     const raw = JSON.parse(json.slice(json.indexOf("{"), json.lastIndexOf("}") + 1)) as { farIndex?: unknown };
-    const reconciled = reconcilePublishedSummary(parsed, original, persisted ? { ...persisted.summary, files: [] } : undefined);
+    const reconciled = reconcilePublishedSummary(parsed, original, persisted?.summary);
     const summary = reduceSummarySection(reconciled, limits.section);
     let farIndex = typeof raw.farIndex === "string" ? raw.farIndex : undefined;
     if (archive && farIndex) {

@@ -40,10 +40,10 @@ export function createWorkTaskFinishCheck(env: VerificationEnvironment & { workT
         !input.definition.tools.some(tool => ["write_file", "edit_file"].includes(tool))))) return { kind: "stop", reason: "needs_information" };
     if (input.corrections >= WORK_TASK_MAX_CORRECTIONS || input.remainingSteps <= 0) return { kind: "stop", reason: "budget_exhausted" };
     return { kind: "continue", feedback: [
-      "Do not end this WorkTask yet: the following required program checks are not satisfied. Correct only these missing steps within the original goal and constraints, then finish again.",
-      "Read current files before editing. New tool calls follow the current host authorization policy. Never replay unknown effects or repeat a denied call; do not self-accept human quality.",
+      "Do not end this task yet: the following required program checks are not satisfied. Correct only these missing steps within the original goal and constraints, then finish again.",
+      "Read current files before editing. New tool calls follow the current host authorization policy. Never replay unknown effects or repeat a denied call; do not self-accept human quality. Keep user-facing replies in plain natural language without internal check IDs, UUIDs, or revisions.",
       ...(testBatch ? [`After edits, execute this exact Shell batch once for all required tests: ${JSON.stringify(testBatch)}. Later Shell/file/computer actions invalidate it.`] : []),
-      ...missing.map(({ criterion, result }) => JSON.stringify({ id: criterion.id, verification: criterion.verification, status: result.status, note: result.note })),
+      ...missing.map(({ criterion, result }) => JSON.stringify({ description: criterion.description, verification: criterion.verification, status: result.status, note: result.note })),
     ].join("\n").slice(0, 8192) };
   };
 }
