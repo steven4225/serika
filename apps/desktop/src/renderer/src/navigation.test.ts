@@ -121,16 +121,16 @@ it("top-level entries start fresh, and repeated or ancestor opens never grow or 
     [settingsPage("home")],
   );
   assert.deepEqual(
-    pagesAfterOpen({ stack: [page("reminders")], current: page("arrangements"), next: { tab: "reminders", route: "about" }, fresh: false }),
+    pagesAfterOpen({ stack: [page("reminders")], current: page("arrangements"), next: { tab: "reminders", route: "general" }, fresh: false }),
     [],
   );
 
   assert.deepEqual(
-    pagesAfterOpen({ stack: [], current: settingsPage("home"), next: settingsPage("about"), fresh: false }),
+    pagesAfterOpen({ stack: [], current: settingsPage("home"), next: settingsPage("general"), fresh: false }),
     [settingsPage("home")],
   );
   assert.deepEqual(
-    pagesAfterOpen({ stack: [], current: { tab: "memory", route: "home" }, next: { tab: "memory", route: "about" }, fresh: false }),
+    pagesAfterOpen({ stack: [], current: { tab: "memory", route: "home" }, next: { tab: "memory", route: "general" }, fresh: false }),
     [],
   );
 });

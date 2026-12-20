@@ -6,10 +6,10 @@ import { MemoryPanel, MemorySetup } from "../formal-memories.js";
 import type { homeView as toHomeView } from "../home-view.js";
 import { Icon } from "../icons.js";
 import {
-  AutonomySetting, CapabilitiesPanel, ComputerConnectionSetting, ContextPanel, DirectorySettings,
-  HerdrTargetSetting, McpStatusPanel, modulesForSettingsRoute, NavigationRow, ProjectSelection,
-  RowGroup, SettingsAbout, SettingsFrame, SettingsGeneral, SettingsHome, SettingsNotifications,
-  SettingsShortcuts, TelegramPanel, type SettingsRoute,
+  AutonomySetting, BackupPanel, BuildIdentityPanel, CapabilitiesPanel, ComputerConnectionSetting, ContextPanel,
+  DirectorySettings, HerdrTargetSetting, McpStatusPanel, modulesForSettingsRoute, NavigationRow, ProjectSelection,
+  RowGroup, SettingsFrame, SettingsGeneral, SettingsHome, SettingsNotifications,
+  TelegramPanel, type SettingsRoute,
 } from "../personal/settings.js";
 import { TasksHome, ThreadsPanel, type TaskComposerHandoff } from "../personal/tasks-page.js";
 import { backLabel, dashboardTabForDetail, type DetailTab, type PersonalPage } from "../navigation.js";
@@ -186,14 +186,15 @@ export function DashboardPane(p: DashboardPaneProps) {
                 <Identity info={info} />
                 <dl className="session-facts"><dt>配置</dt><dd>{info.configPath ?? "未指定"}</dd><dt>工作区</dt><dd>{info.workspaceRoot ?? "未配置"}</dd><dt>对话记录</dt><dd>{info.directory}</dd></dl>
               </section>
-              <details className="card"><summary>已保存的项目进度</summary><button className="ghost" disabled={busy} onClick={() => void window.runloom.home().then((res) => {
+              <details className="card"><summary>已保存的项目进度</summary><button className="btn-secondary" disabled={busy} onClick={() => void window.runloom.home().then((res) => {
                 if (!res.ok) setError(commandError(res));
               }).catch(() => setError("概览读取失败"))}>刷新</button><HomeBody view={p.homeView} /></details>
+              <h2 className="settings-section">版本与备份</h2>
+              <BuildIdentityPanel info={info.build} />
+              <BackupPanel busy={busy} />
             </> : null}
             {settingsRoute === "general" ? <SettingsGeneral info={info} appearance={p.appearance} busy={busy} onAppearance={p.onAppearance} /> : null}
             {settingsRoute === "notifications" ? <SettingsNotifications enabled={info?.modules?.some((m) => m.id === "task" && m.enabled) === true} busy={busy} /> : null}
-            {settingsRoute === "shortcuts" ? <SettingsShortcuts /> : null}
-            {settingsRoute === "about" && info ? <SettingsAbout info={info} busy={busy} /> : null}
             {settingsRoute === "context" && info ? <ContextPanel controllerIdle={!busy} refreshToken={p.contextRefresh} initialError={p.initialSettings === "context" ? p.initialSettingsError : null} /> : null}
           </SettingsFrame>
         </div>

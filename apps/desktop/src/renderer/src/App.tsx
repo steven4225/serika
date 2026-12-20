@@ -607,7 +607,7 @@ function AssistantPage({
             }}>
               {rows.length === 0 && !live.streaming && !workTasks.task ? <div className="conversation-empty"><SerikaPersona size={72} /><h1>你想完成什么？</h1></div> : null}
               <div className="conversation-thread">
-                {historyBefore ? <button className="secondary" disabled={historyLoading} onClick={() => void loadOlderHistory()}>{historyLoading ? "正在读取…" : "查看更早的对话"}</button> : null}
+                {historyBefore ? <button className="btn-secondary" disabled={historyLoading} onClick={() => void loadOlderHistory()}>{historyLoading ? "正在读取…" : "查看更早的对话"}</button> : null}
                 <PersonalConversation
                   rows={rows} onRestoreSteer={restoreSteer} workspaceRoot={info?.workspaceRoot ?? undefined}
                   running={activePrimary} streaming={live.streaming} waitingForApproval={approval !== null || herdrSelection !== null}

@@ -41,7 +41,53 @@ export function settingsRouteForInitial(initial: false | "modules" | "context" |
 
 const rowsFor = <R extends SettingsRoute>(routes: readonly R[]) => routes.map((route) => ({ route, ...settingsCopy(route) }));
 export const SETTINGS_CONNECTION_ROWS = rowsFor(["connectors", "files", "devices", "shell", "skills", "channels"] as const);
-export const SETTINGS_OTHER_ROWS = rowsFor(["general", "memory", "notifications", "shortcuts", "advanced", "about"] as const);
+export const SETTINGS_OTHER_ROWS = rowsFor(["general", "memory", "notifications", "advanced"] as const);
+
+const moduleEnabled = (info: AppInfo, id: string): boolean | null => {
+  if (!Array.isArray(info.modules)) return null;
+  const found = info.modules.find((item) => Boolean(item) && item.id === id);
+  return typeof found?.enabled === "boolean" ? found.enabled : null;
+};
+
+function mcpSummary(mcp: CapabilityStatus["mcp"] | undefined): string {
+  if (!mcp) return "MCP 未就绪";
+  if (mcp.state === "unsupported_dynamic_registration") return "MCP 未配置";
+  if (!Array.isArray(mcp.servers)) return "MCP 未就绪";
+  if (mcp.servers.length === 0) return "MCP 未配置";
+  const enabledServers = mcp.servers.filter((server) => Boolean(server) && server.enabled === true && server.state !== "disabled");
+  if (enabledServers.length === 0) return "MCP 全部未启用";
+  const failed = enabledServers.filter((server) => server.state === "failed").length;
+  return failed > 0
+    ? `MCP 已启用 ${enabledServers.length}/${mcp.servers.length}（${failed} 个启动失败）`
+    : `MCP 已启用 ${enabledServers.length}/${mcp.servers.length}`;
+}
+
+/** Lets the home row answer "is anything configured?" from AppInfo, so the user does not open a page just to learn it is empty. */
+export function settingsRowStatus(
+  route: SettingsRoute,
+  info: AppInfo | null | undefined,
+  mcp: CapabilityStatus["mcp"] | undefined = info?.capabilities?.mcp,
+): string | null {
+  if (!info || (route !== "connectors" && route !== "devices")) return null;
+  if (info.runtimeRecovery) return "连接未恢复，当前状态未确认";
+  if (route === "connectors") {
+    const todoist = moduleEnabled(info, "todoist");
+    const todoistLabel = todoist === null ? "Todoist 未确认" : todoist ? "Todoist 已开启" : "Todoist 未开启";
+    return `${todoistLabel} · ${mcpSummary(mcp)}`;
+  }
+  if (!info.computer || typeof info.computer.enabled !== "boolean") return "状态未确认";
+  if (!info.computer.enabled) return "未启用";
+  const bundleCount = Array.isArray(info.computer.allowedBundleIds)
+    ? info.computer.allowedBundleIds.filter((id) => typeof id === "string" && id.trim().length > 0).length
+    : 0;
+  const apps = bundleCount > 0 ? `允许控制 ${bundleCount} 个应用` : "未配置允许应用";
+  return moduleEnabled(info, "computer") === false ? `连接已设置 · ${apps} · 能力已关闭` : `已启用 · ${apps}`;
+}
+
+export const settingsConnectionRows = (
+  info: AppInfo | null | undefined,
+  mcp: CapabilityStatus["mcp"] | undefined = info?.capabilities?.mcp,
+) => SETTINGS_CONNECTION_ROWS.map((row) => ({ ...row, description: settingsRowStatus(row.route, info, mcp) ?? row.description }));
 
 export function RowGroup({ children, label }: { children: ReactNode; label?: string }) {
   return <div className="settings-group" {...(label ? { role: "group", "aria-label": label } : {})}>{children}</div>;
@@ -75,10 +121,10 @@ export function SettingsFrame({ route, back, children }: { route: SettingsRoute;
   </div>;
 }
 
-export function SettingsHome({ onOpen }: { info?: AppInfo | null; busy?: boolean; onOpen: (route: SettingsRoute) => void }) {
+export function SettingsHome({ info, onOpen }: { info?: AppInfo | null; busy?: boolean; onOpen: (route: SettingsRoute) => void }) {
   return <>
     <h2 className="settings-section">能力与连接</h2>
-    <NavigationRows rows={SETTINGS_CONNECTION_ROWS} onOpen={onOpen} />
+    <NavigationRows rows={settingsConnectionRows(info)} onOpen={onOpen} />
     <h2 className="settings-section">其他</h2>
     <NavigationRows rows={SETTINGS_OTHER_ROWS} onOpen={onOpen} />
   </>;
@@ -190,6 +236,8 @@ export function ModelPresetSetting({ info, busy }: { info: AppInfo; busy: boolea
   </>;
 }
 
+const SHORTCUTS = [["搜索", "⌘K 或 Ctrl+K"], ["发送", "Enter"], ["换行", "Shift + Enter"], ["显示或隐藏窗口", "⌥Space"], ["返回上一级", "Esc"], ["收起侧栏", "未配置快捷键"]] as const;
+
 export function SettingsGeneral({ info = null, appearance, busy, onAppearance }: { info?: AppInfo | null; appearance: "dark" | "light"; busy: boolean; onAppearance: () => void }) {
   return <section className="settings-detail" aria-label="通用">
     <RowGroup>
@@ -199,6 +247,8 @@ export function SettingsGeneral({ info = null, appearance, busy, onAppearance }:
       </div>
     </RowGroup>
     {info ? <ModelPresetSetting info={info} busy={busy} /> : null}
+    <h2 className="settings-section">快捷键</h2>
+    <ul className="settings-shortcuts" aria-label="快捷键">{SHORTCUTS.map(([name, binding]) => <li key={name}><strong>{name}</strong><span>{binding}</span></li>)}</ul>
   </section>;
 }
 
@@ -738,12 +788,6 @@ export function SettingsNotifications({ enabled, busy }: { enabled: boolean; bus
   </section>;
 }
 
-const SHORTCUTS = [["搜索", "⌘K 或 Ctrl+K"], ["发送", "Enter"], ["换行", "Shift + Enter"], ["显示或隐藏窗口", "⌥Space"], ["返回上一级", "Esc"], ["收起侧栏", "未配置快捷键"]] as const;
-
-export function SettingsShortcuts() {
-  return <ul className="settings-shortcuts" aria-label="快捷键">{SHORTCUTS.map(([name, binding]) => <li key={name}><strong>{name}</strong><span>{binding}</span></li>)}</ul>;
-}
-
 declare const __SERIKA_BUILD__: DesktopBuildManifest | undefined;
 const rendererBuild = typeof __SERIKA_BUILD__ === "undefined" ? null : __SERIKA_BUILD__ ?? null;
 const formatRevision = (value: SourceRevision): string => value.revision ? `${value.revision.slice(0, 12)}${value.dirty ? "（含未提交修改）" : ""}` : "未记录";
@@ -901,13 +945,6 @@ export function BackupPanel({ busy }: { busy: boolean }) {
     {working ? <p role="status">正在处理，请勿退出…</p> : null}
     {message ? <p role="status">{message}</p> : null}
     {error ? <p className="error" role="alert">{error}</p> : null}
-  </section>;
-}
-
-export function SettingsAbout({ info, busy }: { info: AppInfo; busy: boolean }) {
-  return <section className="settings-detail" aria-label="关于">
-    <BuildIdentityPanel info={info.build} />
-    <BackupPanel busy={busy} />
   </section>;
 }
 
@@ -1078,9 +1115,9 @@ export function HerdrSelectionCard({ selection, onError }: { selection: PendingH
         <dt>终端</dt><dd>{candidate.target.terminalId}</dd>
         <dt>目录</dt><dd>{candidate.target.authorizedDirectory}</dd>
       </dl></details>
-      <button type="button" className="allow" data-candidate-id={candidate.candidateId} disabled={deciding} onClick={() => void choose(candidate.candidateId)}>{deciding ? "正在提交选择…" : "本轮使用"}</button>
+      <button type="button" className="btn-primary" data-candidate-id={candidate.candidateId} disabled={deciding} onClick={() => void choose(candidate.candidateId)}>{deciding ? "正在提交选择…" : "本轮使用"}</button>
     </div>)}</div>
-    <div className="actions"><button type="button" className="deny" disabled={deciding} onClick={() => void choose(null)}>取消选择</button></div>
+    <div className="actions"><button type="button" className="btn-secondary" disabled={deciding} onClick={() => void choose(null)}>取消选择</button></div>
   </section>;
 }
 

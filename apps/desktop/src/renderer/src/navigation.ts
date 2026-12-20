@@ -27,7 +27,7 @@ export function completionLabel(result: Pick<RunResult, "status" | "completion">
 
 export const SETTINGS_ROUTES = [
   "home", "connectors", "devices", "shell", "skills", "channels", "memory",
-  "advanced", "files", "general", "notifications", "shortcuts", "about", "context",
+  "advanced", "files", "general", "notifications", "context",
 ] as const;
 
 export type SettingsRoute = (typeof SETTINGS_ROUTES)[number];
@@ -40,12 +40,10 @@ const ROUTE_COPY: Record<SettingsRoute, { title: string; description: string }> 
   skills: { title: "技能", description: "使用已加载的文本技能、命令配方和已审核的经验。" },
   channels: { title: "Telegram", description: "连接手机私聊，接收回复、确认操作和提醒结果。" },
   memory: { title: "记忆设置", description: "设置日常聊天中的自动记忆。" },
-  advanced: { title: "高级", description: "数据位置、上下文、内置功能与执行诊断。" },
+  advanced: { title: "高级", description: "数据位置、上下文、执行诊断、版本与备份。" },
   files: { title: "文件与网页", description: "访问工作区文件、公开网页、搜索和 RSS 来源。" },
-  general: { title: "通用", description: "切换浅色或深色外观与主对话模型预设。" },
+  general: { title: "通用", description: "外观、主对话模型预设与快捷键。" },
   notifications: { title: "通知与后台", description: "检查系统通知、后台提醒和常驻助手的运行状态。" },
-  shortcuts: { title: "快捷键", description: "搜索、发送和显示窗口。" },
-  about: { title: "关于", description: "查看实际加载版本，导出或恢复本机数据。" },
   context: { title: "上下文与压缩", description: "长对话由系统自动管理，通常不需要你操作。" },
 };
 

@@ -865,6 +865,6 @@ function BriefActions({ actions, direction = false, disabled, onContinue }: {
 }) {
   if (actions.length === 0) return null;
   return <div className={direction ? "today-directions" : "today-actions"} role={direction ? "group" : undefined} aria-label={direction ? "选择方向" : undefined}>
-    {actions.map((action) => <button type="button" key={action.label} className={action.tone === "direction" ? "today-direction-chip" : action.tone === "primary" ? "today-chat-button" : "today-secondary-button"} disabled={disabled} onClick={() => onContinue(action.target)}>{action.label}</button>)}
+    {actions.map((action) => <button type="button" key={action.label} className={action.tone === "direction" ? "today-direction-chip" : action.tone === "primary" ? "btn-primary" : "btn-secondary"} disabled={disabled} onClick={() => onContinue(action.target)}>{action.label}</button>)}
   </div>;
 }

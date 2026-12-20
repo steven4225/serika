@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { AutomationOverview, TaskListV3 } from "@serika/assistant";
+import type { AutomationOverview, CapabilityStatus, TaskListV3 } from "@serika/assistant";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { AppInfo, ThreadSummary } from "../../../shared/ui-contract.js";
@@ -13,6 +13,7 @@ import {
   readBriefContinue,
   writeBriefContinue,
 } from "../app/runtime-store.js";
+import { EMPTY_HOME_VIEW } from "../home-view.js";
 import {
   clipboardImageFiles,
   mergeChatAttachments,
@@ -22,14 +23,19 @@ import {
 } from "../personal/conversation.js";
 import { presentReminderConfirmation, presentReminderReply } from "../reminder-copy.js";
 import {
+  SETTINGS_CONNECTION_ROWS,
+  SETTINGS_OTHER_ROWS,
   SETTINGS_ROUTES,
   SettingsFrame,
+  SettingsGeneral,
   SettingsHome,
   modulesForSettingsRoute,
+  settingsConnectionRows,
   settingsCopy,
   settingsRefreshNeedsRemount,
   settingsRouteForInitial,
   settingsRouteForModule,
+  settingsRowStatus,
 } from "./settings.js";
 import {
   SCHEDULE_TEMPLATES,
@@ -201,9 +207,13 @@ describe("personal Today brief, settings routes, spotlight search, header contro
 
     const settingsHtml = renderToStaticMarkup(createElement(SettingsFrame, { route: "home", back: { label: backLabel([]), onBack: noop } }, createElement(SettingsHome, { info, busy: false, onOpen: noop })));
     assert.match(settingsHtml, /aria-label="回到手札"/);
-    for (const label of ["连接应用", "文件与网页", "电脑控制", "技能", "Telegram", "通用", "记忆设置", "通知与后台", "高级", "快捷键", "关于"]) {
-      assert.match(settingsHtml, new RegExp(label));
+    for (const label of ["连接应用", "文件与网页", "电脑控制", "命令与终端", "技能", "Telegram", "通用", "记忆设置", "通知与后台", "高级"]) {
+      assert.match(settingsHtml, new RegExp(`<strong>${label}</strong>`));
     }
+    assert.doesNotMatch(settingsHtml, /<strong>(?:快捷键|关于)<\/strong>/);
+    assert.equal(SETTINGS_CONNECTION_ROWS.length, 6);
+    assert.equal(SETTINGS_OTHER_ROWS.length, 4);
+    assert.equal(settingsHtml.match(/class="settings-row"/g)?.length, 10);
     const connectorStack = pagesAfterOpen({ stack: [], current: { tab: "settings", route: "home" }, next: { tab: "settings", route: "connectors" }, fresh: false });
     assert.equal(backLabel([]), "回到手札");
     assert.equal(backLabel(connectorStack), "返回设置");
@@ -309,5 +319,236 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     assert.equal(mergeChatAttachments([sampleAtt, sampleAtt, sampleAtt], [sampleAtt, sampleAtt]).ok, false);
     const clip = clipboardImageFiles({ items: [{ kind: "file", type: "image/png", getAsFile: () => new File([pngBytes], "image", { type: "image/png" }) }] } as unknown as DataTransfer, () => Date.UTC(2026, 11, 2, 8, 30, 0));
     assert.equal(clip[0]?.name, "pasted-2026-12-02T08-30-00-1.png");
+  });
+
+  it("consolidates shortcuts into General, version/backup into Advanced, and derives truthful inline connection status across normal and adversarial inputs", () => {
+    assert.deepEqual(
+      SETTINGS_CONNECTION_ROWS.map((r) => r.route),
+      ["connectors", "files", "devices", "shell", "skills", "channels"],
+    );
+    assert.deepEqual(
+      SETTINGS_OTHER_ROWS.map((r) => r.route),
+      ["general", "memory", "notifications", "advanced"],
+    );
+    assert.equal((SETTINGS_ROUTES as readonly string[]).includes("shortcuts"), false);
+    assert.equal((SETTINGS_ROUTES as readonly string[]).includes("about"), false);
+    assert.equal(settingsCopy("general").description, "外观、主对话模型预设与快捷键。");
+    assert.equal(settingsCopy("advanced").description, "数据位置、上下文、执行诊断、版本与备份。");
+
+    const generalHtml = renderToStaticMarkup(
+      createElement(SettingsGeneral, { info: null, appearance: "light", busy: false, onAppearance: noop }),
+    );
+    assert.match(generalHtml, /<h2 class="settings-section">快捷键<\/h2>[\s\S]*aria-label="快捷键"/);
+    for (const item of ["⌘K 或 Ctrl+K", "Shift + Enter", "⌥Space", "返回上一级", "未配置快捷键"]) {
+      assert.equal(generalHtml.includes(item), true);
+    }
+
+    const baseInfo: AppInfo = {
+      threadId: "thread_settings_check",
+      directory: "/transcripts",
+      temporaryThread: false,
+      temporaryDirectory: false,
+      workspaceRoot: "/workspace",
+      projectDirectory: "/workspace",
+      authorizedDirectories: [{ path: "/workspace", access: "readwrite" }],
+      modelAlias: "mock",
+      tuiMode: true,
+      commands: ["skills"],
+      hasResume: false,
+      totalTimeoutMs: 120_000,
+      shellTimeoutMs: 30_000,
+      memory: { enabled: true, autoConsolidate: false },
+      workTasks: true,
+      computer: { enabled: false, allowedBundleIds: [] },
+      modules: [
+        { id: "todoist", enabled: false },
+        { id: "computer", enabled: false },
+      ],
+    };
+    const offFeeds: TodayBriefFeeds = {
+      reminders: [], remindersState: "ready", inbox: [], inboxState: "ready",
+      worker: { ok: true, registered: false, running: false, rssEnabled: false }, workerState: "ready",
+    };
+    const advancedHtml = renderToStaticMarkup(createElement(DashboardPane, {
+      info: baseInfo, busy: false, sending: false, switchingThread: false, detailsOpen: true, detailTab: "settings",
+      settingsRoute: "advanced", pageStack: [{ tab: "settings", route: "home" }], initialSettings: false, initialSettingsError: null, searchOpen: false,
+      appearance: "light", onAppearance: noop, output: "", showOutput: false, setShowOutput: noop,
+      memoryRefresh: 0, contextRefresh: 0, automationRefresh: 0,
+      records: { status: "idle" }, recordDetail: { status: "idle" }, traceFocusTool: null,
+      homeView: EMPTY_HOME_VIEW, briefFeeds: offFeeds,
+      workTasks: { tasks: [], task: null, loading: false, error: null, acting: false, select: noop } as never,
+      taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, taskResultFocus: null,
+      threadDrafts: new Map(), pageTitle: "高级", pageDescription: "数据位置、上下文、执行诊断、版本与备份。",
+      inspectorKey: "settings:advanced", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
+      runtime: { openRecord: async () => {}, closeRecord: noop, reloadOpenRecords: async () => {}, refreshThreads: noop, refreshAutomation: noop } as never,
+      setDetailsOpen: noop, setMobileDashboard: noop, setSearchOpen: noop, setError: noop,
+      setInput: noop, inputRef: { current: null }, openDetails: noop, openSettings: noop, goBack: noop,
+      openTask: noop, composeTask: noop, applyTaskHandoff: noop, continueBrief: noop,
+      selectConversation: async () => {}, newConversation: async () => {},
+    }));
+    assert.match(advancedHtml, /数据位置、上下文、执行诊断、版本与备份。/);
+    assert.match(advancedHtml, /<h2 class="settings-section">版本与备份<\/h2>[\s\S]*aria-label="当前版本"[\s\S]*aria-label="数据备份与恢复"/);
+
+    // Null/loading and non-connection routes
+    assert.equal(settingsRowStatus("connectors", null), null);
+    assert.equal(settingsRowStatus("devices", undefined), null);
+    assert.equal(settingsRowStatus("files", baseInfo), null);
+    assert.equal(settingsRowStatus("general", baseInfo), null);
+    assert.deepEqual(
+      settingsConnectionRows(null).map((r) => [r.route, r.description]),
+      SETTINGS_CONNECTION_ROWS.map((r) => [r.route, r.description]),
+    );
+
+    // Unrecovered runtime must never claim stale config is currently active or disabled
+    const recoveringInfo: AppInfo = {
+      ...baseInfo,
+      runtimeRecovery: { state: "failed", message: "宿主连接断开" },
+      computer: { enabled: true, allowedBundleIds: ["com.apple.TextEdit"] },
+      modules: [{ id: "todoist", enabled: true }, { id: "computer", enabled: true }],
+    };
+    assert.equal(settingsRowStatus("connectors", recoveringInfo), "连接未恢复，当前状态未确认");
+    assert.equal(settingsRowStatus("devices", recoveringInfo), "连接未恢复，当前状态未确认");
+
+    // Normal connectors combinations (Todoist x MCP) without fabricating external service health or leaking raw errors
+    const withMcp = (todoistEnabled: boolean | null, mcp?: CapabilityStatus["mcp"]): AppInfo => ({
+      ...baseInfo,
+      ...(todoistEnabled === null ? { modules: undefined } : { modules: [{ id: "todoist", enabled: todoistEnabled }] }),
+      ...(mcp ? { capabilities: { mcp } as CapabilityStatus } : {}),
+    });
+    assert.equal(
+      settingsRowStatus("connectors", withMcp(false, { state: "unsupported_dynamic_registration", note: "static" })),
+      "Todoist 未开启 · MCP 未配置",
+    );
+    assert.equal(
+      settingsRowStatus("connectors", withMcp(true, { state: "disabled", note: "stdio", servers: [] })),
+      "Todoist 已开启 · MCP 未配置",
+    );
+    assert.equal(
+      settingsRowStatus("connectors", withMcp(false, {
+        state: "disabled",
+        note: "stdio",
+        servers: [
+          { id: "docs", enabled: false, configuredAllowlist: null, registeredTools: [], state: "disabled" },
+          { id: "off-fail", enabled: false, configuredAllowlist: null, registeredTools: [], state: "failed", error: "TOKEN=LEAK_0" },
+        ],
+      })),
+      "Todoist 未开启 · MCP 全部未启用",
+    );
+    const healthyConfigStatus = settingsRowStatus("connectors", withMcp(true, {
+      state: "static_allowlist",
+      note: "stdio",
+      servers: [
+        { id: "docs", enabled: true, configuredAllowlist: ["search"], registeredTools: ["mcp_docs__search"], state: "registered" },
+        { id: "notes", enabled: false, configuredAllowlist: null, registeredTools: [], state: "disabled" },
+      ],
+    }));
+    assert.equal(healthyConfigStatus, "Todoist 已开启 · MCP 已启用 1/2");
+    assert.doesNotMatch(healthyConfigStatus ?? "", /健康|正常运行|已连接/);
+
+    const failedMcpStatus = settingsRowStatus("connectors", withMcp(true, {
+      state: "static_allowlist",
+      note: "stdio",
+      servers: [
+        { id: "docs", enabled: true, configuredAllowlist: ["search"], registeredTools: ["mcp_docs__search"], state: "registered" },
+        { id: "broken", enabled: true, configuredAllowlist: ["sync"], registeredTools: [], state: "failed", error: 'RPC error: {"apiKey":"SECRET_MCP_99"}' },
+        { id: "off", enabled: false, configuredAllowlist: null, registeredTools: [], state: "failed", error: "SHOULD_NOT_COUNT" },
+      ],
+    }));
+    assert.equal(failedMcpStatus, "Todoist 已开启 · MCP 已启用 2/3（1 个启动失败）");
+    assert.doesNotMatch(failedMcpStatus ?? "", /SECRET_MCP_99|RPC error/);
+
+    // Adversarial/boundary connectors inputs: unread/missing/malformed modules & MCP must NOT pretend "未开启" / "已关闭" / "未配置"
+    assert.equal(settingsRowStatus("connectors", withMcp(null, undefined)), "Todoist 未确认 · MCP 未就绪");
+    assert.equal(
+      settingsRowStatus("connectors", {
+        ...baseInfo,
+        modules: [null as never, { id: "todoist", enabled: "yes" as unknown as boolean }],
+      }, { state: "static_allowlist", servers: null } as unknown as CapabilityStatus["mcp"]),
+      "Todoist 未确认 · MCP 未就绪",
+    );
+    assert.equal(
+      settingsRowStatus("connectors", {
+        ...baseInfo,
+        modules: "corrupt" as unknown as AppInfo["modules"],
+      }, {
+        state: "static_allowlist",
+        note: "stdio",
+        servers: [
+          null as never,
+          { id: "inconsistent", enabled: true, configuredAllowlist: null, registeredTools: [], state: "disabled" },
+        ],
+      }),
+      "Todoist 未确认 · MCP 全部未启用",
+    );
+
+    // Normal and adversarial/boundary devices (Computer Use) inputs
+    assert.equal(settingsRowStatus("devices", baseInfo), "未启用");
+    assert.equal(
+      settingsRowStatus("devices", { ...baseInfo, computer: { enabled: false, allowedBundleIds: ["com.apple.Finder"] }, modules: [{ id: "computer", enabled: true }] }),
+      "未启用",
+    );
+    assert.equal(
+      settingsRowStatus("devices", {
+        ...baseInfo,
+        computer: { enabled: true, allowedBundleIds: ["com.apple.TextEdit", "   ", "com.apple.Notes"] },
+        modules: [{ id: "computer", enabled: true }],
+      }),
+      "已启用 · 允许控制 2 个应用",
+    );
+    assert.equal(
+      settingsRowStatus("devices", {
+        ...baseInfo,
+        computer: { enabled: true, allowedBundleIds: [] },
+        modules: [{ id: "computer", enabled: true }],
+      }),
+      "已启用 · 未配置允许应用",
+    );
+    assert.equal(
+      settingsRowStatus("devices", {
+        ...baseInfo,
+        computer: { enabled: true, allowedBundleIds: ["", "  ", 42 as unknown as string] },
+        modules: undefined,
+      }),
+      "已启用 · 未配置允许应用",
+    );
+    assert.equal(
+      settingsRowStatus("devices", {
+        ...baseInfo,
+        computer: { enabled: true, allowedBundleIds: null as unknown as string[] },
+        modules: [{ id: "computer", enabled: false }],
+      }),
+      "连接已设置 · 未配置允许应用 · 能力已关闭",
+    );
+    assert.equal(
+      settingsRowStatus("devices", {
+        ...baseInfo,
+        computer: { enabled: true, allowedBundleIds: ["com.apple.TextEdit"] },
+        modules: [{ id: "computer", enabled: false }],
+      }),
+      "连接已设置 · 允许控制 1 个应用 · 能力已关闭",
+    );
+    assert.equal(
+      settingsRowStatus("devices", { ...baseInfo, computer: undefined as unknown as AppInfo["computer"] }),
+      "状态未确认",
+    );
+    assert.equal(
+      settingsRowStatus("devices", { ...baseInfo, computer: { enabled: "true" as unknown as boolean, allowedBundleIds: ["a.b"] } }),
+      "状态未确认",
+    );
+
+    // SettingsHome renders inline status and keeps all 10 rows clickable
+    const homeInfo: AppInfo = {
+      ...withMcp(true, {
+        state: "static_allowlist",
+        note: "stdio",
+        servers: [{ id: "docs", enabled: true, configuredAllowlist: ["search"], registeredTools: ["mcp_docs__search"], state: "registered" }],
+      }),
+      computer: { enabled: true, allowedBundleIds: ["com.apple.TextEdit", "com.apple.Notes"] },
+      modules: [{ id: "todoist", enabled: true }, { id: "computer", enabled: true }],
+    };
+    const homeHtml = renderToStaticMarkup(createElement(SettingsHome, { info: homeInfo, busy: false, onOpen: noop }));
+    assert.match(homeHtml, /<strong>连接应用<\/strong><small>Todoist 已开启 · MCP 已启用 1\/1<\/small>/);
+    assert.match(homeHtml, /<strong>电脑控制<\/strong><small>已启用 · 允许控制 2 个应用<\/small>/);
+    assert.doesNotMatch(homeHtml, /disabled=""/);
   });
 });

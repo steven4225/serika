@@ -59,6 +59,11 @@ export class ConversationDraftStore {
     while (queues.has(this.path)) await queues.get(this.path);
   }
 
+  async hasSavedContent(scope: ConversationDraftScope): Promise<boolean> {
+    const normalized = normalizeScope(scope);
+    return this.#serialized(async () => Object.hasOwn((await this.#read()).conversations, scopeKey(normalized)));
+  }
+
   async load(scope: ConversationDraftScope): Promise<ConversationDraftState> {
     const normalized = normalizeScope(scope);
     return this.#serialized(async () => {

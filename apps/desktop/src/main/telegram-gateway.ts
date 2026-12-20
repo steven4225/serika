@@ -844,6 +844,22 @@ export class TelegramGateway {
     this.#threadSelection = undefined;
   }
 
+  notifyThreadSwitchFailed(runId: string) {
+    this.#queue(async () => {
+      const snap = this.store.snapshot();
+      if (!snap.enabled || !snap.owner) return;
+      const source = snap.inputs.find((item) => item.runId === runId && !item.steerId);
+      if (!source) return;
+      await this.refreshThreadTitles();
+      const title = humanFacingTitle(this.#threadTitles.get(this.#activeThreadId()), "当前对话");
+      await this.#reply(
+        `switch_failed:${source.key}`,
+        snap.owner.chatId,
+        `对话切换未完成，当前所在对话：《${title}》。如需切换可发送 /threads 或 /new。`,
+      );
+    });
+  }
+
   async refreshThreadTitles() {
     try {
       const threads = await this.host.channelListThreads();

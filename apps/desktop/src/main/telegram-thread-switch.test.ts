@@ -8,6 +8,7 @@ import { simulateReadableStream } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import type { MainToRenderer } from "../shared/ui-contract.js";
 import { recentThreads, threadTitle } from "../shared/thread-list.js";
+import { ConversationDraftStore } from "./conversation-draft-store.js";
 import { DesktopRuntime } from "./desktop-runtime.js";
 import { TelegramApiError, TelegramGateway, type TelegramApi, type TelegramUpdate } from "./telegram-gateway.js";
 import { TelegramStore, type TelegramData } from "./telegram-store.js";
@@ -462,4 +463,46 @@ it("rejects forged, expired, cross-message, corrupt-target, out-of-range and bus
     assert.equal(failedStatus.connection, "failed");
     assert.match(failedStatus.lastError ?? "", /无法读取/);
   } finally { await f.cleanup(); }
+});
+
+it("TG /new preserves unsent Mac desktop drafts on an empty conversation and refuses to reuse unverified corrupt draft files", async () => {
+  const f = await fixture(async (_n, prompt) => response(undefined, prompt?.includes("手机端一步新建提问") ? "新对话回复" : "旧对话回复"));
+  try {
+    await f.bind();
+    await f.gateway.receive(update(2, "第一条旧对话消息"));
+    await until(() => f.store.snapshot().deliveries.find(x => x.key === "result:42:2")?.state === "submitted");
+    const threadA = f.host.info().threadId;
+
+    await f.gateway.receive(update(3, "/new"));
+    const threadEmptyWithDraft = f.host.info().threadId;
+    assert.notEqual(threadEmptyWithDraft, threadA);
+
+    const drafts = new ConversationDraftStore(join(f.root, "profile", "desktop"));
+    const scopeWithDraft = {
+      workspaceRoot: f.host.info().workspaceRoot,
+      directory: f.host.info().directory,
+      threadId: threadEmptyWithDraft,
+    };
+    await drafts.saveDraft(scopeWithDraft, { text: "Mac 上敲了一半还没发的周报草稿", excludeFromMemory: false });
+    assert.equal(await drafts.hasSavedContent(scopeWithDraft), true);
+
+    await f.gateway.receive(update(4, "/new 手机端一步新建提问"));
+    await until(() => f.store.snapshot().deliveries.find(x => x.key === "result:42:4")?.state === "submitted");
+    const threadFromTg = f.host.info().threadId;
+    assert.notEqual(threadFromTg, threadEmptyWithDraft, "must allocate a fresh Thread rather than hijacking the Mac draft Thread");
+    assert.equal((await drafts.load(scopeWithDraft)).draft.text, "Mac 上敲了一半还没发的周报草稿");
+    assert.equal((await f.host.listThreads()).find(x => x.threadId === threadEmptyWithDraft)?.messageCount, 0);
+
+    await f.gateway.receive(update(5, "/new"));
+    const threadBeforeCorrupt = f.host.info().threadId;
+    assert.notEqual(threadBeforeCorrupt, threadFromTg);
+    await writeFile(drafts.path, "{corrupt", "utf8");
+
+    await f.gateway.receive(update(6, "/new"));
+    const threadAfterCorrupt = f.host.info().threadId;
+    assert.notEqual(threadAfterCorrupt, threadBeforeCorrupt, "unreadable draft file must conservatively avoid reusing unverified Thread");
+    assert.equal(await readFile(drafts.path, "utf8"), "{corrupt", "must not overwrite or reset corrupt draft storage");
+  } finally {
+    await f.cleanup();
+  }
 });
