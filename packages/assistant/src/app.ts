@@ -244,7 +244,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
     currentRun.workTask === undefined &&
     currentRun.ordinaryUser !== undefined &&
     (currentRun.foreground?.entry === "desktop" || currentRun.foreground?.entry === "telegram") &&
-    options.threadNavigation?.canNavigate?.() !== false;
+    options.threadNavigation?.canNavigate() === true;
   const visibleToolNames = (names: readonly string[]) => names.filter(name =>
     name === "work_task_create"
       ? (currentRun.workTask === undefined && currentRun.ordinaryUser !== undefined)

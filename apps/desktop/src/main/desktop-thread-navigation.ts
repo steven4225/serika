@@ -10,29 +10,20 @@ import {
 import type { RunRecord } from "@serika/core";
 import { threadTitle, visibleThreads } from "../shared/thread-list.js";
 import type { MainToRenderer, ThreadSummary } from "../shared/ui-contract.js";
+import type { DesktopThread } from "./desktop-identity.js";
 
 interface ActiveNavigationRun {
   runId: string;
-  sourceThreadId: string;
-  sourceTranscriptDirectory: string;
+  source: DesktopThread;
   blocked: boolean;
-  staged?: ThreadSwitchTarget | undefined;
+  stagedThreadId?: string | undefined;
 }
 
 interface ArmedThreadSwitch {
   runId: string;
-  sourceThreadId: string;
-  sourceTranscriptDirectory: string;
-  target: ThreadSwitchTarget;
+  source: DesktopThread;
+  targetThreadId: string;
 }
-
-const forbidden = (): ThreadNavigationResult<never> => ({
-  ok: false,
-  error: {
-    code: "THREAD_NAVIGATION_FORBIDDEN",
-    message: "仅本人直接发起的普通前台对话可查找或切换对话；转发消息、工作任务与后台执行不可调用。",
-  },
-});
 
 function formatActivityTime(iso?: string): string | undefined {
   if (!iso) return undefined;
@@ -45,13 +36,17 @@ export class DesktopThreadNavigation implements ThreadNavigationHost {
   #pendingChannel: { task: boolean; forwarded: boolean } | undefined;
   #active: ActiveNavigationRun | undefined;
   #armed: ArmedThreadSwitch | undefined;
+  #preparing = false;
   #applying: Promise<void> | undefined;
 
   constructor(private readonly deps: {
-    currentIdentity: () => { threadId: string; transcriptDirectory: string };
+    currentIdentity: () => DesktopThread;
     listThreads: (query?: string) => Promise<ThreadSummary[]>;
+    createThreadTarget: () => Promise<DesktopThread>;
     isIdle: () => boolean;
-    applySwitch: (target: ThreadSwitchTarget) => Promise<void>;
+    preemptBackground: () => Promise<void>;
+    beginSwitchState: () => void;
+    applySwitch: (threadId: string) => Promise<void>;
     settleWithoutSwitch: (error?: string) => void;
   }) {}
 
@@ -65,19 +60,23 @@ export class DesktopThreadNavigation implements ThreadNavigationHost {
   }
 
   onPrimaryRunCreate(record: RunRecord): void {
-    const identity = this.deps.currentIdentity();
+    const source = this.deps.currentIdentity();
     const channel = this.#pendingChannel;
     this.#pendingChannel = undefined;
     this.#active = {
       runId: record.id,
-      sourceThreadId: identity.threadId,
-      sourceTranscriptDirectory: identity.transcriptDirectory,
-      blocked: record.threadId !== identity.threadId || channel?.task === true || channel?.forwarded === true,
+      source: { threadId: source.threadId, transcriptDirectory: source.transcriptDirectory },
+      blocked: record.threadId !== source.threadId || channel?.task === true || channel?.forwarded === true,
     };
   }
 
+  /** True from primary Run completion until #replace takes ownership via #changing (or aborts). */
+  isPreparingSwitch(): boolean {
+    return this.#armed !== undefined || this.#preparing;
+  }
+
   isSwitching(): boolean {
-    return this.#armed !== undefined || this.#applying !== undefined;
+    return this.#armed !== undefined || this.#preparing || this.#applying !== undefined;
   }
 
   async settle(): Promise<void> {
@@ -86,19 +85,21 @@ export class DesktopThreadNavigation implements ThreadNavigationHost {
 
   canNavigate(): boolean {
     return this.#active !== undefined && !this.#active.blocked &&
-      this.#active.sourceThreadId === this.deps.currentIdentity().threadId;
+      this.#active.source.threadId === this.deps.currentIdentity().threadId;
+  }
+
+  #requireActive(): ActiveNavigationRun {
+    if (!this.canNavigate()) throw new Error("Thread navigation called outside an active foreground Run");
+    return this.#active!;
   }
 
   async list(input: { query?: string | undefined }): Promise<ThreadNavigationResult<{
     currentTitle: string;
     threads: readonly ThreadNavigationEntry[];
   }>> {
-    if (!this.canNavigate()) return forbidden();
-    const query = input.query?.trim();
-    if (query !== undefined && query.length > 200) {
-      return { ok: false, error: { code: "THREAD_INVALID_QUERY", message: "搜索词请保持在 200 字以内。" } };
-    }
-    const currentId = this.#active!.sourceThreadId;
+    const active = this.#requireActive();
+    const currentId = active.source.threadId;
+    const query = input.query;
     const summaries = await this.deps.listThreads(query);
     const current = summaries.find((item) => item.threadId === currentId);
     const currentTitle = current ? threadTitle(current) : "当前对话";
@@ -126,16 +127,39 @@ export class DesktopThreadNavigation implements ThreadNavigationHost {
     title?: string | undefined;
     message: string;
   }>> {
-    if (!this.canNavigate()) return forbidden();
-    const active = this.#active!;
+    const active = this.#requireActive();
+    const liveReceipt = await new ExecutionRecordStore(active.source.transcriptDirectory)
+      .getRun(active.source.threadId, active.runId)
+      .catch(() => null);
+    if (liveReceipt?.tools.some((item) => item.status === "unknown")) {
+      return {
+        ok: false,
+        error: {
+          code: "THREAD_NAVIGATION_FORBIDDEN",
+          message: "本轮存在结果未知的操作，请先在当前对话核对回执后再切换对话。",
+        },
+      };
+    }
     if (target.action === "create") {
-      active.staged = { action: "create" };
+      let created: DesktopThread;
+      try {
+        created = await this.deps.createThreadTarget();
+      } catch {
+        return {
+          ok: false,
+          error: {
+            code: "THREAD_CREATE_FAILED",
+            message: "当前工作区对话数量已达上限或无法创建新对话，未切换对话。",
+          },
+        };
+      }
+      active.stagedThreadId = created.threadId;
       return {
         ok: true,
         value: {
           action: "create",
           deferred: true,
-          message: "已登记在本轮回复完成后新建并切换到新对话；请简短告知用户下一条消息将进入新对话。",
+          message: "已准备新对话并将在本轮回复完成后切换；请简短告知用户下一条消息将进入新对话。",
         },
       };
     }
@@ -148,8 +172,8 @@ export class DesktopThreadNavigation implements ThreadNavigationHost {
       return { ok: false, error: { code: "THREAD_CORRUPT", message: "目标对话记录不可读或损坏，未切换对话。" } };
     }
     const title = threadTitle(found);
-    if (found.threadId === active.sourceThreadId) {
-      delete active.staged;
+    if (found.threadId === active.source.threadId) {
+      delete active.stagedThreadId;
       return {
         ok: true,
         value: {
@@ -161,7 +185,7 @@ export class DesktopThreadNavigation implements ThreadNavigationHost {
         },
       };
     }
-    active.staged = { action: "select", threadId: found.threadId };
+    active.stagedThreadId = found.threadId;
     return {
       ok: true,
       value: {
@@ -178,44 +202,58 @@ export class DesktopThreadNavigation implements ThreadNavigationHost {
       if (this.#active?.runId === message.result.runId) {
         const active = this.#active;
         this.#active = undefined;
-        if (!active.blocked && active.staged && message.result.status === "completed") {
+        if (!active.blocked && active.stagedThreadId && message.result.status === "completed") {
           this.#armed = {
             runId: active.runId,
-            sourceThreadId: active.sourceThreadId,
-            sourceTranscriptDirectory: active.sourceTranscriptDirectory,
-            target: active.staged,
+            source: active.source,
+            targetThreadId: active.stagedThreadId,
           };
         }
       }
       return false;
     }
-    if (message.type === "state" && message.state.kind === "idle" && this.#armed) {
-      const armed = this.#armed;
-      this.#armed = undefined;
-      this.#applying = this.#executeArmed(armed).finally(() => {
-        this.#applying = undefined;
-      });
-      return true;
+    if (message.type === "state") {
+      if (this.#preparing) return true;
+      if (message.state.kind === "idle" && this.#armed) {
+        const armed = this.#armed;
+        this.#armed = undefined;
+        this.#preparing = true;
+        this.deps.beginSwitchState();
+        this.#applying = this.#executeArmed(armed).finally(() => {
+          this.#applying = undefined;
+        });
+        return true;
+      }
     }
     return false;
   }
 
   async #executeArmed(armed: ArmedThreadSwitch): Promise<void> {
-    const receipt = await new ExecutionRecordStore(armed.sourceTranscriptDirectory)
-      .getRun(armed.sourceThreadId, armed.runId)
-      .catch(() => null);
-    const cleanCompletion =
-      receipt !== null &&
-      receipt.status === "completed" &&
-      receipt.workTaskId === undefined &&
-      !receipt.tools.some((item) => item.status === "unknown" || item.status === "started");
-    if (!cleanCompletion || this.deps.currentIdentity().threadId !== armed.sourceThreadId || !this.deps.isIdle()) {
-      this.deps.settleWithoutSwitch();
-      return;
-    }
     try {
-      await this.deps.applySwitch(armed.target);
+      const receipt = await new ExecutionRecordStore(armed.source.transcriptDirectory)
+        .getRun(armed.source.threadId, armed.runId)
+        .catch(() => null);
+      const cleanCompletion =
+        receipt !== null &&
+        receipt.status === "completed" &&
+        receipt.workTaskId === undefined &&
+        !receipt.tools.some((item) => item.status === "unknown" || item.status === "started");
+      if (!cleanCompletion) {
+        this.#preparing = false;
+        this.deps.settleWithoutSwitch("本轮存在结果未知或未完成的操作，已保留在当前对话以便核对。");
+        return;
+      }
+      await this.deps.preemptBackground();
+      if (this.deps.currentIdentity().threadId !== armed.source.threadId || !this.deps.isIdle()) {
+        this.#preparing = false;
+        this.deps.settleWithoutSwitch("会话状态已变化，未自动切换对话。");
+        return;
+      }
+      this.#preparing = false;
+      const transition = this.deps.applySwitch(armed.targetThreadId);
+      await transition;
     } catch (error) {
+      this.#preparing = false;
       this.deps.settleWithoutSwitch(error instanceof Error ? error.message : "对话切换未完成");
     }
   }

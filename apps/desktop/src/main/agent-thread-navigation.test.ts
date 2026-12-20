@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { ExecutionRecordStore } from "@serika/assistant";
 import { simulateReadableStream } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import type { MainToRenderer } from "../shared/ui-contract.js";
@@ -137,14 +138,18 @@ async function fixture(
 }
 
 describe("DesktopThreadNavigation unit boundaries", () => {
-  it("enforces active foreground guard, 200-char query limit, alreadyCurrent no-op, unregistered/corrupt rejection, and applySwitch error recovery", async () => {
+  it("enforces active foreground guard, pre-create failure handling, alreadyCurrent no-op, unregistered/corrupt rejection, and applySwitch error recovery", async () => {
     let activeId = "thread-a";
     let idle = true;
+    let createThrow: Error | undefined;
     let switchThrow: Error | undefined;
+    let preemptCalls = 0;
+    const switchStates: number[] = [];
     const settled: Array<string | undefined> = [];
-    const applied: unknown[] = [];
+    const applied: string[] = [];
     const root = await mkdtemp(join(tmpdir(), "serika-nav-unit-"));
     try {
+      const records = new ExecutionRecordStore(root);
       const nav = new DesktopThreadNavigation({
         currentIdentity: () => ({ threadId: activeId, transcriptDirectory: root }),
         listThreads: async () => [
@@ -152,22 +157,31 @@ describe("DesktopThreadNavigation unit boundaries", () => {
           { threadId: "thread-b", transcriptDirectory: root, title: "差旅报销", messageCount: 4, savedAt: "2026-12-19T08:30:00.000Z", matchesQuery: true },
           { threadId: "thread-corrupt", transcriptDirectory: root, title: "坏记录", messageCount: null, error: "JSONL 损坏", matchesQuery: true },
         ],
+        createThreadTarget: async () => {
+          if (createThrow) throw createThrow;
+          return { threadId: "thread-created", transcriptDirectory: root };
+        },
         isIdle: () => idle,
-        applySwitch: async (target) => {
+        preemptBackground: async () => {
+          preemptCalls += 1;
+          idle = true;
+        },
+        beginSwitchState: () => {
+          switchStates.push(1);
+        },
+        applySwitch: async (threadId) => {
           if (switchThrow) throw switchThrow;
-          applied.push(target);
-          activeId = target.action === "select" ? target.threadId : "thread-new";
+          applied.push(threadId);
+          activeId = threadId;
         },
         settleWithoutSwitch: (err) => settled.push(err),
       });
 
-      // Outside an active Run, both list and requestSwitch are forbidden.
-      assert.equal((await nav.list({})).ok, false);
-      assert.equal((await nav.requestSwitch({ action: "create" })).ok, false);
+      // Outside an active Run, internal callers fail fast rather than silently proceeding.
+      await assert.rejects(nav.list({}), /active foreground Run/);
+      await assert.rejects(nav.requestSwitch({ action: "create" }), /active foreground Run/);
 
       nav.onPrimaryRunCreate({ id: "run-1", threadId: "thread-a", agentId: "calculator", agentVersion: "1", status: "created", version: 0, createdAt: "2026-12-20T03:00:00.000Z", updatedAt: "2026-12-20T03:00:00.000Z" });
-      const overlong = await nav.list({ query: "x".repeat(201) });
-      assert.deepEqual(overlong, { ok: false, error: { code: "THREAD_INVALID_QUERY", message: "搜索词请保持在 200 字以内。" } });
 
       const listed = await nav.list({ query: "报销" });
       assert.equal(listed.ok, true);
@@ -176,6 +190,12 @@ describe("DesktopThreadNavigation unit boundaries", () => {
         assert.equal(listed.value.threads.some((t) => t.threadId === "thread-corrupt"), false);
         assert.match(listed.value.threads.find((t) => t.threadId === "thread-b")?.activityAt ?? "", /\+08:00$/);
       }
+
+      // 100-thread cap / disk error at create time returns THREAD_CREATE_FAILED immediately before claiming success.
+      createThrow = new Error("Conversation list is full");
+      const fullCreate = await nav.requestSwitch({ action: "create" });
+      assert.equal(fullCreate.ok === false && fullCreate.error.code, "THREAD_CREATE_FAILED");
+      createThrow = undefined;
 
       const missing = await nav.requestSwitch({ action: "select", threadId: "foreign-thread" });
       assert.equal(missing.ok === false && missing.error.code, "THREAD_NOT_FOUND");
@@ -190,16 +210,31 @@ describe("DesktopThreadNavigation unit boundaries", () => {
       assert.equal(nav.interceptBridgeMessage({ type: "result", phase: "primary", result: { runId: "run-1", threadId: "thread-a", status: "completed", text: "ok", steps: 1, usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } } }), false);
       assert.equal(nav.isSwitching(), false);
 
-      // Missing execution receipt settles without switching rather than throwing or switching blindly.
+      // Missing execution receipt settles with an explicit warning rather than switching blindly.
       nav.onPrimaryRunCreate({ id: "run-no-receipt", threadId: "thread-a", agentId: "calculator", agentVersion: "1", status: "created", version: 0, createdAt: "2026-12-20T03:00:00.000Z", updatedAt: "2026-12-20T03:00:00.000Z" });
       await nav.requestSwitch({ action: "create" });
       nav.interceptBridgeMessage({ type: "result", phase: "primary", result: { runId: "run-no-receipt", threadId: "thread-a", status: "completed", text: "ok", steps: 1, usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } } });
+      assert.equal(nav.isPreparingSwitch(), true);
       assert.equal(nav.interceptBridgeMessage({ type: "state", state: { kind: "idle" } }), true);
       await nav.settle();
+      assert.equal(nav.isPreparingSwitch(), false);
       assert.equal(applied.length, 0);
-      assert.deepEqual(settled, [undefined]);
-      assert.equal(idle, true);
-      switchThrow = undefined;
+      assert.equal(switchStates.length, 1);
+      assert.match(settled[0] ?? "", /保留在当前对话/);
+
+      // Genuine applySwitch failure after a clean completed receipt surfaces error and recovers cleanly (even across background hook preemption).
+      await records.startRun({ runId: "run-err", threadId: "thread-a", phase: "primary", startedAt: "2026-12-20T03:01:00.000Z" });
+      await records.finishRun("run-err", { runId: "run-err", threadId: "thread-a", status: "completed", text: "done", steps: 1, usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } });
+      nav.onPrimaryRunCreate({ id: "run-err", threadId: "thread-a", agentId: "calculator", agentVersion: "1", status: "created", version: 0, createdAt: "2026-12-20T03:01:00.000Z", updatedAt: "2026-12-20T03:01:00.000Z" });
+      await nav.requestSwitch({ action: "select", threadId: "thread-b" });
+      switchThrow = new Error("目标会话加锁失败");
+      idle = false; // simulate synchronous primary.completed background hook until preemptBackground restores idle
+      nav.interceptBridgeMessage({ type: "result", phase: "primary", result: { runId: "run-err", threadId: "thread-a", status: "completed", text: "done", steps: 1, usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } } });
+      assert.equal(nav.interceptBridgeMessage({ type: "state", state: { kind: "idle" } }), true);
+      await nav.settle();
+      assert.equal(preemptCalls, 1);
+      assert.equal(settled.at(-1), "目标会话加锁失败");
+      assert.equal(activeId, "thread-a");
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -55,6 +55,7 @@ export const BUILTIN_READ_ONLY_IDEMPOTENT_TOOLS = new Set([
   "task_get",
   "task_repeat_list",
   "task_repeat_get",
+  "thread_list",
 ]);
 
 /** Any dispatched non-read-only or non-idempotent call may mutate state even when it fails. Denied/not-started calls have no effect. */

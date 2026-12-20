@@ -1,9 +1,10 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  ExecutionRecordStore, assertExperimentalDataPaths, assistantDataPaths, createAssistantController,
-  createPomodoroService, createRuntimeApp, createTaskStore, inspectModelPresets, resolveAssistantModel,
-  resolveTuiModuleConfig, selectProject, type PomodoroService, type TaskAutomationHost, type TaskListInput,
+  ExecutionRecordStore, MAX_THREAD_SEARCH_QUERY_CHARS, assertExperimentalDataPaths, assistantDataPaths,
+  createAssistantController, createPomodoroService, createRuntimeApp, createTaskStore, inspectModelPresets,
+  resolveAssistantModel, resolveTuiModuleConfig, selectProject,
+  type PomodoroService, type TaskAutomationHost, type TaskListInput,
 } from "@serika/assistant";
 import type { RunRecord } from "@serika/core";
 import type { LanguageModel } from "ai";
@@ -79,11 +80,21 @@ export class DesktopRuntime {
     this.#threadNavigation = new DesktopThreadNavigation({
       currentIdentity: () => ({ threadId: this.#identity.threadId, transcriptDirectory: this.#identity.transcriptDirectory }),
       listThreads: (query) => this.listThreads(query),
+      createThreadTarget: () => createDesktopThread(this.#scope()),
       isIdle: () => this.#available && !this.#changing && this.#bridge.snapshot().state.kind === "idle",
-      applySwitch: async (target) => {
-        if (target.action === "create") await this.createThread({ preserveDraft: true });
-        else await this.selectThread(target.threadId);
+      preemptBackground: async () => {
+        const s = this.#available ? this.#bridge.snapshot().state : undefined;
+        if (s?.kind !== "running" || !s.background) return;
+        await this.#bridge.cancel();
+        const deadline = Date.now() + 5_000;
+        while (this.#available && this.#bridge.snapshot().state.kind !== "idle" && Date.now() < deadline) {
+          await new Promise((done) => setTimeout(done, 5));
+        }
       },
+      beginSwitchState: () => {
+        this.#broadcast({ type: "state", state: { kind: "command", name: "thread-switch" } });
+      },
+      applySwitch: (threadId) => this.selectThread(threadId),
       settleWithoutSwitch: (error) => {
         if (error) this.#broadcast({ type: "error", message: error });
         if (this.#available) this.#broadcast({ type: "state", state: this.#bridge.snapshot().state });
@@ -116,7 +127,7 @@ export class DesktopRuntime {
   }
 
   get current(): RuntimeBridge {
-    if (this.#changing) throw new Error("正在切换会话，请稍候");
+    if (this.#changing || this.#threadNavigation.isPreparingSwitch()) throw new Error("正在切换会话，请稍候");
     if (!this.#available) throw new Error(this.#recoveryError ?? "助手连接未恢复，请重新连接");
     return this.#bridge;
   }
@@ -344,7 +355,9 @@ export class DesktopRuntime {
   }
 
   async listThreads(query?: string) {
-    if (query !== undefined && (typeof query !== "string" || query.length > 200)) throw new Error("搜索词请保持在 200 字以内");
+    if (query !== undefined && (typeof query !== "string" || query.length > MAX_THREAD_SEARCH_QUERY_CHARS)) {
+      throw new Error(`搜索词请保持在 ${MAX_THREAD_SEARCH_QUERY_CHARS} 字以内`);
+    }
     const search = query?.trim() ?? "";
     const summaries = [];
     for (const thread of await this.#registeredThreads()) summaries.push(await this.#inspect(thread, search));

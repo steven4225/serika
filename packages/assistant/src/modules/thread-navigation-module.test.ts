@@ -40,6 +40,7 @@ describe("thread-navigation-module", () => {
     const listQueries: Array<string | undefined> = [];
     const switches: ThreadSwitchTarget[] = [];
     const navHost: ThreadNavigationHost = {
+      canNavigate: () => permitted,
       list: async ({ query }) => {
         listQueries.push(query);
         return { ok: true, value: { currentTitle: "当前对话", threads: [{ threadId: "t-1", title: "报销单", current: true }] } };

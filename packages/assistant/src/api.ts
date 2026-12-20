@@ -60,7 +60,7 @@ export { MODEL_PURPOSE_LABELS, estimatedModelCost } from "./model-usage.js";
 export type { ModelCallRecord, ModelPurpose, ModelUsagePage } from "./model-usage.js";
 export { createPomodoroService } from "./modules/pomodoro-module.js";
 export type { PomodoroResult, PomodoroService, PomodoroStatus } from "./modules/pomodoro-module.js";
-export { createThreadNavigationModule } from "./modules/thread-navigation-module.js";
+export { MAX_THREAD_SEARCH_QUERY_CHARS, createThreadNavigationModule } from "./modules/thread-navigation-module.js";
 export type {
   ThreadNavigationEntry, ThreadNavigationErrorCode, ThreadNavigationHost, ThreadNavigationResult, ThreadSwitchTarget,
 } from "./modules/thread-navigation-module.js";
