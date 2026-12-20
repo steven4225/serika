@@ -536,7 +536,7 @@ describe("Agent natural-language thread switching across Desktop and Telegram", 
       const run2 = f.store.snapshot().inputs.find((x) => x.key === "42:2")!.runId!;
       await f.gateway.setEnabled(false);
       f.gateway.notifyThreadSwitchFailed(run2);
-      await new Promise((done) => setTimeout(done, 20));
+      await f.gateway.close();
       assert.equal(f.store.snapshot().deliveries.some((x) => x.key === "switch_failed:42:2"), false);
     } finally {
       await chmod(desktopDir, 0o700).catch(() => undefined);
