@@ -446,5 +446,20 @@ it("rejects forged, expired, cross-message, corrupt-target, out-of-range and bus
     await f.gateway.receive(callback(14, rows[0]![0]!.callback_data, card.messageId!));
     assert.match(f.sent.at(-1)!, /已过期、已处理/);
     assert.equal(f.host.info().threadId, threadA);
+
+    await assert.rejects(f.host.setTelegramAutonomyEnabled({ enabled: true, expectedEnabled: false, expectedOwner: null as never }), /授权参数无效/);
+    await assert.rejects(f.host.setTelegramAutonomyEnabled({ enabled: true, expectedEnabled: false, expectedOwner: { userId: 42, chatId: 42, threadId: "" } }), /授权参数无效/);
+
+    await f.store.update((data) => {
+      data.deliveries.push({ key: "threads:ABCDEF1234", chatId: 42, text: "stale list", state: "pending", messageId: null });
+    });
+    await f.gateway.initialize();
+    assert.equal(f.store.snapshot().deliveries.find((d) => d.key === "threads:ABCDEF1234")?.state, "cancelled");
+
+    f.host.telegramFailed();
+    const failedStatus = await f.host.telegramStatus();
+    assert.equal(failedStatus.available, true);
+    assert.equal(failedStatus.connection, "failed");
+    assert.match(failedStatus.lastError ?? "", /无法读取/);
   } finally { await f.cleanup(); }
 });

@@ -264,6 +264,7 @@ describe("settings panels: build, schedules, presets, memory, devices, services,
       botUsername: "serika_test_bot", owner: { userId: 42, chatId: 42, name: "Owner", threadId: uuid },
       activeThread: { threadId: uuid, title: "周末出行计划" }, autonomyEnabled: true, autonomyThreadBound: true,
     };
+    assert.equal(telegramOwnerSummary(telegramUnavailable()), "");
     assert.equal(telegramOwnerSummary(tgStatus), "已绑定：Owner · 当前对话：周末出行计划");
     assert.equal(telegramOwnerSummary({ ...tgStatus, activeThread: { threadId: uuid, title: uuid } }), "已绑定：Owner · 当前对话：当前对话");
     const prevTgWin = (globalThis as { window?: unknown }).window;
