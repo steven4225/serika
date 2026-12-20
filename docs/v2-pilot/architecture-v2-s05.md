@@ -13,19 +13,19 @@
 
 ## 2. 逐条对照验收项
 
-N 为 [原生结果](evidence/architecture-v2-s05/electron/native-result.json)，E 为 [真实 Electron 结果](evidence/architecture-v2-s05/electron/electron-result.json)，A 为 [权限审计](evidence/architecture-v2-s05/audit/audit.json)。均从干净最终源码生成。实测 macOS 27.0.1 / Darwin 27.0.0 arm64，Node v26.4.0，实际解析 Git 2.55.0，Electron 44.4.5。E 使用离线假模型发起真实工具，不调用真实模型。
+N 为 原生结果 (`evidence/architecture-v2-s05/electron/native-result.json`)，E 为 真实 Electron 结果 (`evidence/architecture-v2-s05/electron/electron-result.json`)，A 为 权限审计 (`evidence/architecture-v2-s05/audit/audit.json`)。均从干净最终源码生成。实测 macOS 27.0.1 / Darwin 27.0.0 arm64，Node v26.4.0，实际解析 Git 2.55.0，Electron 44.4.5。E 使用离线假模型发起真实工具，不调用真实模型。
 
 | 验收项 | 实际结果 |
 |---|---|
-| S05 六个命令 | 已做。N `checks.runtime` 与 E `S05-ls/cat/grep/sed/find/git-status` 六项均退出 0，E 无逐条审批。`find ./readable -type f` 检查普通目录；`git status` 检查临时 Git 仓库。截图见 [S05-system-commands.png](evidence/architecture-v2-s05/electron/S05-system-commands.png) |
+| S05 六个命令 | 已做。N `checks.runtime` 与 E `S05-ls/cat/grep/sed/find/git-status` 六项均退出 0，E 无逐条审批。`find ./readable -type f` 检查普通目录；`git status` 检查临时 Git 仓库。截图见 S05-system-commands.png (`evidence/architecture-v2-s05/electron/S05-system-commands.png`) |
 | 动态路径及升级 | 已做。`startup discovery follows a Node upgrade...` 同时模拟可执行路径及版本化 lib 目录更新，旧版本路径不再授权；`missing discovery and protected executable, library or config directories fail closed` 覆盖缺失、空结果、探测失败、受保护路径。N `runtimeUnavailable` 证明拒绝后无 host 标记文件 |
 | S03/S04/S06/S07/S08 | 已做回归。N/E 的未授权写、H/config/data、Keychain/浏览器资料哨兵、凭据文件、任意层 .env、可信配置 lock/temp、保护父目录 rename、链接越界均阻断；环境只记变量名与 blocked，不含值或值的 hash。A 及完整权限测试保持其他授权判定 |
 | S09/S10/S11/S12 | 已做回归。N/E IPv4/IPv6 TCP、UDP、bind/listen、Unix 新连接拒绝；对端包数/连接数为 0，额外 fd/socket 为 0；Mach、外部 signal、脱组和 posix_spawn 拒绝，fork/exec 后代仍受同一限制 |
 | S13 与 S15 硬前提 | 已做且通过。E 的真实 Electron 主进程为跨进程读取目标，数字 MIB、proc-info/path、task ports 均拒绝，宿主假 canary 名称正对照可见；取消后两代后代 PID 消失、心跳停止。已执行工具的取消回执仍可为 unknown，不伪装零副作用。N `unknown` 故障注入仍 nonretryable，`cancelledDuringStartup` 无命令标记文件 |
-| S01/S02/S14 与 worker | 已做。E 桌面自主不逐条确认；两次 host 含本地联网命令都需确认。TG 离线 Controller 产生两次独立 host 确认、无外发，见 [TG 结果](evidence/architecture-v2-s05/telegram/telegram-result.json)。b0 的 worker 工具表及既有权限判定保持；未新增 TG 自主 |
+| S01/S02/S14 与 worker | 已做。E 桌面自主不逐条确认；两次 host 含本地联网命令都需确认。TG 离线 Controller 产生两次独立 host 确认、无外发，见 TG 结果 (`evidence/architecture-v2-s05/telegram/telegram-result.json`)。b0 的 worker 工具表及既有权限判定保持；未新增 TG 自主 |
 | 手册与日用数据 | 已做文档。6 个 shell 块及内嵌 JS 仅语法检查，未执行任何停机、快照、导入或首次日用启动命令；没有读取日用配置或数据 |
 | 冻结文件和 Docker | 已做。A 固定原 b0、9ad2b9c b0、两份冻结脚本和权限表的 SHA；Docker 产品代码没有改动 |
-| 统一验证 | 已做，只运行一次，退出 0。UTC 和 Asia/Shanghai 每档均 1764 通过、0 失败、7 既有跳过；eval 101/101，冻结真实 Electron 冒烟 8/8，离线审计通过。见 [verification.json](evidence/architecture-v2-s05/unified/verification.json) |
+| 统一验证 | 已做，只运行一次，退出 0。UTC 和 Asia/Shanghai 每档均 1764 通过、0 失败、7 既有跳过；eval 101/101，冻结真实 Electron 冒烟 8/8，离线审计通过。见 verification.json (`evidence/architecture-v2-s05/unified/verification.json`) |
 
 ### 实际变化 vs 批准清单
 
@@ -62,12 +62,12 @@ N 为 [原生结果](evidence/architecture-v2-s05/electron/native-result.json)�
 | `node packages/assistant/scripts/seatbelt-s1-audit.mjs --home /private/tmp/serika-s1-s05-final-02/H --output /private/tmp/serika-s05-work/audit-final` | 0 |
 | `SERIKA_CM6_VERIFY_OUTPUT=/private/tmp/serika-s05-work/final-unified node packages/assistant/scripts/cm-step6-verify.mjs --home /private/tmp/serika-s05-work/verify-H` | 0，两时区全套、eval、冻结冒烟与离线审计均通过 |
 
-证据 manifest：`6cf9e868519825e7ce71cf446b78a0503ad1b67f0b12dcb964dd70c082fd3ca7`。源码、脚本、截图、结果 SHA 及冻结文件核对见 [manifest.json](evidence/architecture-v2-s05/manifest.json)、[final-checks.json](evidence/architecture-v2-s05/final-checks.json)。
+证据 manifest：`6cf9e868519825e7ce71cf446b78a0503ad1b67f0b12dcb964dd70c082fd3ca7`。源码、脚本、截图、结果 SHA 及冻结文件核对见 manifest.json (`evidence/architecture-v2-s05/manifest.json`)、final-checks.json (`evidence/architecture-v2-s05/final-checks.json`)。
 
 ## 5. 偏差、出错与限制
 
 - 开发探测曾因未先建 fixture 根目录退出 1，建好独立临时根后重跑；未接触日用目录。第一版只给 canonical 库目录，Node/Git 的 dyld 通过 opt install-name 读取 llhttp/pcre2 时 SIGABRT；增加的只是同一已加载库的精确别名目录，未开放 Homebrew 总目录。
-- 初次 `find . -name allowed.txt` 递归进敏感哨兵，退出 1，证据保留于 [find-sensitive-walk.json](evidence/architecture-v2-s05/iterations/find-sensitive-walk.json)。成功用例改为普通目录，敏感负例不动。`git status` 虽退出 0，仍因敏感目录拒绝而有 EPERM 警告；允许看到目录项名称不代表可读正文。Shell 的 `/private/var/select/sh` 拒绝提示沿用 S1，没有为消除提示新增授权。
+- 初次 `find . -name allowed.txt` 递归进敏感哨兵，退出 1，证据保留于 find-sensitive-walk.json (`evidence/architecture-v2-s05/iterations/find-sensitive-walk.json`)。成功用例改为普通目录，敏感负例不动。`git status` 虽退出 0，仍因敏感目录拒绝而有 EPERM 警告；允许看到目录项名称不代表可读正文。Shell 的 `/private/var/select/sh` 拒绝提示沿用 S1，没有为消除提示新增授权。
 - `217ca43` 的首轮真 Electron/TG 均通过。复查异步启动后增加取消派发前检查并提交 `e03b1b5`；正式证据已全部重新生成。最终通过不能覆盖或删除上述开发失败记录。
 - 手册不是切日用批准。当前导入器拒绝 `~/.serika`，所以写成固定显式新 H，要求 `~/.serika` 先为空；若要使用默认路径，需单独审核边界改动。新快照若不符合第 7 步固定 memory SHA/14 行裁决，也必须停下重新审核，不能改 expectedSha 凑过。
 - npm/pnpm、Node 子进程及其他 Homebrew 工具暂未处理；不承诺所有 Git 子命令可用。平台限制仍为已审核的 Darwin 27.0.0/arm64，未扩平台；没有新 Linux 独立复现。本文不另附用户手动检查清单。

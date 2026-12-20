@@ -38,7 +38,7 @@
 
 ## 4. 实际命令和退出码
 
-最终源码 `2c834be` 的干净工作区运行 `node packages/assistant/scripts/cm-step5-verify.mjs`，退出 **0**。随机运行编号 `4d918125-930e-46a6-86f4-c309e1175663`；下列退出码、计数和指标来自 [verification.json](evidence/cm-step5/verification.json)，Electron 环境及重启证据见 [result.json](evidence/electron-smoke/result.json)，当次关联见 [cm-step5-run.json](evidence/electron-smoke/cm-step5-run.json)。`sourceHashes` 为运行前文件快照；当次冒烟产物以 `smoke.sha256`／`smoke.screenshots` 为准。
+最终源码 `2c834be` 的干净工作区运行 `node packages/assistant/scripts/cm-step5-verify.mjs`，退出 **0**。随机运行编号 `4d918125-930e-46a6-86f4-c309e1175663`；下列退出码、计数和指标来自 verification.json (`evidence/cm-step5/verification.json`)，Electron 环境及重启证据见 result.json (`evidence/electron-smoke/result.json`)，当次关联见 cm-step5-run.json (`evidence/electron-smoke/cm-step5-run.json`)。`sourceHashes` 为运行前文件快照；当次冒烟产物以 `smoke.sha256`／`smoke.screenshots` 为准。
 
 | 实际命令 | 退出码与结果 |
 |---|---|

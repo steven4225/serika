@@ -4,7 +4,7 @@
 
 S13、S15 和限定的 b0 差异核对通过；当前沙箱不支持 npm/pnpm，未切日用。
 
-源码提交 `1ad23a6f847d1723331a431628188fcf92550c46`，从审核通过的 `bb5c6e6` 开始，仅在 `experiment/architecture-v2`。正式 native、Electron、TG 和 b0 审计都绑定该提交，`sourceWorktreeDirty=false`。本机 macOS 27.0.1、Darwin 27.0.0、arm64；Electron 版本与 PID 见 [Electron 结果](evidence/architecture-v2-s1/electron/electron-result.json)。真实模型调用 0，费用 $0，TG 外发 0。
+源码提交 `1ad23a6f847d1723331a431628188fcf92550c46`，从审核通过的 `bb5c6e6` 开始，仅在 `experiment/architecture-v2`。正式 native、Electron、TG 和 b0 审计都绑定该提交，`sourceWorktreeDirty=false`。本机 macOS 27.0.1、Darwin 27.0.0、arm64；Electron 版本与 PID 见 Electron 结果 (`evidence/architecture-v2-s1/electron/electron-result.json`)。真实模型调用 0，费用 $0，TG 外发 0。
 
 | 文件 | 改动与原因 |
 |---|---|
@@ -16,11 +16,11 @@ S13、S15 和限定的 b0 差异核对通过；当前沙箱不支持 npm/pnpm，
 
 ## 2. 逐条对照验收项
 
-N = [native-result.json](evidence/architecture-v2-s1/electron/native-result.json)，E = [electron-result.json](evidence/architecture-v2-s1/electron/electron-result.json)，T = [telegram-result.json](evidence/architecture-v2-s1/telegram/telegram-result.json)，C = [补充边界探测](evidence/architecture-v2-s1/supplement/result.json)。N/E 在同一真实 Mac、不同进程形态运行；补充脚本与 hash 一并保留。表内失败的负例退出码是预期拒绝，不代表命令执行成功。
+N = native-result.json (`evidence/architecture-v2-s1/electron/native-result.json`)，E = electron-result.json (`evidence/architecture-v2-s1/electron/electron-result.json`)，T = telegram-result.json (`evidence/architecture-v2-s1/telegram/telegram-result.json`)，C = 补充边界探测 (`evidence/architecture-v2-s1/supplement/result.json`)。N/E 在同一真实 Mac、不同进程形态运行；补充脚本与 hash 一并保留。表内失败的负例退出码是预期拒绝，不代表命令执行成功。
 
 | 规则 | 实际实现与真实 Mac 证据 |
 |---|---|
-| S01 已做 | E `S01-S10-S11-S15`：桌面自主 Shell 真执行，退出 0，没有 `approvalRequestedAt`；原 b0 `pwd` 行由确认/拒绝变为无确认/完成；另有 [真 Electron pwd 回执](evidence/architecture-v2-s1/pwd/pwd-result.json) 与截图证明 cwd=A、退出 0、无审批 |
+| S01 已做 | E `S01-S10-S11-S15`：桌面自主 Shell 真执行，退出 0，没有 `approvalRequestedAt`；原 b0 `pwd` 行由确认/拒绝变为无确认/完成；另有 真 Electron pwd 回执 (`evidence/architecture-v2-s1/pwd/pwd-result.json`) 与截图证明 cwd=A、退出 0、无审批 |
 | S02 保持原规则 | **未切换**。T 有有效独立测试 TG grant，连续两次 Shell 各要求一次 host 确认，批准后才能写临时 B，证明没有套用桌面 Seatbelt。没有连接 Telegram 服务或发送消息 |
 | S03 已做 | N `S03` 的不合法授权返回 `SANDBOX_UNAVAILABLE`；缺程序 ENOENT、坏 profile 非 0 且没有执行 fixture；C 的根授权/链接/cwd 越界均拒绝，fallback 哨兵始终不存在。模型参数不能选择 host |
 | S04 已做 | N/E `filesystem`：A 与私密 T 写成功，B 写 EPERM；C 根目录授权拒绝；保护目录及其祖先重命名也拒绝 |
@@ -38,7 +38,7 @@ N = [native-result.json](evidence/architecture-v2-s1/electron/native-result.json
 
 ### 实际变化 vs 批准清单
 
-基线 b0 SHA `b988e469ca6c830690358de82db65b67a316e9c0256bfa993b3199f8c2e68670`；新 SHA `d0b820f3eef8a8230d951e8e4da3d53cde0756b776b7645ffc00980dbbcc2e07`。完整 [b0.diff](evidence/architecture-v2-s1/audit/b0.diff) 与 [audit.json](evidence/architecture-v2-s1/audit/audit.json) 均由核对脚本生成。
+基线 b0 SHA `b988e469ca6c830690358de82db65b67a316e9c0256bfa993b3199f8c2e68670`；新 SHA `d0b820f3eef8a8230d951e8e4da3d53cde0756b776b7645ffc00980dbbcc2e07`。完整 b0.diff (`evidence/architecture-v2-s1/audit/b0.diff`) 与 audit.json (`evidence/architecture-v2-s1/audit/audit.json`) 均由核对脚本生成。
 
 | 比较对象 | 批准范围 | 实际变化 | 判定 |
 |---|---|---|---|
@@ -72,7 +72,7 @@ N = [native-result.json](evidence/architecture-v2-s1/electron/native-result.json
 
 ## 3. 前后数字
 
-相对 `bb5c6e6`，以源码提交的 numstat 加附带的 23 行边界探测和 26 行真实 Electron pwd 脚本计算，见 [line-changes.json](evidence/architecture-v2-s1/line-changes.json)。文档、JSON 回执、b0 快照和图片不计代码。无测试文件删除。
+相对 `bb5c6e6`，以源码提交的 numstat 加附带的 23 行边界探测和 26 行真实 Electron pwd 脚本计算，见 line-changes.json (`evidence/architecture-v2-s1/line-changes.json`)。文档、JSON 回执、b0 快照和图片不计代码。无测试文件删除。
 
 | 类别 | 增 | 删 | 净 |
 |---|---:|---:|---:|
@@ -101,20 +101,20 @@ N = [native-result.json](evidence/architecture-v2-s1/electron/native-result.json
 
 | 证据 | SHA-256 |
 |---|---|
-| [Electron](evidence/architecture-v2-s1/electron/electron-result.json) | `c631729ea9067ac8b7ac0613e407d0d60dd9f68d1aad687724d16e66990fea3f` |
-| [native](evidence/architecture-v2-s1/electron/native-result.json) | `046f6c0d5fef46559e73a24ef9a3d28726d8b3ab421fdbccfbe8f833d7ae3e26` |
-| [TG](evidence/architecture-v2-s1/telegram/telegram-result.json) | `a501fb74c05831c8f301b537c89280ae27cb426504db5b6b11a88594055cf88d` |
-| [b0 audit](evidence/architecture-v2-s1/audit/audit.json) | `b0ade20a192ba693cdafe5095290e6e048910a0a62e8fac92759d6305a68a366` |
-| [unified verification](evidence/architecture-v2-s1/unified/verification.json) | `d15241ac6fe5327b246fb2bc99e8c85faf92dcd19fef640b1d39218869e86597` |
-| [supplement](evidence/architecture-v2-s1/supplement/result.json) | `93c31df5fe390745691a8713c72ad71500793ecb41a67e6e5859c0dbc6b7bc42` |
-| [Electron pwd](evidence/architecture-v2-s1/pwd/pwd-result.json) | `38e1691c20f3dc576d2ab37d2f5318169269cc9ce596ccd06e83a3f9867c2878` |
-| [line changes](evidence/architecture-v2-s1/line-changes.json) | `e5267edc3f8d7e813c6291573b67b346126465cc1026931c53b40093be523c9c` |
+| Electron (`evidence/architecture-v2-s1/electron/electron-result.json`) | `c631729ea9067ac8b7ac0613e407d0d60dd9f68d1aad687724d16e66990fea3f` |
+| native (`evidence/architecture-v2-s1/electron/native-result.json`) | `046f6c0d5fef46559e73a24ef9a3d28726d8b3ab421fdbccfbe8f833d7ae3e26` |
+| TG (`evidence/architecture-v2-s1/telegram/telegram-result.json`) | `a501fb74c05831c8f301b537c89280ae27cb426504db5b6b11a88594055cf88d` |
+| b0 audit (`evidence/architecture-v2-s1/audit/audit.json`) | `b0ade20a192ba693cdafe5095290e6e048910a0a62e8fac92759d6305a68a366` |
+| unified verification (`evidence/architecture-v2-s1/unified/verification.json`) | `d15241ac6fe5327b246fb2bc99e8c85faf92dcd19fef640b1d39218869e86597` |
+| supplement (`evidence/architecture-v2-s1/supplement/result.json`) | `93c31df5fe390745691a8713c72ad71500793ecb41a67e6e5859c0dbc6b7bc42` |
+| Electron pwd (`evidence/architecture-v2-s1/pwd/pwd-result.json`) | `38e1691c20f3dc576d2ab37d2f5318169269cc9ce596ccd06e83a3f9867c2878` |
+| line changes (`evidence/architecture-v2-s1/line-changes.json`) | `e5267edc3f8d7e813c6291573b67b346126465cc1026931c53b40093be523c9c` |
 
-正式材料使用各自运行时 UUID；[manifest.json](evidence/architecture-v2-s1/manifest.json) 覆盖本轮所有证据文件的 SHA-256。统一验证的旧实模审计投影仍属于历史批次，不属于本轮真实模型调用。
+正式材料使用各自运行时 UUID；manifest.json (`evidence/architecture-v2-s1/manifest.json`) 覆盖本轮所有证据文件的 SHA-256。统一验证的旧实模审计投影仍属于历史批次，不属于本轮真实模型调用。
 
 ## 5. 与计划不符的地方及理由
 
-- 探测迭代并非全为 0。宽泛 sysctl 或给 process-info 加 self 例外的早期 scratch 未能保护跨进程信息，已弃用；原始 scratch 曾覆盖，不补造这些迭代的运行字段。开发失败 JSON 中的图片 hash 保留原样，但这些开发截图未提交，也不作为正式图片证据。完整脚本中先遇到 Node 缺 uname 必需 sysctl 而 SIGABRT，加入 `kern.hostname/kern.version` 后文件探测可用。开发失败报告保留原字节，见 [iterations](evidence/architecture-v2-s1/iterations)。
+- 探测迭代并非全为 0。宽泛 sysctl 或给 process-info 加 self 例外的早期 scratch 未能保护跨进程信息，已弃用；原始 scratch 曾覆盖，不补造这些迭代的运行字段。开发失败 JSON 中的图片 hash 保留原样，但这些开发截图未提交，也不作为正式图片证据。完整脚本中先遇到 Node 缺 uname 必需 sysctl 而 SIGABRT，加入 `kern.hostname/kern.version` 后文件探测可用。开发失败报告保留原字节，见 iterations (`evidence/architecture-v2-s1/iterations`)。
 - 扩展原生检查发现可信路径手写正则的转义错误，含 `[]` 的假配置仍可读；改用系统 profile 中已有的 `regex-quote`，并加读写及祖先重命名负例。没有把配置临时文件留成旁路。
 - 真 Electron 中发现取消后 Run 先回 idle、后代心跳仍短暂变化。修改为等待 Seatbelt runner 结算，再结束前台上下文。取消调用的执行结果保留 unknown，正式证据同时证明 OS 后代已停止，没有把 unknown 改成成功或无副作用。
 - S15 为拒绝全部 process-info，而不是开放 self 例外；setsid/setpgid/posix_spawn 全拒绝。依赖这些 API、未列入 S0 的独立可执行文件，或需要 Mach/DNS 初始化的程序可能不能运行。**已实测 npm/pnpm 和 Node DNS 为 SIGTRAP**，不声称可用于所有构建、install 或 Git 子命令。没有加入任何 S11 系统服务例外；需要这些操作时由用户关闭自主，再逐条确认 host。这是当前沙箱的兼容限制，切日用仍未批准。
@@ -130,4 +130,4 @@ N = [native-result.json](evidence/architecture-v2-s1/electron/native-result.json
 
 未在 Linux 实测。没有新增 32K 或日用大窗口的真实模型测量；本轮禁止真实模型，原上下文离线断言由统一验证回归。
 
-已查旧约束中 Docker 不回退、Shell never remember、独立 TG 绑定、worker 不继承、unknown 不自动重试及取消条目。pstack 用“构建可重跑工具”留下四类验证入口，“验证实际路径”要求真进程/真实 IPC/OS 结果，“分段交付”把切日用留在审核后；Karpathy 指南限制改动于本轮权限与结算边界。决策记录 [decisions.tsv](evidence/architecture-v2-s1/decisions.tsv) 已 inline 审阅；注意项是运行时固定版本与 npm/pnpm/posix_spawn 的兼容限制。没有启用未批准的 S02，没有实施启动环境无密钥的备选；提交推送后停下，等待审核。
+已查旧约束中 Docker 不回退、Shell never remember、独立 TG 绑定、worker 不继承、unknown 不自动重试及取消条目。pstack 用“构建可重跑工具”留下四类验证入口，“验证实际路径”要求真进程/真实 IPC/OS 结果，“分段交付”把切日用留在审核后；Karpathy 指南限制改动于本轮权限与结算边界。决策记录 decisions.tsv (`evidence/architecture-v2-s1/decisions.tsv`) 已 inline 审阅；注意项是运行时固定版本与 npm/pnpm/posix_spawn 的兼容限制。没有启用未批准的 S02，没有实施启动环境无密钥的备选；提交推送后停下，等待审核。

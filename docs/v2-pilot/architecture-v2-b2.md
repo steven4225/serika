@@ -41,7 +41,7 @@ Darwin 27.0.0 arm64，Node v26.4.0。原生测试使用 SeatbeltShellRunner、�
 | 快照 B2-07 | 与 c0f5fba 比，现有 129 行零增删、零变化；无 B2-07 待批准项。原 111 行保持不变；现行可执行投影重放零差异 |
 | 冻结文件与扫描 | 冻结 diff 为空；产品 scanProtectedPaths 零命中。仅 scripts/b2-scaling-probe.mjs 的旧基线可选导出保留，不参与产品或普通测试执行 |
 
-完整原生命令、退出码及原输出：[native-submodules.json](evidence/architecture-v2-b2/f85e2fca-5d2a-494b-9aba-9ba2c6aa26e7/native-submodules.json)、[根仓库原验收](evidence/architecture-v2-b2/f85e2fca-5d2a-494b-9aba-9ba2c6aa26e7/native-git.json)。原有 /private/var/select/sh: Operation not permitted 诊断保留，未放宽系统路径。
+完整原生命令、退出码及原输出：native-submodules.json (`evidence/architecture-v2-b2/f85e2fca-5d2a-494b-9aba-9ba2c6aa26e7/native-submodules.json`)、根仓库原验收 (`evidence/architecture-v2-b2/f85e2fca-5d2a-494b-9aba-9ba2c6aa26e7/native-git.json`)。原有 /private/var/select/sh: Operation not permitted 诊断保留，未放宽系统路径。
 
 ## 3. 前后数字
 
@@ -52,7 +52,7 @@ Darwin 27.0.0 arm64，Node v26.4.0。原生测试使用 SeatbeltShellRunner、�
 | 其中测试/验证入口 | +61 / −1，净 +60 |
 | 快照 | +0 / −0 |
 
-新增测试多于产品代码，原因是一条真实两层子模块回归需要创建三个源仓库、克隆嵌套模块，记录正常 Git 操作、控制禁写、目录置换和分支名限制；未增加生产执行路径的扫描或测试依赖。上一轮已经批准的性能/发布升级证据保留于 [第二轮清单](evidence/architecture-v2-b2/62f1e8af-7632-47dc-ac26-c81f5b19196c/manifest.json)，本轮未重复性能及发布演练。
+新增测试多于产品代码，原因是一条真实两层子模块回归需要创建三个源仓库、克隆嵌套模块，记录正常 Git 操作、控制禁写、目录置换和分支名限制；未增加生产执行路径的扫描或测试依赖。上一轮已经批准的性能/发布升级证据保留于 第二轮清单 (`evidence/architecture-v2-b2/62f1e8af-7632-47dc-ac26-c81f5b19196c/manifest.json`)，本轮未重复性能及发布演练。
 
 ## 4. 实际命令和退出码
 
@@ -81,7 +81,7 @@ Darwin 27.0.0 arm64，Node v26.4.0。原生测试使用 SeatbeltShellRunner、�
 ℹ skipped 0
 ```
 
-证据：[全套及快照](evidence/architecture-v2-b2/f85e2fca-5d2a-494b-9aba-9ba2c6aa26e7/verification.json)、[冻结/rg/行数](evidence/architecture-v2-b2/f85e2fca-5d2a-494b-9aba-9ba2c6aa26e7/audit.json)、[清单及 SHA](evidence/architecture-v2-b2/f85e2fca-5d2a-494b-9aba-9ba2c6aa26e7/manifest.json)、[冻结冒烟](evidence/electron-smoke/b2-round3-63d2c3a0-b34b-4798-aac3-f3d17bc2502d/result.json)。冒烟实际配置输入见 home-fixture.json：repository-test-fixture；冻结结果中的“日用配置副本”是沿用的旧标签，未读取真实日用配置。测试守卫的真实 home 写违规均为 0；日用 worker 的并发元数据变化仅记录，不宣称整棵真实 home 不变。
+证据：全套及快照 (`evidence/architecture-v2-b2/f85e2fca-5d2a-494b-9aba-9ba2c6aa26e7/verification.json`)、冻结/rg/行数 (`evidence/architecture-v2-b2/f85e2fca-5d2a-494b-9aba-9ba2c6aa26e7/audit.json`)、清单及 SHA (`evidence/architecture-v2-b2/f85e2fca-5d2a-494b-9aba-9ba2c6aa26e7/manifest.json`)、冻结冒烟 (`evidence/electron-smoke/b2-round3-63d2c3a0-b34b-4798-aac3-f3d17bc2502d/result.json`)。冒烟实际配置输入见 home-fixture.json：repository-test-fixture；冻结结果中的“日用配置副本”是沿用的旧标签，未读取真实日用配置。测试守卫的真实 home 写违规均为 0；日用 worker 的并发元数据变化仅记录，不宣称整棵真实 home 不变。
 
 按用户本轮唯一授权，在旧目录只执行了 git status --short（exit 0），实际输出与最初 7 行一致：
 
