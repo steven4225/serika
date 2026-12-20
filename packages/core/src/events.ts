@@ -9,11 +9,7 @@ export interface AgentEventDataMap {
   "run.started": { agentId: string; agentVersion: string };
   "message.delta": { text: string };
   "step.started": { stepNumber: number };
-  "step.completed": {
-    stepNumber: number;
-    finishReason: string;
-    usage: TokenUsage;
-  };
+  "step.completed": { stepNumber: number; finishReason: string; usage: TokenUsage };
   "model.retry.scheduled": {
     stepNumber: number;
     nextAttempt: number;
@@ -21,28 +17,11 @@ export interface AgentEventDataMap {
     delayMs: number;
     error: AgentErrorData;
   };
-  "tool.call.requested": {
-    toolCallId: string;
-    toolName: string;
-    input: unknown;
-  };
-  "tool.call.approval_required": {
-    approvalId: string;
-    toolCallId: string;
-    toolName: string;
-    input: unknown;
-  };
+  "tool.call.requested": { toolCallId: string; toolName: string; input: unknown };
+  "tool.call.approval_required": { approvalId: string; toolCallId: string; toolName: string; input: unknown };
   "tool.call.started": { toolCallId: string; toolName: string };
-  "tool.call.completed": {
-    toolCallId: string;
-    toolName: string;
-    output: unknown;
-  };
-  "tool.call.failed": {
-    toolCallId: string;
-    toolName: string;
-    error: AgentErrorData;
-  };
+  "tool.call.completed": { toolCallId: string; toolName: string; output: unknown };
+  "tool.call.failed": { toolCallId: string; toolName: string; error: AgentErrorData };
   "usage.updated": { usage: TokenUsage };
   "run.completion.checked": { decision: "continue" | "stop"; reason?: CompletionReason; corrections: number };
   "run.completed": { text: string; steps: number; usage: TokenUsage };
@@ -70,9 +49,4 @@ export type EmitAgentEvent = <TType extends AgentEventType>(
   data: AgentEventDataMap[TType],
 ) => Promise<void>;
 
-export const terminalStatuses = new Set<RunStatus>([
-  "completed",
-  "failed",
-  "cancelled",
-  "timed_out",
-]);
+export const terminalStatuses = new Set<RunStatus>(["completed", "failed", "cancelled", "timed_out"]);

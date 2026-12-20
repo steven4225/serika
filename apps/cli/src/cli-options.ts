@@ -1,13 +1,7 @@
 import { assertAssemblyCombination, type AssistantAssembly } from "@serika/assistant";
 
-/** CLI form of an assembly: `--tui [directory] --thread … --config …`. */
 export type TuiArgs = AssistantAssembly & { directory?: string; home?: string };
 
-/**
- * Parse the arguments that follow --tui. A single positional argument is the
- * transcript directory; all other configuration is named so that adding a
- * workspace cannot accidentally change the transcript location.
- */
 export function parseTuiArgs(args: readonly string[]): TuiArgs {
   const parsedArgs = args[0] === "--" ? args.slice(1) : args;
   let directory: string | undefined;
@@ -18,60 +12,26 @@ export function parseTuiArgs(args: readonly string[]): TuiArgs {
   let autoConsolidate = false;
   let todoistEnabled = false;
 
-  for (let index = 0; index < parsedArgs.length; index += 1) {
-    const arg = parsedArgs[index];
-    if (arg === "--home") {
-      const value = parsedArgs[++index];
-      if (!value || value.startsWith("--")) throw new Error("--home requires a directory");
-      if (home !== undefined) throw new Error("TUI accepts at most one --home option");
-      home = value;
-      continue;
+  const takeValue = (index: number, missingMessage: string, current?: string, dupFlag?: string): string => {
+    const value = parsedArgs[index];
+    if (!value || value.startsWith("--")) throw new Error(missingMessage);
+    if (dupFlag && current !== undefined) throw new Error(`TUI accepts at most one ${dupFlag} option`);
+    return value;
+  };
+
+  for (let i = 0; i < parsedArgs.length; i += 1) {
+    const arg = parsedArgs[i];
+    if (arg === "--home") home = takeValue(++i, "--home requires a directory", home, "--home");
+    else if (arg === "--thread") threadId = takeValue(++i, "--thread requires an id");
+    else if (arg === "--config") configPath = takeValue(++i, "--config requires a file path", configPath, "--config");
+    else if (arg === "--workspace") workspace = takeValue(++i, "--workspace requires a directory", workspace, "--workspace");
+    else if (arg === "--auto-consolidate") autoConsolidate = true;
+    else if (arg === "--todoist") todoistEnabled = true;
+    else if (arg?.startsWith("--")) throw new Error(`Unknown TUI option: ${arg}`);
+    else {
+      if (directory !== undefined) throw new Error("TUI accepts at most one transcript directory");
+      directory = arg;
     }
-    if (arg === "--thread") {
-      const value = parsedArgs[++index];
-      if (!value || value.startsWith("--")) {
-        throw new Error("--thread requires an id");
-      }
-      threadId = value;
-      continue;
-    }
-    if (arg === "--config") {
-      const value = parsedArgs[++index];
-      if (!value || value.startsWith("--")) {
-        throw new Error("--config requires a file path");
-      }
-      if (configPath !== undefined) {
-        throw new Error("TUI accepts at most one --config option");
-      }
-      configPath = value;
-      continue;
-    }
-    if (arg === "--workspace") {
-      const value = parsedArgs[++index];
-      if (!value || value.startsWith("--")) {
-        throw new Error("--workspace requires a directory");
-      }
-      if (workspace !== undefined) {
-        throw new Error("TUI accepts at most one --workspace option");
-      }
-      workspace = value;
-      continue;
-    }
-    if (arg === "--auto-consolidate") {
-      autoConsolidate = true;
-      continue;
-    }
-    if (arg === "--todoist") {
-      todoistEnabled = true;
-      continue;
-    }
-    if (arg?.startsWith("--")) {
-      throw new Error(`Unknown TUI option: ${arg}`);
-    }
-    if (directory !== undefined) {
-      throw new Error("TUI accepts at most one transcript directory");
-    }
-    directory = arg;
   }
 
   const parsed: TuiArgs = {
