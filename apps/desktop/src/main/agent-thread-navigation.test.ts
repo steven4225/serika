@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -121,6 +121,7 @@ async function fixture(
   return {
     root,
     workspace,
+    applicationHome,
     configPath,
     host,
     store,
@@ -143,9 +144,11 @@ describe("DesktopThreadNavigation unit boundaries", () => {
     let idle = true;
     let createThrow: Error | undefined;
     let switchThrow: Error | undefined;
+    let createCalls = 0;
     let preemptCalls = 0;
     const switchStates: number[] = [];
     const settled: Array<string | undefined> = [];
+    const settledRunIds: string[] = [];
     const applied: string[] = [];
     const root = await mkdtemp(join(tmpdir(), "serika-nav-unit-"));
     try {
@@ -159,7 +162,7 @@ describe("DesktopThreadNavigation unit boundaries", () => {
         ],
         createThreadTarget: async () => {
           if (createThrow) throw createThrow;
-          return { threadId: "thread-created", transcriptDirectory: root };
+          return { threadId: `thread-created-${++createCalls}`, transcriptDirectory: root };
         },
         isIdle: () => idle,
         preemptBackground: async () => {
@@ -174,12 +177,22 @@ describe("DesktopThreadNavigation unit boundaries", () => {
           applied.push(threadId);
           activeId = threadId;
         },
-        settleWithoutSwitch: (err) => settled.push(err),
+        settleWithoutSwitch: (err, runId) => {
+          settled.push(err);
+          settledRunIds.push(runId);
+        },
       });
 
       // Outside an active Run, internal callers fail fast rather than silently proceeding.
       await assert.rejects(nav.list({}), /active foreground Run/);
       await assert.rejects(nav.requestSwitch({ action: "create" }), /active foreground Run/);
+
+      // Pre-result abort (e.g. store.create failed after onPrimaryRunCreate) clears active context as soon as state returns to idle.
+      nav.onPrimaryRunCreate({ id: "run-aborted-start", threadId: "thread-a", agentId: "calculator", agentVersion: "1", status: "created", version: 0, createdAt: "2026-12-20T03:00:00.000Z", updatedAt: "2026-12-20T03:00:00.000Z" });
+      assert.equal(nav.canNavigate(), true);
+      assert.equal(nav.interceptBridgeMessage({ type: "state", state: { kind: "idle" } }), false);
+      assert.equal(nav.canNavigate(), false);
+      await assert.rejects(nav.list({}), /active foreground Run/);
 
       nav.onPrimaryRunCreate({ id: "run-1", threadId: "thread-a", agentId: "calculator", agentVersion: "1", status: "created", version: 0, createdAt: "2026-12-20T03:00:00.000Z", updatedAt: "2026-12-20T03:00:00.000Z" });
 
@@ -210,9 +223,12 @@ describe("DesktopThreadNavigation unit boundaries", () => {
       assert.equal(nav.interceptBridgeMessage({ type: "result", phase: "primary", result: { runId: "run-1", threadId: "thread-a", status: "completed", text: "ok", steps: 1, usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } } }), false);
       assert.equal(nav.isSwitching(), false);
 
-      // Missing execution receipt settles with an explicit warning rather than switching blindly.
+      // Missing execution receipt settles with an explicit warning rather than switching blindly, and reuses the single pre-created Thread within one Run.
       nav.onPrimaryRunCreate({ id: "run-no-receipt", threadId: "thread-a", agentId: "calculator", agentVersion: "1", status: "created", version: 0, createdAt: "2026-12-20T03:00:00.000Z", updatedAt: "2026-12-20T03:00:00.000Z" });
       await nav.requestSwitch({ action: "create" });
+      await nav.requestSwitch({ action: "select", threadId: "thread-b" });
+      await nav.requestSwitch({ action: "create" });
+      assert.equal(createCalls, 1, "repeated create within one Run must reuse the pre-created target Thread");
       nav.interceptBridgeMessage({ type: "result", phase: "primary", result: { runId: "run-no-receipt", threadId: "thread-a", status: "completed", text: "ok", steps: 1, usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } } });
       assert.equal(nav.isPreparingSwitch(), true);
       assert.equal(nav.interceptBridgeMessage({ type: "state", state: { kind: "idle" } }), true);
@@ -221,6 +237,7 @@ describe("DesktopThreadNavigation unit boundaries", () => {
       assert.equal(applied.length, 0);
       assert.equal(switchStates.length, 1);
       assert.match(settled[0] ?? "", /保留在当前对话/);
+      assert.equal(settledRunIds[0], "run-no-receipt");
 
       // Genuine applySwitch failure after a clean completed receipt surfaces error and recovers cleanly (even across background hook preemption).
       await records.startRun({ runId: "run-err", threadId: "thread-a", phase: "primary", startedAt: "2026-12-20T03:01:00.000Z" });
@@ -234,6 +251,7 @@ describe("DesktopThreadNavigation unit boundaries", () => {
       await nav.settle();
       assert.equal(preemptCalls, 1);
       assert.equal(settled.at(-1), "目标会话加锁失败");
+      assert.equal(settledRunIds.at(-1), "run-err");
       assert.equal(activeId, "thread-a");
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -429,6 +447,99 @@ describe("Agent natural-language thread switching across Desktop and Telegram", 
       assert.equal(f.store.snapshot().inputs.find((x) => x.key === "42:12")?.threadId, threadNew);
       assert.match(f.sent.at(-1)!, /当前对话：《/);
     } finally {
+      await f.cleanup();
+    }
+  });
+
+  it("reuses a single pre-created Thread within one Run and notifies Telegram (but not on Desktop Runs) if post-Run applySwitch hits a disk fault", async () => {
+    let mode: "normal" | "double-create" | "switch-fault" = "normal";
+    let targetId = "";
+    let step = 0;
+    let lockDesktopDir: (() => Promise<void>) | undefined;
+    const f = await fixture(async () => {
+      if (mode === "double-create") {
+        const s = step++;
+        if (s === 0) return response({ name: "thread_switch", input: { action: "create" } }, "", "dc-1");
+        if (s === 1) return response({ name: "thread_switch", input: { action: "create" } }, "", "dc-2");
+        return response(undefined, "已准备好单个新对话。");
+      }
+      if (mode === "switch-fault") {
+        const s = step++;
+        if (s === 0) return response({ name: "thread_switch", input: { action: "select", threadId: targetId } }, "", "sf-1");
+        await lockDesktopDir?.();
+        return response(undefined, "已登记切回原对话。");
+      }
+      return response(undefined, "常规回复。");
+    });
+    const desktopDir = join(f.applicationHome, "desktop");
+    lockDesktopDir = async () => {
+      await chmod(desktopDir, 0o500);
+    };
+    try {
+      await f.bind();
+      const threadA = f.host.info().threadId;
+      await f.gateway.receive(update(2, "差旅报销初始话题"));
+      await until(() => f.store.snapshot().deliveries.find((x) => x.key === "result:42:2")?.state === "submitted");
+
+      // 1) Calling thread_switch({ action: "create" }) twice in one Run registers only ONE new Thread in desktop-identity.json.
+      const countBeforeDouble = (await f.host.listThreads()).length;
+      mode = "double-create";
+      step = 0;
+      await f.host.current.run("新开一个对话");
+      await until(() => f.host.channelSnapshot().snapshot.state.kind === "idle" && f.host.info().threadId !== threadA);
+      const threadB = f.host.info().threadId;
+      assert.equal((await f.host.listThreads()).length, countBeforeDouble + 1);
+
+      mode = "normal";
+      await f.host.current.run("第二条对话标题内容");
+      await until(() => f.host.channelSnapshot().snapshot.state.kind === "idle");
+
+      // 2) Post-Run applySwitch disk fault on a Desktop Run surfaces Desktop error without sending unsolicited Telegram notices.
+      targetId = threadA;
+      const tgSentBeforeDesktopFault = f.sent.length;
+      const errorsBefore = f.events.filter((e) => e.type === "error").length;
+      mode = "switch-fault";
+      step = 0;
+      try {
+        await f.host.current.run("桌面切回旧对话");
+        await until(() => f.events.filter((e) => e.type === "error").length > errorsBefore && f.host.channelSnapshot().snapshot.state.kind === "idle");
+      } finally {
+        await chmod(desktopDir, 0o700);
+      }
+      assert.equal(f.host.info().threadId, threadB);
+      assert.equal(f.sent.length, tgSentBeforeDesktopFault, "Desktop Run switch failure must not spam Telegram");
+
+      // 3) Post-Run applySwitch disk fault on a Telegram Run explicitly notifies Telegram that it remained on threadB (with human-facing title, zero UUID).
+      mode = "normal";
+      await f.gateway.receive(update(3, "先在当前对话同步一次"));
+      await until(() => f.store.snapshot().deliveries.find((x) => x.key === "result:42:3")?.state === "submitted");
+      assert.equal(f.store.snapshot().owner?.threadId, threadB);
+
+      mode = "switch-fault";
+      step = 0;
+      try {
+        await f.gateway.receive(update(4, "手机端帮我切回差旅报销对话"));
+        await until(() =>
+          f.store.snapshot().deliveries.find((x) => x.key === "result:42:4")?.state === "submitted" &&
+          f.store.snapshot().deliveries.find((x) => x.key === "switch_failed:42:4")?.state === "submitted" &&
+          f.host.channelSnapshot().snapshot.state.kind === "idle");
+      } finally {
+        await chmod(desktopDir, 0o700);
+      }
+      assert.equal(f.host.info().threadId, threadB);
+      const failureNotice = f.sent.at(-1)!;
+      assert.match(failureNotice, /对话切换未完成，当前所在对话：《第二条对话标题内容》/);
+      assert.equal(failureNotice.includes(threadB), false, "must never leak raw Thread UUID");
+      assert.equal(failureNotice.includes(desktopDir), false, "must never leak internal filesystem path");
+
+      // 4) When Telegram channel is disabled, late switch failure notifications never enqueue deliveries.
+      const run2 = f.store.snapshot().inputs.find((x) => x.key === "42:2")!.runId!;
+      await f.gateway.setEnabled(false);
+      f.gateway.notifyThreadSwitchFailed(run2);
+      await new Promise((done) => setTimeout(done, 20));
+      assert.equal(f.store.snapshot().deliveries.some((x) => x.key === "switch_failed:42:2"), false);
+    } finally {
+      await chmod(desktopDir, 0o700).catch(() => undefined);
       await f.cleanup();
     }
   });
