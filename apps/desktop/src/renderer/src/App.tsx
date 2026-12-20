@@ -1,4 +1,4 @@
-import { ArrowUp, Search, Square } from "lucide-react";
+import { ArrowUp, Search, Settings2, Square } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { userWaitLabel } from "@serika/assistant/browser";
 import {
@@ -6,7 +6,7 @@ import {
   humanFacingTitle, shouldSubmitComposer, steerFailureLabel,
 } from "../../shared/ui-contract.js";
 import { workTaskPhase } from "../../shared/work-tasks.js";
-import { DashboardPane, PAGE_DESCRIPTIONS, PAGE_TITLES } from "./app/dashboard-pane.js";
+import { DashboardPane, PAGE_DESCRIPTIONS } from "./app/dashboard-pane.js";
 import {
   attentionKind, commandError, createRuntimeStore, headerStatus,
   isMockModel, settingsRefreshNeedsRemount, steerReview, UncertainSteerNotice,
@@ -19,19 +19,19 @@ import { createAndStartTask } from "./create-task.js";
 import { MemoryConsolidationNotice, MemoryReferences } from "./formal-memories.js";
 import { homeView as toHomeView } from "./home-view.js";
 import { Icon, SerikaPersona } from "./icons.js";
-import { bindTaskComposer, draftKey, type ConversationDraft } from "./navigation.js";
+import {
+  backFrom, bindTaskComposer, draftKey, pageTitle as personalPageTitle, pagesAfterOpen,
+  type ConversationDraft, type DetailTab, type PersonalPage,
+} from "./navigation.js";
 import {
   AttachmentChooser, AttachmentPreview, clipboardImageFiles, ErrorBanner, mergeChatAttachments,
   PersonalBackToBottom, PersonalConversation, PersonalPromptEditor, PersonalPromptOptions,
   readAttachmentFiles, useChatAttachments,
 } from "./personal/conversation.js";
-import {
-  HerdrSelectionCard, ModelPresetBadge, settingsRouteForInitial,
-  type SettingsListTarget, type SettingsRoute,
-} from "./personal/settings.js";
+import { HerdrSelectionCard, ModelPresetBadge, settingsRouteForInitial, type SettingsRoute } from "./personal/settings.js";
 import { nextComposerText, nextTaskInstruction, type TaskComposerHandoff } from "./personal/tasks-page.js";
 import {
-  clampChatFraction, ConversationSwitcher, detailBackTarget,
+  clampChatFraction, ConversationSwitcher,
   SearchOverlay, useSplitLayout, useTodayBriefFeeds, WorkspaceContextStrip,
 } from "./personal/today.js";
 import { type DesktopLayout } from "./ui-kit/layout.js";
@@ -115,8 +115,9 @@ function AssistantPage({
   const [switchingThread, setSwitchingThread] = useState(false);
   const threadSwitchInFlight = useRef(false);
   const [detailsOpen, setDetailsOpen] = useState(!!initialSettings);
-  const [detailTab, setDetailTab] = useState<keyof typeof PAGE_TITLES>(initialSettings ? "settings" : "home");
+  const [detailTab, setDetailTab] = useState<DetailTab>(initialSettings ? "settings" : "home");
   const [settingsRoute, setSettingsRoute] = useState<SettingsRoute>(settingsRouteForInitial(initialSettings));
+  const [pageStack, setPageStack] = useState<PersonalPage[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const briefFeeds = useTodayBriefFeeds(info?.workspaceRoot != null, automationRefresh, info?.workspaceRoot);
   const [sending, setSending] = useState(false);
@@ -184,9 +185,7 @@ function AssistantPage({
       },
       openTaskResult: (route) => {
         setTaskResultFocus((previous) => ({ ...route, sequence: (previous?.sequence ?? 0) + 1 }));
-        setDetailTab("reminders");
-        setDetailsOpen(true);
-        setMobileDashboard(true);
+        setDetailTab("reminders"); setPageStack([]); setDetailsOpen(true); setMobileDashboard(true);
       },
       settleSentAttachments,
     });
@@ -236,21 +235,13 @@ function AssistantPage({
         return;
       }
       if (searchOpen || event.key !== "Escape" || event.defaultPrevented) return;
-      const parent = detailBackTarget(detailTab);
-      if (detailTab === "settings" && settingsRoute !== "home") {
-        setSettingsRoute("home");
-      } else if (detailsOpen && parent) {
-        setDetailTab(parent);
-      } else if (detailsOpen || mobileDashboard) {
-        setDetailsOpen(false);
-        setMobileDashboard(false);
-      } else {
-        void window.runloom.hide();
-      }
+      if (detailsOpen) goBack();
+      else if (mobileDashboard) setMobileDashboard(false);
+      else void window.runloom.hide();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [detailsOpen, mobileDashboard, searchOpen, detailTab, settingsRoute]);
+  }, [detailsOpen, mobileDashboard, searchOpen, pageStack]);
 
   const submit = useCallback(async () => {
     const line = composerText.trim();
@@ -401,28 +392,27 @@ function AssistantPage({
   const reviewTask = workTasks.tasks.find((task) => workTaskPhase(task) === "needs_review");
   const reviewInCurrentTask = reviewTask !== undefined && workTasks.task?.id === reviewTask.id && workTasks.error === null;
 
-  const openDetails = (tab: typeof detailTab) => {
-    setDetailTab(tab);
+  const showPage = (next: PersonalPage, fresh: boolean) => {
+    setPageStack((stack) => pagesAfterOpen({ stack, current: detailsOpen ? { tab: detailTab, route: settingsRoute } : null, next, fresh }));
+    setDetailTab(next.tab);
+    setSettingsRoute(next.route);
     setDetailsOpen(true);
     setMobileDashboard(true);
     if (!compact) rememberSidebar(true);
   };
-  const openSettings = (route: SettingsListTarget) => {
-    if (route === "records") {
-      openDetails("records");
+  const openDetails = (tab: DetailTab, fresh = false) => showPage({ tab, route: settingsRoute }, fresh);
+  const openSettings = (route: SettingsRoute, fresh = false) => showPage({ tab: "settings", route }, fresh);
+  function goBack() {
+    const { page, stack } = backFrom(pageStack);
+    setPageStack(stack);
+    if (!page) {
+      setDetailsOpen(false);
+      setMobileDashboard(false);
       return;
     }
-    setSettingsRoute(route);
-    openDetails("settings");
-  };
-  const backSettings = () => {
-    if (settingsRoute !== "home") {
-      setSettingsRoute("home");
-      return;
-    }
-    setDetailsOpen(false);
-    setMobileDashboard(false);
-  };
+    setDetailTab(page.tab);
+    setSettingsRoute(page.route);
+  }
   const toggleSidebar = () => {
     if (compact) setMobileDashboard((v) => !v);
     else rememberSidebar(!sidebarOpen);
@@ -464,7 +454,6 @@ function AssistantPage({
       setSwitchingThread(false);
     }
   };
-  const openMemory = () => openDetails("memory");
   const openTask = () => {
     setTaskFocused(true);
     openDetails("tasks");
@@ -484,7 +473,7 @@ function AssistantPage({
     const draft = drafts.get(draftKey({ workspaceRoot: info?.workspaceRoot ?? null, directory: thread.transcriptDirectory, threadId: thread.threadId }));
     return draft?.text ? [[thread.threadId, draft.text] as const] : [];
   }));
-  const pageTitle = !detailsOpen ? conversationTitle : PAGE_TITLES[detailTab];
+  const pageTitle = !detailsOpen ? conversationTitle : personalPageTitle({ tab: detailTab, route: settingsRoute });
   const pageDescription = PAGE_DESCRIPTIONS[detailTab];
 
   const newConversation = async (chatDraft?: string) => {
@@ -573,16 +562,17 @@ function AssistantPage({
     <div className="main-shell">
       <header className="header">
         <span className="personal-name"><SerikaPersona size={42} /></span>
-        <ConversationSwitcher title={conversationTitle} currentThreadId={info?.threadId} threads={threads} drafts={threadDrafts} busy={busy || sending || switchingThread} onSelect={(id) => void selectConversation(id)} onNew={() => void newConversation()} onOpenAll={() => openDetails("threads")} />
+        <ConversationSwitcher title={conversationTitle} currentThreadId={info?.threadId} threads={threads} drafts={threadDrafts} busy={busy || sending || switchingThread} onSelect={(id) => void selectConversation(id)} onNew={() => void newConversation()} onOpenAll={() => openDetails("threads", true)} />
         <span className={`run-state ${status.tone}`} role="status"><span className={`state-dot ${status.tone}`} />{stageLabel}</span>
         <span className="spacer" />
         <button className="personal-mobile-today" type="button" onClick={() => setMobileDashboard(true)}>手札<Icon name="chevron" size={14} /></button>
         {info?.workTasks && !creatingTask && !(detailsOpen && detailTab === "tasks") ? <button className="personal-create-task" type="button" disabled={busy || sending || switchingThread} title={busy ? "本轮结束后可创建新任务" : "在新对话中创建任务"} onClick={() => void openCreateTask()}><Icon name="new-chat" size={15} />创建任务</button> : null}
         {!dashboardOpen ? <button className="personal-sidebar-toggle" type="button" aria-label="搜索" title="搜索" onClick={() => setSearchOpen(true)}><Search size={16} /></button> : null}
+        {!dashboardOpen ? <button className="personal-sidebar-toggle" type="button" aria-label="设置" title="设置" onClick={() => openSettings("home", true)}><Settings2 size={16} /></button> : null}
         <button className="personal-sidebar-toggle" type="button" aria-pressed={dashboardOpen} aria-label={dashboardOpen ? "收起侧栏" : "展开侧栏"} title={dashboardOpen ? "收起侧栏，对话占满窗口" : "展开侧栏"} onClick={toggleSidebar}><Icon name="panel" size={16} /></button>
         <button className="icon-button personal-new-chat" type="button" aria-label="新对话" title="新对话；保留当前草稿" disabled={busy || sending || switchingThread || !info} onClick={() => void newConversation()}><Icon name="new-chat" /></button>
       </header>
-      <WorkspaceContextStrip info={info} onOpenProject={() => openSettings("advanced")} onOpenAutonomy={() => openSettings("shell")} />
+      <WorkspaceContextStrip info={info} onOpenProject={() => openSettings("advanced", true)} onOpenAutonomy={() => openSettings("shell", true)} />
       {isMockModel(info?.modelAlias) || info?.entryMode === "test" ? <div className="model-mode-notice" role="status">{info?.entryMode === "test" ? "隔离测试 · 会话和记忆不属于日用工作区。" : ""}{isMockModel(info?.modelAlias) ? "模拟模型，不会调用真实模型。" : ""}</div> : null}
       {info ? <SavedTaskNotice key={`${info.configPath}:${info.workspaceRoot}`} enabled={!!info.workspaceRoot} workspaceRoot={info.workspaceRoot ?? ""} refreshSequence={automationRefresh} onDismiss={() => runtime.refreshAutomation()} onOpen={(taskId) => {
         const workspaceRoot = info.workspaceRoot;
@@ -590,7 +580,7 @@ function AssistantPage({
         setTaskResultFocus((previous) => ({ taskId, workspaceRoot, sequence: (previous?.sequence ?? 0) + 1 }));
         openDetails("reminders");
       }} /> : null}
-      {info && attention === "none" ? <MemoryConsolidationNotice key={`${info.workspaceRoot}:${info.threadId}`} enabled={info.memory.enabled} busy={busy} quiet={true} running={state.kind === "running" && state.phase === "consolidation"} refreshToken={memoryRefresh} onOpen={openMemory} /> : null}
+      {info && attention === "none" ? <MemoryConsolidationNotice key={`${info.workspaceRoot}:${info.threadId}`} enabled={info.memory.enabled} busy={busy} quiet={true} running={state.kind === "running" && state.phase === "consolidation"} refreshToken={memoryRefresh} onOpen={() => openDetails("memory")} /> : null}
       <div className="attention-region" hidden={attention === "none"}>
         {attention === "unknown" && !reviewInCurrentTask ? <div className="review-notice execution-review" role="status"><Icon name="shield" size={16} /><span>执行效果待核对 · 不会自动重做</span><button className="ghost" onClick={() => {
           if (reviewTask) {
@@ -736,14 +726,14 @@ function AssistantPage({
       }}
       onPointerUp={(e) => { if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId); }} />
     <DashboardPane {...{
-      info, busy, sending, switchingThread, detailsOpen, detailTab, settingsRoute,
+      info, busy, sending, switchingThread, detailsOpen, detailTab, settingsRoute, pageStack,
       initialSettings, initialSettingsError, searchOpen, appearance, onAppearance,
       output, showOutput, setShowOutput, memoryRefresh, contextRefresh, automationRefresh,
       records, recordDetail, traceFocusTool, homeView, briefFeeds, workTasks,
       taskDraft, taskFocused, setTaskFocused, createTaskRequest, taskResultFocus,
       threadDrafts, pageTitle, pageDescription, inspectorKey, inspectorScroll, inspectorPositions,
-      runtime, setDetailsOpen, setDetailTab, setMobileDashboard, setSearchOpen, setError,
-      setInput, inputRef, openDetails, openSettings, backSettings, openMemory, openTask,
+      runtime, setDetailsOpen, setMobileDashboard, setSearchOpen, setError,
+      setInput, inputRef, openDetails, openSettings, goBack, openTask,
       composeTask, applyTaskHandoff, continueBrief, selectConversation, newConversation,
     }} />
     {searchOpen ? <SearchOverlay drafts={threadDrafts} busy={busy || switchingThread} currentThreadId={info?.threadId} onClose={() => setSearchOpen(false)} onOpenThread={(id) => {
