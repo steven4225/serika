@@ -1,5 +1,5 @@
 import type { RendererApi } from "../../shared/ui-contract.js";
-import type { ConversationDraftScope } from "../../shared/conversation-drafts.js";
+import type { ConversationDraftScope } from "../../shared/ui-contract.js";
 import { submitCreation } from "./creation-operation.js";
 
 /** Persist the task and its composer target before attempting execution. Never retry a Run. */
