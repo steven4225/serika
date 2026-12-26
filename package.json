@@ -37,6 +37,8 @@
     "desktop:dev": "pnpm build:runtime && pnpm --filter @serika/desktop dev",
     "desktop:daily": "pnpm --filter @serika/desktop daily",
     "desktop:install": "pnpm --filter @serika/desktop install:local",
+    "desktop:upgrade": "pnpm --filter @serika/desktop upgrade:local",
+    "desktop:rollback": "pnpm --filter @serika/desktop rollback:local",
     "verify:cm6": "node scripts/test-home.mjs --home \"$SERIKA_TEST_HOME\" -- node packages/assistant/scripts/cm-step6-verify.mjs"
   },
   "devDependencies": {

@@ -65,31 +65,29 @@ Electron 前端通过 `createRuntimeApp` + `createAssistantController` 接入后
 # 根目录；默认读取此处未提交的 .env，或传 RUNLOOM_ENV_FILE 的绝对路径。
 pnpm desktop:daily
 pnpm desktop:install
+# 一键升级（构建并校验完整性、保留上一版有效 bundle 指针，空闲时平滑停启已注册的常驻服务）：
+pnpm desktop:upgrade
 ```
 
-安装只生成源码 checkout 依赖的本机入口，不是已公证发行包。首次安装不启动应用或后台服务。原 `~/Applications/Serika.app` 若属于旧 checkout，普通安装会拒绝覆盖；确认原应用空闲、没有待确认操作且草稿已保存，完整退出桌面后，显式迁移：
+安装只生成源码 checkout 依赖的本机入口，不是已公证发行包。`pnpm desktop:install` 仅校验构建并切换 `~/Applications/Serika.app` 软链（不启动应用或后台服务），同时在 `~/Applications/.serika-launcher-state.json` 记录上一版有效 bundle 指针（同版本重复安装或损坏构建不会覆盖既有有效回退目标）。原 `~/Applications/Serika.app` 若属于旧发布目录/旧 checkout，确认原应用空闲、没有待确认操作且草稿已保存，完整退出桌面后显式迁移切版：
 
 ```sh
-pnpm desktop:install --migrate-from /absolute/path/to/runloom-desktop
+pnpm desktop:upgrade -- --migrate-from /absolute/path/to/old-release-checkout
 ```
 
-只替换与参数中的旧 checkout 匹配的 managed symlink，原 bundle 和旧仓原样保留；命令输出旧 bundle 供回滚。userData 仍为 `~/Library/Application Support/@aisdk-agent/desktop`，bundle ID `app.serika.desktop.local`、`serika://` 和数据格式不变，不搬数据、不导入别的 workspace。
+只替换与参数中的旧 checkout 匹配的受控软链，原 bundle 和旧仓原样保留。userData 仍为 `~/Library/Application Support/@aisdk-agent/desktop`，bundle ID `app.serika.desktop.local`、`serika://` 和数据格式不变，不搬数据、不导入别的 workspace。
 
-**已有常驻与任务服务：** 先记录旧设置和路径；确认空闲后显式停用。新入口打开后再显式启用同一工作区的常驻服务及任务服务，沿用已有 env 文件和任务，不重复创建提醒。宿主入口和内置通知 helper 路径会变化；不把“已注册”当作新配置已生效，不自动替换不兼容服务。若暂不切服务，仍可审查/测试本 PR，但日用迁移不能写成已完成。
+**已有常驻与任务服务：** `pnpm desktop:upgrade`（即 `install:local --reload-services`）在停启已注册的 `resident` / `task-worker` LaunchAgent 前会先检查实时套接字状态、番茄钟、锁持有情况以及 `tasks.json` / `work-tasks.json` / `telegram.json` / `execution-records.json` 中的活跃任务与未结算项（如 `needs_review`、`unknown`、`pendingOutcome`）；忙时或未结算时直接拒绝切版，绝不强杀进程，也不会自动启用原本未注册的服务。
 
-**回滚：** 完整退出新桌面、显式停用新路径服务；在主仓根目录调用同一个受测安装函数，使用迁移命令输出的旧 bundle：
+**一键回滚：** 确认桌面已完整退出且当前无运行中任务后，执行显式回滚入口切回上一版有效 bundle（自动校验回退目标构建完整性、更新 LaunchServices 注册并平滑重载已注册的常驻服务）：
 
 ```sh
-node --input-type=module -e '
-import { installLocalLauncher } from "./apps/desktop/scripts/install-local.mjs";
-await installLocalLauncher({
-  desktop: "/absolute/path/to/runloom-desktop",
-  bundle: "/absolute/path/to/runloom-desktop/dist/local-44.4.5/Serika.app",
-  migrateFrom: "/absolute/path/to/aisdk-agent-framework/apps/desktop"
-});'
+pnpm desktop:rollback
+# 若只需切回应用入口软链而不重载 LaunchAgent：
+pnpm desktop:install -- --rollback
 ```
 
-替换示例绝对路径和旧 Electron 版本为输出值，不猜目标。该操作同样校验两边 marker；恢复旧服务参数后重新打开。只恢复入口和服务，不回滚用户数据，不覆盖未经校验的安装。
+回滚只恢复已记录的上一版有效入口和原已注册服务，不回滚用户数据，不覆盖未经校验的安装，也不会在连续执行两次回滚时反向切回刚撤下的版本。
 
 ## Telegram 私聊入口与提醒投递
 

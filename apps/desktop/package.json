@@ -10,6 +10,8 @@
   },
   "scripts": {
     "install:local": "node scripts/install-local.mjs",
+    "upgrade:local": "node scripts/install-local.mjs --reload-services",
+    "rollback:local": "node scripts/install-local.mjs --rollback --reload-services",
     "daily": "node scripts/start-daily.mjs",
     "dev": "node scripts/build-notification-helper.mjs && electron-vite dev",
     "build": "node scripts/build-notification-helper.mjs && electron-vite build",
