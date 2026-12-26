@@ -96,8 +96,8 @@ export function createAiSdkSummarizer(model: LanguageModel): Summarizer {
         system: [
           "You are a context compactor. Return only valid JSON matching the requested schema. Do not invent tool results, file writes, permissions, or current disk state.",
           `The hard output limit is ${maxOutputTokens} tokens INCLUDING JSON syntax and IDs. Aim below ${Math.floor(maxOutputTokens / 2)} tokens so the complete object fits.`,
-          "Write a compact continuation note, not a transcript replay. Merge repeated constraints and repeated successful work on the same artifact. Do not reproduce file bodies, long tool arguments, or every intermediate read. Keep only the evidence IDs needed to support each item.",
-          "Preserve the latest goal, unique constraints, changed decisions, unfinished work and uncertain effects. Do not merge conflicting action statuses or discard an unknown effect. Include every required top-level section; use empty arrays only when there is no evidence.",
+          "Write a compact continuation note, not a transcript replay. Merge repeated constraints and repeated successful work on the same artifact. Do not reproduce file bodies, long tool arguments, or every intermediate read. Keep only the evidence IDs needed to support each item, and never write internal labels (such as checklist or WorkTask), raw UUIDs, or revision numbers inside natural-language text fields.",
+          "Classify strictly across sections: goal holds only the user's current overarching objective; constraints holds explicit prohibitions, boundaries, and unapproved permissions; decisions separates user-confirmed choices (source:user, status:confirmed) from unanswered assistant options/recommendations (source:assistant, status:proposed) and superseded/withdrawn items; pending holds unfinished deliverables plus any concrete options or questions still awaiting the user's reply; actions holds executed or attempted tool calls and unexecuted steps (never merge conflicting statuses or discard unknown effects); files holds inspected or modified paths backed by tool evidence; nextStep holds the immediate concrete action to run next (including what to execute once the user replies to a pending option, or null only when all work and verification are finished). Include every required top-level section; use empty arrays only when there is no evidence.",
         ].join("\n"),
         prompt,
         maxOutputTokens,
@@ -270,7 +270,7 @@ export function validateContextSummary(value: unknown): value is ContextSummaryV
 
 export interface SummaryNormalization {
   field: string;
-  operation: "single_object_to_array" | "unwrap_items";
+  operation: "single_object_to_array" | "unwrap_items" | "string_to_item";
 }
 
 function normalizeSummaryCollections(value: unknown, diagnostics: SummaryNormalization[]): unknown {
@@ -278,7 +278,19 @@ function normalizeSummaryCollections(value: unknown, diagnostics: SummaryNormali
   const raw = { ...value } as Record<string, unknown>;
   for (const field of ["constraints", "pending", "decisions", "actions", "files"]) {
     const entry = raw[field];
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    if (nonEmpty(entry) && (field === "constraints" || field === "pending")) {
+      raw[field] = [{ text: entry.trim() }];
+      diagnostics.push({ field, operation: "string_to_item" });
+      continue;
+    }
+    if (!entry || typeof entry !== "object") continue;
+    if (Array.isArray(entry)) {
+      if ((field === "constraints" || field === "pending") && entry.some(nonEmpty)) {
+        raw[field] = entry.map((item) => nonEmpty(item) ? { text: item.trim() } : item);
+        diagnostics.push({ field, operation: "string_to_item" });
+      }
+      continue;
+    }
     if (Object.keys(entry).length === 1 && "items" in entry && Array.isArray(entry.items)) {
       raw[field] = entry.items;
       diagnostics.push({ field, operation: "unwrap_items" });
@@ -286,6 +298,10 @@ function normalizeSummaryCollections(value: unknown, diagnostics: SummaryNormali
       raw[field] = [entry];
       diagnostics.push({ field, operation: "single_object_to_array" });
     }
+  }
+  if (nonEmpty(raw.nextStep)) {
+    raw.nextStep = { text: raw.nextStep.trim() };
+    diagnostics.push({ field: "nextStep", operation: "string_to_item" });
   }
   return raw;
 }
@@ -346,7 +362,7 @@ export function contextSummaryPrompt(input: {
     "goal is an item {text, evidenceMessageIds}. Each item needs non-empty text and at least one actual message id from the supplied transcript or previous summary. constraints and pending are arrays of items; use [] when there is no evidence. nextStep is an item or null.",
     'Item types: text is a string; evidenceMessageIds and toolCallIds are arrays of strings, never a string or {items:...}. source, status, path and purpose are strings. Emit concrete values, not type names. Type notation only (never copy as output): goal: Item; constraints: Item[]; pending: Item[]; nextStep: Item | null.',
     "decisions, actions, and files use the same item fields (non-empty text and evidenceMessageIds). decisions also need source (user or assistant) and status (confirmed, proposed, superseded, or withdrawn). actions also need status (completed, failed, not_executed, or unknown) and toolCallIds (actual ids, or [] when none). files also need non-empty path and purpose. Use [] for decisions, actions, or files when there is no evidence.",
-    "Preserve the newest user goal, constraints, withdrawals, and decisions. Distinguish confirmed user decisions from assistant proposals. Tool statuses must reflect evidence in the transcript; unknown side effects remain unknown. Do not claim current disk state without a tool result.",
+    "Preserve and carry forward active state from any previous summary unless superseded by newer user instructions or receipts. Keep goal, constraints, decisions, pending, actions, files, and nextStep strictly categorized: goal is the overarching user objective (never background filler or an assistant option); constraints are explicit rules, prohibitions, and unapproved permissions; decisions separate confirmed user choices (source:user, status:confirmed) from unanswered assistant proposals/options (source:assistant, status:proposed — never mark an unconfirmed option as confirmed, and when a later user turn picks an option, record the user choice as confirmed and mark old proposals superseded); pending retains unfinished deliverables AND any concrete options or questions awaiting user reply (keep specific option labels so a short reply such as '选 1' resolves unambiguously); nextStep states the immediate concrete action to execute next (including what to run once the user chooses a pending option, or null only when nothing remains pending). Tool statuses must reflect evidence in the transcript; unknown side effects remain unknown. Do not claim current disk state without a tool result, and never place internal record labels, UUIDs, or revision numbers inside text strings.",
     input.previousSummary === undefined ? "Previous summary: none" : `Previous summary:\n${JSON.stringify(input.previousSummary)}`,
   ].join("\n\n");
 }

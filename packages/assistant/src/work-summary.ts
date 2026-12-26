@@ -303,9 +303,11 @@ function toolFactText(
   return receipt.length > 0 ? `${label} ${description}: ${receipt}` : `${label} ${description}`;
 }
 
-function explicitOk(output: unknown): boolean | undefined {
-  if (!isRecord(output) || typeof output.ok !== "boolean") return undefined;
-  return output.ok;
+function explicitOk(output: unknown, toolName?: string): boolean | undefined {
+  if (!isRecord(output)) return undefined;
+  if (typeof output.ok === "boolean") return output.ok;
+  if (toolName === "capability_status" && Array.isArray(output.modules) && Array.isArray(output.tools)) return true;
+  return undefined;
 }
 
 function toolPath(part: DynamicToolPart): string | undefined {
@@ -360,7 +362,7 @@ function classifyToolPart(
   }
 
   if (part.state !== "output-available") return undefined;
-  const ok = explicitOk(part.output);
+  const ok = explicitOk(part.output, toolName);
   if (ok === true) {
     return {
       ...base,

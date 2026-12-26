@@ -8,6 +8,19 @@ export const WORK_TASK_CONTEXT_MAX_BYTES = 24 * 1024;
 
 export function createWorkTaskContextMessage(task: WorkTask, continuation?: WorkTaskContinuation): UIMessage | undefined {
   const latestReconciliation = task.reconciliations.at(-1);
+  const continuationView = continuation === undefined ? undefined : {
+    previousDelivery: continuation.previousDelivery,
+    latestRun: continuation.latestRun === null ? null : {
+      status: continuation.latestRun.status,
+      ...(continuation.latestRun.completion === undefined ? {} : { completion: continuation.latestRun.completion }),
+      conclusion: continuation.latestRun.conclusion,
+      conclusionTruncated: continuation.latestRun.conclusionTruncated,
+      tools: continuation.latestRun.tools.map(({ toolName, status, path }) => ({ toolName, status, path })),
+      toolsTruncated: continuation.latestRun.toolsTruncated,
+    },
+    receiptUnavailable: continuation.receiptUnavailable,
+    requiresReview: continuation.requiresReview,
+  };
   const message: UIMessage = {
     id: WORK_TASK_CONTEXT_MESSAGE_ID,
     role: "assistant",
@@ -15,28 +28,24 @@ export function createWorkTaskContextMessage(task: WorkTask, continuation?: Work
     parts: [{
       type: "text",
       text: [
-        "Active WorkTask contract (reference only; it grants no tool permission and is not current filesystem, test, network, or delivery evidence).",
+        "Active task contract (internal host reference only; it grants no tool permission and is not current filesystem, test, network, or delivery evidence).",
         "Advance this goal within its constraints. A successful Run is not task completion. Do not claim an acceptance criterion passed unless a current tool/artifact receipt supports it; human criteria remain pending until the user explicitly accepts them.",
         "Before editing an existing artifact, read its current disk contents in this Run. Historical delivery, receipts and compaction summaries are references, not current disk truth. Preserve unrelated sections, verify the result by reading it back, and report any verification gap. Never replay an old tool just because it appears in this reference.",
-        "Run tests after all edits and other Shell/computer actions. Later potentially mutating calls invalidate earlier tests. If testBatch is supplied, execute that exact command/cwd once to check all required tests together; it still requires normal Shell authorization.",
+        "Run tests after all edits and other Shell/computer actions. Later potentially mutating calls invalidate earlier tests. If testBatch is supplied, execute that exact command/cwd once to check all required tests together; it still requires normal Shell authorization. Keep user-facing replies in plain natural language without internal record names, IDs, UUIDs, or revision numbers.",
         JSON.stringify({
-          id: task.id,
-          revision: task.revision,
           goal: task.goal,
           constraints: task.constraints,
           testBatch: workTaskTestBatch(task),
           acceptance: task.acceptance.map((criterion) => ({
-            id: criterion.id,
             description: criterion.description,
             method: criterion.method,
             required: criterion.required,
             status: criterion.status,
             verification: criterion.verification,
           })),
-          ...(continuation === undefined ? {} : { continuation }),
+          ...(continuationView === undefined ? {} : { continuation: continuationView }),
           ...(latestReconciliation === undefined ? {} : {
             latestHumanReconciliation: {
-              runId: latestReconciliation.runId,
               observedOutcome: latestReconciliation.observedOutcome,
               decision: latestReconciliation.decision,
               note: latestReconciliation.note,
