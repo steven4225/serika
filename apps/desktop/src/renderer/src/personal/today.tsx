@@ -1,4 +1,5 @@
 import type { AutomationOverview, AutomationResult, TaskListV3 } from "@serika/assistant";
+import { isSilentTaskCompletion } from "@serika/assistant/browser";
 import { ChevronLeft, ChevronRight, Search, SlidersHorizontal, X } from "lucide-react";
 import React, { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { formatRecordTime } from "../../../shared/execution-records.js";
@@ -729,7 +730,7 @@ export function projectReminderFeeds(overview: AutomationOverview, now: Date): T
 }
 
 export function projectInboxFeeds(list: TaskListV3, now: Date, isDismissed = (_task: TaskListV3["tasks"][number]) => false): TodayFeedInbox[] {
-  return list.tasks.filter((task) => task.acknowledgedAt === null && task.status !== "cancelled" && !isDismissed(task)).slice(0, 6).map((task) => ({
+  return list.tasks.filter((task) => task.acknowledgedAt === null && task.status !== "cancelled" && !isSilentTaskCompletion(task) && !isDismissed(task)).slice(0, 6).map((task) => ({
     eyebrow: feedEyebrow(task.arrangement?.kind), subject: humanFacingTitle(task.resultPreview || task.promptPreview, "定时结果"),
     at: task.finishedAt ?? task.runAt, status: scheduleStatusLabel(task.status, task.runAt, now, task.arrangement?.kind),
     attention: task.status === "pending" && task.error !== null, notification: null,

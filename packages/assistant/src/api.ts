@@ -73,7 +73,7 @@ export { validateRssDocument } from "./rss-subscriptions.js";
 export type { RssAction, RssInbox, RssResult, RssView } from "./rss-subscriptions.js";
 export { formatLocalTaskTime, MODEL_TIME_ZONE } from "./task-instructions.js";
 export { taskNotificationCopy } from "./task-notification-copy.js";
-export { arrangementDisplayStatus, arrangementNeedsAttention } from "./task-lifecycle.js";
+export { arrangementDisplayStatus, arrangementNeedsAttention, isSilentTaskCompletion } from "./task-lifecycle.js";
 export { writeDesktopFrontmost } from "./task-notification-presentation.js";
 export { parseTaskResultLink, taskResultWorkspaceKey } from "./task-result-link.js";
 export { createTaskStore, restoreTaskDocument, validateTaskDocument } from "./task-store.js";

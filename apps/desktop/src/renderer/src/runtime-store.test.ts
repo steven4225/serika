@@ -361,6 +361,12 @@ describe("RuntimeStore state transitions, receipts, history pagination, and star
     const liveEdit: ToolRow = { kind: "tool", key: "ed", toolCallId: "ed", toolName: "edit_file", status: "ok", inputPath: "src/sum.js", fileChange: { before: "a-b", after: "a+b", truncated: false }, receipt: { kind: "file", path: "src/sum.js", bytes: 12 } };
     assert.equal(toolPresentation(liveEdit).status, "返回成功");
     assert.equal(compactWorkSummary([liveEdit], false, false).facts, "修改 1 个文件");
+    const recipeOk: ToolRow = { kind: "tool", key: "rc-ok", toolCallId: "rc-ok", toolName: "recipe_run", status: "ok", exitCode: 0, output: "done" };
+    const recipeFail: ToolRow = { kind: "tool", key: "rc-fail", toolCallId: "rc-fail", toolName: "recipe_run", status: "failed", exitCode: 1, output: "boom" };
+    assert.equal(toolPresentation(recipeOk).name, "运行命令配方");
+    assert.equal(toolPresentation(recipeOk).icon, "terminal");
+    assert.equal(compactWorkSummary([recipeOk], false, false).facts, "1 次命令");
+    assert.match(compactWorkSummary([recipeFail], false, false).notice, /曾有 1 次命令失败/);
     assert.equal(renderToStaticMarkup(createElement(PersonalTool, { row: { ...liveEdit, historical: true } })), renderToStaticMarkup(createElement(PersonalTool, { row: liveEdit })).replaceAll("本次调用", "历史记录"));
 
     const unknownTool: ToolRow = { kind: "tool", key: "sh", toolCallId: "sh", toolName: "shell_exec", status: "unknown", inputCommand: 'printf "<script>x</script>"', exitCode: 0, output: "at /abs/ws/a.js:1" };

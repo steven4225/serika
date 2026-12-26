@@ -27,6 +27,7 @@ import type { ExecutionRunRecord, RendererApi } from "../../shared/ui-contract.j
 import { sanitizeWorkTaskInput, workTaskPhase, type WorkTask, type WorkTaskContinuation, type WorkTaskPhase } from "../../shared/work-tasks.js";
 import { ApprovalCard } from "./approval.js";
 import { createAndStartTask } from "./create-task.js";
+import { recipeUsePrompt } from "./skills-panel.js";
 import {
   inboxPrimaryLine,
   presentHomeTaskItem,
@@ -223,6 +224,26 @@ describe("saved task notice banner, reminder copy, inbox presentation, and Beiji
 
     const cur = saved();
     assert.equal(await readSavedTaskNotice(port([saved({ id: "old", finishedAt: "2026-10-11T10:00:00Z" }), cur])), cur);
+    const rssSilent = saved({
+      id: "rss-silent", finishedAt: "2026-10-11T13:00:00Z", execution: "deterministic", notification: null,
+      arrangement: { kind: "rss-digest", source: "existing-rss-binding", notification: "new-items", declarationVersion: 1 },
+    });
+    const rssFailed = saved({
+      id: "rss-failed", status: "pending", finishedAt: "2026-10-11T14:00:00Z", error: { code: "RSS_FETCH_FAILED", message: "down" },
+      arrangement: { kind: "rss-digest", source: "existing-rss-binding", notification: "new-items", declarationVersion: 1 },
+    });
+    const rssPartial = saved({
+      id: "rss-partial", finishedAt: "2026-10-11T14:30:00Z", execution: "deterministic",
+      notification: { status: "pending", attempts: 0, nextAttemptAt: "2026-10-11T14:30:00Z", error: null },
+      arrangement: { kind: "rss-digest", source: "existing-rss-binding", notification: "new-items", declarationVersion: 1 },
+    });
+    assert.equal(await readSavedTaskNotice(port([cur, rssSilent])), cur);
+    assert.equal(await readSavedTaskNotice(port([cur, rssSilent, rssFailed])), rssFailed);
+    assert.equal(await readSavedTaskNotice(port([cur, rssSilent, rssPartial])), rssPartial);
+    const promptText = recipeUsePrompt({ id: "build-check" }, { description: "运行构建检查" });
+    assert.match(promptText, /运行构建检查/);
+    assert.match(promptText, /build-check/);
+    assert.doesNotMatch(promptText, /[0-9a-f]{32,}|recipe_list|recipe_run/);
     const failNotif = saved({ notification: { status: "failed", attempts: 1, submittedAt: null, error: { code: "ERR", message: "secret" } } as never });
     const bannerHtml = renderToStaticMarkup(createElement(SavedTaskNoticeView, { task: failNotif, onOpen() {}, onDismiss() {} }));
     assert.match(bannerHtml, /系统通知.*失败[\s\S]*打开系统通知设置/);

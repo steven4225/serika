@@ -71,6 +71,12 @@ const goldenCases: readonly GoldenCase[] = [
     output: { ok: true, exitCode: 0, timedOut: false, cancelled: false, output: "passed" },
     golden: { inputCommand: "pnpm test", inputCwd: "apps/desktop", inputPath: undefined, status: "ok", output: "passed", exitCode: 0 },
   },
+  {
+    name: "recipe_run ok", toolName: "recipe_run",
+    input: { id: "build-check", expectedHash: "a".repeat(64) },
+    output: { ok: true, exitCode: 0, timedOut: false, cancelled: false, output: "recipe passed" },
+    golden: { status: "ok", output: "recipe passed", exitCode: 0 },
+  },
 ];
 
 describe("conversation projection, tool golden parity, receipts, and Shell progress", () => {
@@ -135,6 +141,16 @@ describe("conversation projection, tool golden parity, receipts, and Shell progr
     };
     assert.equal((overlayExecutionReceipts(fullFail, [truncRec])[0] as ToolRow).status, "failed");
     assert.equal((overlayExecutionReceipts([], [truncRec])[0] as ToolRow).status, "incomplete");
+    const recipeOkRec: ExecutionToolRecord = {
+      ...truncRec, toolCallId: "rc-ok", toolName: "recipe_run", status: "completed",
+      resultPreview: JSON.stringify({ ok: true, exitCode: 0, timedOut: false, cancelled: false, output: "out-line" }),
+      resultTruncated: false,
+    };
+    const recipeTruncRec: ExecutionToolRecord = { ...recipeOkRec, toolCallId: "rc-trunc", resultTruncated: true };
+    const nonShellRec: ExecutionToolRecord = { ...recipeOkRec, toolCallId: "ns-1", toolName: "read_file" };
+    assert.equal((overlayExecutionReceipts([], [recipeOkRec])[0] as ToolRow).output, "out-line");
+    assert.equal((overlayExecutionReceipts([], [recipeTruncRec])[0] as ToolRow).output, undefined);
+    assert.equal((overlayExecutionReceipts([], [nonShellRec])[0] as ToolRow).output, undefined);
     assert.equal((rowsFromToolActivity([{ toolCallId: "f1", toolName: "edit_file", status: "failed", summary: "", truncated: true, outcomeUnknown: true }])[0] as ToolRow).status, "unknown");
 
     const buf = new ShellProgressBuffer();
@@ -149,6 +165,14 @@ describe("conversation projection, tool golden parity, receipts, and Shell progr
     assert.equal((overlaid[1] as ToolRow).stdout, undefined);
     assert.equal((overlaid[3] as ToolRow).stdout, "live");
     assert.equal((applyShellProgress({ rows: [overlaid[3]!], streaming: "" }, "same", buf).rows[0] as ToolRow).progressTruncated, true);
+
+    const recipeBuf = new ShellProgressBuffer();
+    recipeBuf.apply({ toolCallId: "rc1", sequence: 1, stream: "stdout", text: "recipe-live", truncated: false });
+    const recipeTurn = rowsFromHistory([
+      { id: "u3", role: "user", parts: [{ type: "text", text: "run recipe" }] },
+      { id: "a3", role: "assistant", parts: [{ type: "dynamic-tool", toolName: "recipe_run", toolCallId: "rc1", state: "input-available", input: { id: "build-check" } }] },
+    ]);
+    assert.equal((overlayShellProgress(recipeTurn, recipeBuf)[1] as ToolRow).stdout, "recipe-live");
 
     const root = await mkdtemp(join(tmpdir(), "serika-mem-rec-"));
     let bridge: RuntimeBridge | undefined;

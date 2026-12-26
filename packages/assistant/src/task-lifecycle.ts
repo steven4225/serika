@@ -29,3 +29,21 @@ export function arrangementDisplayStatus(task: {
 }): string {
   return arrangementSettlement(task) ?? task.status;
 }
+
+/** True when a conditional-notification arrangement (e.g. rss-digest new-items) completed deterministically with nothing to notify. */
+export function isSilentTaskCompletion(task: {
+  status: string;
+  arrangement?: { notification: string } | undefined;
+  execution?: "deterministic" | undefined;
+  notification?: unknown | null;
+  silentCompletion?: boolean | undefined;
+}): boolean {
+  if (task.silentCompletion === true) return true;
+  return (
+    task.status === "completed" &&
+    task.arrangement !== undefined &&
+    task.arrangement.notification !== "always" &&
+    task.execution === "deterministic" &&
+    task.notification === null
+  );
+}

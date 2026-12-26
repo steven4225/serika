@@ -132,7 +132,7 @@ const ATTENTION_STATUSES = new Set<ToolRow["status"]>(["unknown", "timed_out", "
 const TOOL_NAMES: Record<string, string> = {
   computer_observe: "观察应用", computer_action: "操作应用", read_file: "读取文件", list_directory: "查看目录",
   search_files: "查找文件", write_file: "写入文件", edit_file: "编辑文件", shell_exec: "运行命令",
-  terminal_exec: "控制本地终端", web_fetch: "读取网页", web_search: "搜索网页", feed_read: "读取订阅",
+  terminal_exec: "控制本地终端", recipe_list: "查看命令配方", recipe_save: "登记命令配方", recipe_run: "运行命令配方", recipe_manage: "管理命令配方", web_fetch: "读取网页", web_search: "搜索网页", feed_read: "读取订阅",
   memory_add: "保存记忆", memory_update: "更新记忆", task_create: "创建提醒", work_task_create: "保存工作任务",
   task_reschedule: "调整提醒", task_cancel: "取消提醒", task_repeat_create: "重复提醒", task_repeat_cancel: "取消重复提醒",
   task_repeat_pause: "暂停重复提醒", task_repeat_resume: "恢复重复提醒", checkpoint_save: "保存进度",
@@ -166,10 +166,10 @@ export function workSummary(rows: readonly ConversationRow[]): { label: string; 
 export function compactWorkSummary(rows: readonly ConversationRow[], running: boolean, waitingForApproval: boolean, waitLabel?: string | null) {
   const tools = rows.filter((row): row is ToolRow => row.kind === "tool");
   const { needsAttention, pending } = workSummary(rows);
-  const commands = tools.filter((row) => row.toolName === "shell_exec" || row.toolName === "terminal_exec").length;
+  const commands = tools.filter((row) => row.toolName === "shell_exec" || row.toolName === "terminal_exec" || row.toolName === "recipe_run").length;
   const changed = new Set(tools.filter((row) => (row.toolName === "write_file" || row.toolName === "edit_file") && row.status === "ok" && row.receipt).map((row) => row.receipt!.path)).size;
-  const failedCommands = tools.filter((row) => (row.toolName === "shell_exec" || row.toolName === "terminal_exec") && row.status === "failed").length;
-  const failedOthers = tools.filter((row) => row.toolName !== "shell_exec" && row.toolName !== "terminal_exec" && row.status === "failed" && !isMissingFile(row)).length;
+  const failedCommands = tools.filter((row) => (row.toolName === "shell_exec" || row.toolName === "terminal_exec" || row.toolName === "recipe_run") && row.status === "failed").length;
+  const failedOthers = tools.filter((row) => row.toolName !== "shell_exec" && row.toolName !== "terminal_exec" && row.toolName !== "recipe_run" && row.status === "failed" && !isMissingFile(row)).length;
   const notices = [
     tools.some((row) => row.status === "unknown") ? "效果未知 · 需人工核对，不自动重做" : "",
     tools.some((row) => row.status === "dispatched") ? "动作已派发 · 待核对" : "",
@@ -194,7 +194,7 @@ export function compactWorkSummary(rows: readonly ConversationRow[], running: bo
 }
 
 export function toolPresentation(row: ToolRow): { name: string; status: string; icon: "terminal" | "memory" | "timer" | "activity"; attention: boolean } {
-  const icon = row.toolName === "shell_exec" || row.toolName === "terminal_exec" ? "terminal"
+  const icon = row.toolName === "shell_exec" || row.toolName === "terminal_exec" || row.toolName === "recipe_run" ? "terminal"
     : row.toolName.startsWith("memory_") ? "memory" : row.toolName.startsWith("task_") ? "timer" : "activity";
   return { name: TOOL_NAMES[row.toolName] ?? row.toolName, status: isMissingFile(row) ? "文件不存在" : TOOL_STATUS_LABELS[row.status], attention: needsAttention(row), icon };
 }
@@ -244,7 +244,7 @@ export function PersonalTool({ row, onTrace, workspaceRoot }: { row: ToolRow; on
   const spoken = reply && (reply.primary !== row.detail || reminderSpeechLine(row.detail) !== null) ? reply.primary : null;
   const path = row.inputPath ?? row.receipt?.path;
   const missing = isMissingFile(row);
-  const shell = row.toolName === "shell_exec";
+  const shell = row.toolName === "shell_exec" || row.toolName === "recipe_run";
   const displayOutput = (text: string) => shell && workspaceRoot ? text.replaceAll(`file://${workspaceRoot}/`, "./").replaceAll(`${workspaceRoot}/`, "./") : text;
   const shortenedOutput = [row.stdout, row.stderr, row.output].some((text) => text !== undefined && displayOutput(text) !== text);
   const status = shell && typeof row.exitCode === "number" && (row.status === "ok" || row.status === "failed")
@@ -254,7 +254,7 @@ export function PersonalTool({ row, onTrace, workspaceRoot }: { row: ToolRow; on
   return <details className={`personal-tool status-${row.status}${missing ? " missing-file" : ""}`} open={view.attention}>
     <summary>
       <span className="personal-tool-mark" aria-hidden="true">{mark}</span>
-      <span className="personal-tool-name">{spoken ?? (shell ? "命令" : view.name)}</span>
+      <span className="personal-tool-name">{spoken ?? (row.toolName === "shell_exec" ? "命令" : view.name)}</span>
       {shell && row.inputCommand ? <code className="personal-tool-command" title={row.inputCommand}>{row.inputCommand}</code> : null}
       {path ? <span className="personal-tool-path" title={path}>{path}</span> : null}
       <span className={`personal-tool-status${row.status === "ok" && !shell ? " serika-sr-only" : ""}`}>{status}</span>

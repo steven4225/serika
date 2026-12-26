@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { creationReceipt, readCreationReceipt, type CreationReceipt } from "./creation-idempotency.js";
 import { acquireFlock } from "./flock.js";
 import { latestOccurrence, nextOccurrence, type Recurrence } from "./recurrence.js";
-import { arrangementNeedsAttention, arrangementSettlement, arrangementWaiting, taskLifecycleStatuses, type TaskLifecycleStatus } from "./task-lifecycle.js";
+import { arrangementNeedsAttention, arrangementSettlement, arrangementWaiting, isSilentTaskCompletion, taskLifecycleStatuses, type TaskLifecycleStatus } from "./task-lifecycle.js";
 import { readStoredWorkTask, WORK_TASK_MAX_ENTRIES, WorkTaskStoreError, type WorkTask } from "./work-task-store.js";
 import { abortReason, throwIfAborted } from "./workspace-path.js";
 
@@ -127,6 +127,7 @@ export interface TaskSummaryV3 {
   recurringTaskId?: string | null;
   arrangement?: TaskArrangement;
   settlement?: "failed" | "interrupted";
+  silentCompletion?: true;
   acknowledgedAt: string | null;
 }
 
@@ -680,6 +681,7 @@ export class WorkspaceTaskStore implements TaskStore, TaskFilePort {
             resultPreview: task.status === "completed" && task.resultText !== null ? preview(task.resultText) : null,
             error: arrangementNeedsAttention(task) && task.error !== null ? { code: task.error.code, messagePreview: preview(task.error.message) } : null,
             ...(arrangementSettlement(task) === null ? {} : { settlement: arrangementSettlement(task)! }),
+            ...(isSilentTaskCompletion(task) ? { silentCompletion: true as const } : {}),
             acknowledgedAt: task.acknowledgedAt ?? null, recurringTaskId: task.recurringTaskId ?? null,
             ...(task.arrangement === undefined ? {} : { arrangement: { ...task.arrangement } }),
           })),
