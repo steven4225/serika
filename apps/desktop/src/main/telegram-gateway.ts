@@ -6,6 +6,7 @@ import {
   MODEL_TIME_ZONE,
   formatCapabilityStatus,
   formatLocalTaskTime,
+  isSilentTaskCompletion,
   readRecurrence,
   reminderSubject,
   reminderWhen,
@@ -1082,7 +1083,7 @@ export class TelegramGateway {
       (route.kind === "recurring" ? task.recurringTaskId !== route.id || Date.parse(task.runAt) < Date.parse(route.fromRunAt) : task.recurringTaskId !== null)) {
       return;
     }
-    if (task.arrangement.kind === "rss-digest" && task.status === "completed" && task.notification === null) return;
+    if (isSilentTaskCompletion(task)) return;
     const label = task.status === "completed" ? "安排已完成"
       : task.attempts.at(-1)?.status === "interrupted" ? "安排中断，未自动重做；请回桌面核对" : "安排执行失败";
     const text = telegramBoundedText(`${label}\n${task.resultText ?? task.error?.message ?? "没有结果正文"}`);

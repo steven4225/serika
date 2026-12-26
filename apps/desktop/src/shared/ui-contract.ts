@@ -9,7 +9,7 @@ import type {
   ReminderConfirmationFields, RssAction, RssInbox, RssResult, RssView, ScheduleSkillInput, ScheduledSkillSaved,
   SelectHerdrTargetInput, SkillResult, SkillRunInput, TaskListV3, TaskRecordV4, resolveTuiModuleConfig,
 } from "@serika/assistant";
-import { contextBudgetStatus, contextBudgetThresholds } from "@serika/assistant/browser";
+import { contextBudgetStatus, contextBudgetThresholds, isSilentTaskCompletion } from "@serika/assistant/browser";
 import type { AgentEvent, RunResult } from "@serika/core";
 import type { UIMessage } from "ai";
 import type { AppBuildInfo } from "./build-identity.js";
@@ -438,8 +438,15 @@ export function moduleNotificationCopy(moduleId: string, message: string): { tit
 }
 
 type SavedResultReader = Pick<RendererApi, "getTaskInbox" | "getScheduledTask">;
-const isTerminalNotice = (task: { status: string; acknowledgedAt: string | null; error: unknown }) =>
-  task.acknowledgedAt === null && (task.status === "completed" || (task.status === "pending" && task.error !== null));
+const isTerminalNotice = (task: {
+  status: string;
+  acknowledgedAt: string | null;
+  error: unknown;
+  arrangement?: { notification: string } | undefined;
+  execution?: "deterministic" | undefined;
+  notification?: unknown | null;
+  silentCompletion?: boolean | undefined;
+}) => task.acknowledgedAt === null && !isSilentTaskCompletion(task) && (task.status === "completed" || (task.status === "pending" && task.error !== null));
 
 export function createTaskNoticeDismissals(storage: Pick<Storage, "getItem" | "setItem">, workspaceRoot: string) {
   const key = `serika:task-notice-dismissed:${workspaceRoot}`;

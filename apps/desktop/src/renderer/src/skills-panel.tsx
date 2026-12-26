@@ -652,6 +652,14 @@ function DreamingPanel({ busy, identity, refreshSequence }: { busy: boolean; ide
   </section>;
 }
 
+export function recipeUsePrompt(
+  recipe: Pick<RecipeEntry, "id">,
+  version: Pick<RecipeEntry["versions"][number], "description">,
+): string {
+  const title = version.description.trim();
+  return `请使用已登记的命令配方「${title}」（${recipe.id}）：先核对当前启用版本，再向我发起本次执行确认；如已停用或命令有变请先告诉我，不要自行修改配方或直接替换命令。`;
+}
+
 export function SkillsPanel({ busy, identity, refreshSequence, onUseRecipe }: { busy: boolean; identity: string; refreshSequence: number; onUseRecipe: (text: string) => void }) {
   const [overview, setOverview] = useState<AutomationOverview | null>(null);
   const [recipes, setRecipes] = useState<RecipeEntry[] | null>(null);
@@ -663,6 +671,8 @@ export function SkillsPanel({ busy, identity, refreshSequence, onUseRecipe }: { 
   const [change, setChange] = useState<RecipeChange | null>(null);
   const generation = useRef(0);
   const inFlight = useRef(false);
+  const context = useRef(identity);
+  context.current = identity;
 
   const reload = async () => {
     const id = ++generation.current;
@@ -683,25 +693,42 @@ export function SkillsPanel({ busy, identity, refreshSequence, onUseRecipe }: { 
   };
 
   useEffect(() => {
+    setChange(null);
+    setOutcome(null);
+    setWorking(false);
+    inFlight.current = false;
     void reload();
-    return () => { generation.current += 1; };
+    const unsubscribe = window.runloom.onMessage((message) => {
+      if ((message.type === "state" && message.state.kind === "idle") || message.type === "result") void reload();
+    });
+    return () => {
+      generation.current += 1;
+      unsubscribe();
+    };
   }, [identity, refreshSequence]);
 
   const act = async (scope: "skill" | "recipe", operation: () => Promise<{ ok: boolean; error?: { message: string } }>, success: string) => {
     if (busy || inFlight.current) return;
+    const captured = context.current;
     inFlight.current = true;
     setWorking(true);
     setOutcome(null);
     try {
       const result = await operation();
+      if (captured !== context.current) return;
       setOutcome({ scope, ok: result.ok, text: result.ok ? success : result.error?.message ?? "未启动，请核对状态。" });
-    } catch {
-      setOutcome({ scope, ok: false, text: "操作结果未确认。请刷新核对，不会自动重试。" });
-    } finally {
-      inFlight.current = false;
-      setWorking(false);
       setChange(null);
       await reload();
+    } catch {
+      if (captured !== context.current) return;
+      setOutcome({ scope, ok: false, text: "操作结果未确认。请刷新核对，不会自动重试。" });
+      setChange(null);
+      await reload();
+    } finally {
+      if (captured === context.current) {
+        inFlight.current = false;
+        setWorking(false);
+      }
     }
   };
 
@@ -725,7 +752,7 @@ export function SkillsPanel({ busy, identity, refreshSequence, onUseRecipe }: { 
       {outcomeFor("skill")}
     </section>
     <section className="card" aria-label="命令配方">
-      <div className="card-head"><span>命令配方</span></div>
+      <div className="card-head"><span>命令配方</span><button type="button" className="btn-secondary" disabled={working} onClick={() => void reload()}>刷新配方</button></div>
       <p className="hint">复用实测成功后登记的命令模板，每次执行仍需批准。</p>
       {recipeError ? <p className="error" role="status">{recipeError}</p> : recipes && !recipes.length ? <p className="hint">还没有命令配方。在对话中完成一个具体任务并测试成功后，可以要求登记以便下次复用。</p> : null}
       {recipes?.map((recipe) => {
@@ -734,7 +761,7 @@ export function SkillsPanel({ busy, identity, refreshSequence, onUseRecipe }: { 
           <strong>{version.description}</strong>
           <p className="hint">命令配方 · {recipe.enabled ? "可用" : "已停用"}</p>
           <div className="memory-actions">
-            <button type="button" className="btn-secondary" disabled={busy || working || !recipe.enabled} onClick={() => onUseRecipe(`请先读取 recipe_list，核对命令配方 ${recipe.id} 当前启用且 hash 为 ${recipe.activeHash}，再请求我批准本次 recipe_run。版本不匹配或已停用请停止，不要修改配方或替换命令。`)}>在新对话中使用</button>
+            <button type="button" className="btn-secondary" disabled={busy || working || !recipe.enabled} onClick={() => onUseRecipe(recipeUsePrompt(recipe, version))}>在新对话中使用</button>
             <button type="button" className={recipe.enabled ? "btn-danger" : "btn-secondary"} disabled={busy || working} onClick={() => setChange({ id: recipe.id, expectedRevision: recipe.revision, action: recipe.enabled ? "disable" : "enable" })}>{recipe.enabled ? "停用…" : "启用…"}</button>
           </div>
           <details className="capability-technical"><summary>命令、来源与历史版本</summary>

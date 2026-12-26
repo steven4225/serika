@@ -77,7 +77,7 @@ import { createComputerModule } from "./modules/computer-module.js";
 import { createThreadNavigationModule, type ThreadNavigationHost } from "./modules/thread-navigation-module.js";
 import { assembleMcp } from "./modules/mcp-module.js";
 import { capabilityStatus, formatCapabilityStatus, formatCapabilitySummary, scrubCapabilityTools, type CapabilityStatus } from "./capability-status.js";
-import { RecipeStore } from "./recipe-store.js";
+import { RecipeStore, resolveRecipeWorkspace } from "./recipe-store.js";
 import { createRecipeModule } from "./modules/recipe-module.js";
 import { createTaskStore } from "./task-store.js";
 import { createWorkTaskStore, type WorkTask, type WorkTaskStore } from "./work-task-store.js";
@@ -316,7 +316,10 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
   let invalidateTranscriptView = () => {};
   const transcript = createTranscriptAccess({ store, threadId, memory: memoryStore, invalidated: () => invalidateTranscriptView() });
   const executionRecords = createExecutionRecordStore(directory);
-  const recipes = tuiMode && shellEnabled && projectDirectory ? new RecipeStore(projectDirectory, dataPaths!.recipes) : undefined;
+  const recipeWorkspace = tuiMode && shellEnabled && moduleConfig
+    ? resolveRecipeWorkspace({ projectDirectory, authorizedDirectories: moduleConfig.authorizedDirectories })
+    : undefined;
+  const recipes = recipeWorkspace ? new RecipeStore(recipeWorkspace, dataPaths!.recipes) : undefined;
   let usageEnabled = false;
   let toolRegistry: ToolRegistry | undefined;
   const toolMetadata = (name: string) => toolRegistry?.metadata(name);
@@ -382,6 +385,17 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
   };
   const mcp = tuiMode && moduleConfig ? await assembleMcp({ servers: moduleConfig.mcpServers, env }) : undefined;
 
+  const shellModuleOptions = tuiMode && moduleConfig ? {
+    directories: directoryAccess,
+    ...(shellSandbox === undefined ? {} : { sandbox: shellSandbox }),
+    ...(seatbeltRunner ? { seatbelt: { active: seatbeltRun, runner: seatbeltRunner } } : {}),
+    timeoutMs: !moduleConfig.shellSandbox && (desktopAutonomyEnabled || (moduleConfig.telegramAutonomy && options.authorizeTelegramAutonomy))
+      ? AUTONOMOUS_SHELL_TIMEOUT_MS
+      : moduleConfig.shellTimeoutMs,
+    commandTimeoutMs: () => autonomousRun() ? AUTONOMOUS_SHELL_TIMEOUT_MS : moduleConfig.shellTimeoutMs,
+    onProgress: notifyShellProgress,
+  } : undefined;
+
   let moduleHost: ReturnType<typeof createModuleHost> | undefined;
   try {
     moduleHost = tuiMode ? createModuleHost([
@@ -390,16 +404,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
       ...(moduleConfig!.enabled["read-file"] && moduleConfig!.authorizedDirectories.length > 0
         ? [createReadFileModule(directoryAccess, projectDirectory)]
         : []),
-      ...(shellEnabled && moduleConfig!.authorizedDirectories.length > 0 ? [createShellModule(projectDirectory, {
-        directories: directoryAccess,
-        ...(shellSandbox === undefined ? {} : { sandbox: shellSandbox }),
-        ...(seatbeltRunner ? { seatbelt: { active: seatbeltRun, runner: seatbeltRunner } } : {}),
-        timeoutMs: !moduleConfig!.shellSandbox && (desktopAutonomyEnabled || (moduleConfig!.telegramAutonomy && options.authorizeTelegramAutonomy))
-          ? AUTONOMOUS_SHELL_TIMEOUT_MS
-          : moduleConfig!.shellTimeoutMs,
-        commandTimeoutMs: () => autonomousRun() ? AUTONOMOUS_SHELL_TIMEOUT_MS : moduleConfig!.shellTimeoutMs,
-        onProgress: notifyShellProgress,
-      })] : []),
+      ...(shellEnabled && moduleConfig!.authorizedDirectories.length > 0 ? [createShellModule(projectDirectory, shellModuleOptions!)] : []),
       ...(moduleConfig!.enabled.terminal && options.desktopAutonomyHost ? [createTerminalModule({
         directory: projectDirectory!, targets: foregroundHerdr!, directories: directoryAccess,
         timeoutMs: moduleConfig!.shellTimeoutMs, onProgress: notifyShellProgress,
@@ -408,7 +413,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
       ...(mcp?.module ? [mcp.module] : []),
       ...(recipes ? [createRecipeModule({
         store: recipes, records: executionRecords, threadId, currentRun: executionRecordAdapter.currentRun,
-        shell: { timeoutMs: moduleConfig!.shellTimeoutMs, onProgress: notifyShellProgress, ...(shellSandbox ? { sandbox: shellSandbox } : {}) },
+        shell: shellModuleOptions!,
       })] : []),
       ...(webEnabled ? [createWebModule({ searchEnabled: webSearchEnabled, feedEnabled: webFeedEnabled })] : []),
       ...(memoryEnabled ? [createMemoryModule(memoryStore!, () => transcript.read(), {

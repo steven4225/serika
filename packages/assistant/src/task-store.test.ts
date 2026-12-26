@@ -38,6 +38,7 @@ import { rollbackTaskCopy, upgradeTaskCopy } from "./task-store-upgrade.js";
 import {
   createTaskStore,
   restoreTaskDocument,
+  RSS_DIGEST_TASK_PROMPT,
   TASK_LIST_MAX_LIMIT,
   TASK_PROMPT_MAX_BYTES,
   TASK_WORKER_LOCK_FILE_NAME,
@@ -463,6 +464,32 @@ describe("TaskStore durability, lifecycle & recurrence", () => {
     assert.equal(ack.ok, true);
     assert.deepEqual(await store.acknowledge("done"), ack);
     assert.equal(errCode(await store.acknowledge("sched")), "TASK_NOT_ACKNOWLEDGEABLE");
+
+    // Silent deterministic conditional completion marks silentCompletion in list() without forging acknowledgedAt,
+    // while failed, LLM-run, partial-error-notified, and reminder tasks stay non-silent.
+    const rssArr = { kind: "rss-digest" as const, source: "existing-rss-binding" as const, notification: "new-items" as const, declarationVersion: 1 as const };
+    const silentFile = join(root, ".runloom/tasks-silent.json");
+    const doneAttempt = (runId: string | null, finishedAt: string) => [{ number: 1, runId, startedAt: "2026-09-10T00:00:00.000Z", finishedAt, status: "completed" as const, error: null }];
+    await writeFile(silentFile, JSON.stringify({
+      version: 5,
+      recurringTasks: [{ id: "rss-1", prompt: RSS_DIGEST_TASK_PROMPT, recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" }, status: "active", createdAt: "2026-09-09T00:00:00.000Z", nextRunAt: "2026-09-12T01:00:00.000Z", arrangement: rssArr }],
+      tasks: [
+        baseTaskRecord({ id: "rss-silent", prompt: RSS_DIGEST_TASK_PROMPT, recurringTaskId: "rss-1", status: "completed", execution: "deterministic", runId: null, notification: null, arrangement: rssArr, resultText: "没有新条目", finishedAt: "2026-09-11T00:10:00.000Z", attempts: doneAttempt(null, "2026-09-11T00:10:00.000Z") }),
+        baseTaskRecord({ id: "rss-llm", prompt: RSS_DIGEST_TASK_PROMPT, recurringTaskId: "rss-1", status: "completed", runId: "r-llm", notification: null, arrangement: rssArr, resultText: "新条目", finishedAt: "2026-09-11T00:11:00.000Z", attempts: doneAttempt("r-llm", "2026-09-11T00:11:00.000Z") }),
+        baseTaskRecord({ id: "rss-partial", prompt: RSS_DIGEST_TASK_PROMPT, recurringTaskId: "rss-1", status: "completed", execution: "deterministic", runId: null, notification: { status: "pending", attempts: 0, nextAttemptAt: "2026-09-11T00:12:00.000Z", error: null }, arrangement: rssArr, resultText: "部分失败", finishedAt: "2026-09-11T00:12:00.000Z", attempts: doneAttempt(null, "2026-09-11T00:12:00.000Z") }),
+        baseTaskRecord({ id: "rss-fail", prompt: RSS_DIGEST_TASK_PROMPT, recurringTaskId: "rss-1", status: "pending", runId: null, notification: null, arrangement: rssArr, error: { code: "RSS_FETCH_FAILED", message: "down" }, finishedAt: "2026-09-11T00:13:00.000Z", attempts: [{ number: 1, runId: null, startedAt: "2026-09-10T00:00:00.000Z", finishedAt: "2026-09-11T00:13:00.000Z", status: "failed", error: { code: "RSS_FETCH_FAILED", message: "down" } }] }),
+        baseTaskRecord({ id: "rem-det", status: "completed", execution: "deterministic", runId: null, notification: null, arrangement: { kind: "reminder", source: "none", notification: "always", declarationVersion: 1 }, resultText: "喝水", finishedAt: "2026-09-11T00:14:00.000Z", attempts: doneAttempt(null, "2026-09-11T00:14:00.000Z") }),
+      ],
+    }));
+    const silentStore = createTaskStore(silentFile);
+    const silentInbox = await silentStore.list({ inbox: true, limit: 50 });
+    assert.equal(silentInbox.ok, true, silentInbox.ok ? "" : `${silentInbox.error.code}: ${silentInbox.error.message}`); if (!silentInbox.ok) return;
+    const byId = new Map(silentInbox.value.tasks.map((x) => [x.id, x]));
+    assert.equal(byId.get("rss-silent")?.silentCompletion, true);
+    assert.equal(byId.get("rss-silent")?.acknowledgedAt, null);
+    for (const id of ["rss-llm", "rss-partial", "rss-fail", "rem-det"]) {
+      assert.equal(byId.get(id)?.silentCompletion, undefined, `${id} must not be marked silentCompletion`);
+    }
   });
 
   it("serializes concurrent processes, releases flock after SIGKILL, and aborts lock waits", async () => {

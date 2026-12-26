@@ -236,6 +236,142 @@ describe("recipe store & end-to-end acceptance", () => {
       assert.deepEqual(await new RecipeStore(bWs, join(bWs, ".runloom/recipes.json")).list(sig()), []);
     } finally { await badCtrl.shutdown(); }
   });
+
+  it("supports desktop default projectDirectory: null, canonicalizes absolute/home cwd, enforces directoryAccess, and rejects adversarial inputs", async () => {
+    const root = await makeDir("serika-rec-d10-");
+    const wsA = await realpath(join(root, "wsA").trim()).catch(async () => { await mkdir(join(root, "wsA")); return realpath(join(root, "wsA")); });
+    const sub = join(wsA, "sub"); await mkdir(sub);
+    const wsB = join(root, "wsB"); await mkdir(wsB);
+    const dataDir = join(root, "data"); await mkdir(dataDir);
+    const cfg = join(root, "config.json");
+    const writeCfg = (body: Record<string, unknown>) => writeFile(cfg, JSON.stringify({ version: 2, ...body }));
+
+    // 1. Authorized directory list empty -> recipes withheld even if projectDirectory is set
+    await writeCfg({ projectDirectory: wsA, authorizedDirectories: [], modules: { shell: { enabled: true } } });
+    const emptyCtrl = createAssistantController(await createRuntimeApp({ directory: join(root, "tr-empty"), assistant: { dataDirectory: dataDir, threadId: "empty", configPath: cfg }, modelAlias: "s", model: new MockLanguageModelV3({ doStream: async () => streamOf() }), env: {}, cwd: root, output: new PassThrough().resume() }));
+    try {
+      const listed = await emptyCtrl.recipes.list();
+      assert.equal(listed.ok, false);
+      if (!listed.ok) { assert.equal(listed.error.code, "RECIPE_UNAVAILABLE"); assert.match(listed.error.message, /授权目录/); }
+    } finally { await emptyCtrl.shutdown(); }
+
+    // 2. Multiple authorized directories with projectDirectory: null -> recipes withheld with clear message
+    await writeCfg({ projectDirectory: null, authorizedDirectories: [{ path: wsA, access: "readwrite" }, { path: wsB, access: "readwrite" }], modules: { shell: { enabled: true } } });
+    const multiCtrl = createAssistantController(await createRuntimeApp({ directory: join(root, "tr-multi"), assistant: { dataDirectory: dataDir, threadId: "multi", configPath: cfg }, modelAlias: "s", model: new MockLanguageModelV3({ doStream: async () => streamOf() }), env: {}, cwd: root, output: new PassThrough().resume() }));
+    try {
+      const listed = await multiCtrl.recipes.list();
+      assert.equal(listed.ok, false);
+      if (!listed.ok) { assert.equal(listed.error.code, "RECIPE_UNAVAILABLE"); assert.match(listed.error.message, /多个目录/); }
+    } finally { await multiCtrl.shutdown(); }
+
+    // 3. Desktop default Home mode (projectDirectory: null + single authorized directory): absolute cwd save + canonical storage + live directoryAccess enforcement
+    await writeCfg({ projectDirectory: null, authorizedDirectories: [{ path: wsA, access: "readwrite" }], modules: { shell: { enabled: true } } });
+    const cmd = "printf ok > ran.txt";
+    let step = 0;
+    const app1 = await createRuntimeApp({
+      directory: join(root, "tr-abs"), assistant: { dataDirectory: dataDir, threadId: "abs", configPath: cfg },
+      modelAlias: "s", env: {}, cwd: root, output: new PassThrough().resume(),
+      model: new MockLanguageModelV3({ doStream: async () => {
+        step += 1;
+        if (step === 1) return streamOf({ name: "shell_exec", id: "tested-abs", input: { command: cmd, cwd: sub } });
+        if (step === 2) return streamOf({ name: "recipe_save", id: "save-abs", input: { id: "sub-check", description: "Sub check", command: cmd, cwd: "sub", testCallId: "tested-abs", expectedRevision: 0 } });
+        return streamOf();
+      } }),
+    });
+    const ctrl1 = createAssistantController(app1);
+    ctrl1.subscribe((e) => { if (e.type === "approval") ctrl1.confirm({ approvalId: e.approval.approvalId, decision: "allow" }); });
+    try {
+      assert.ok((await ctrl1.run("save abs")).ok); await settle(ctrl1);
+      assert.equal(await readFile(join(sub, "ran.txt"), "utf8"), "ok");
+      const listed = await ctrl1.recipes.list();
+      assert.equal(listed.ok, true);
+      if (listed.ok) {
+        assert.equal(listed.value.length, 1);
+        assert.equal(listed.value[0]!.versions[0]!.cwd, "sub");
+      }
+      // Stale revision CAS reports RECIPE_CHANGED clearly instead of unconfirmed write
+      const stale = await ctrl1.recipes.change({ id: "sub-check", expectedRevision: 99, action: "disable" });
+      assert.equal(stale.ok, false);
+      if (!stale.ok) {
+        assert.equal(stale.error.code, "RECIPE_CHANGED");
+        assert.doesNotMatch(stale.error.message, /未确认/);
+      }
+    } finally { await ctrl1.shutdown(); }
+
+    // 4. Removing wsA from config.json denies recipe_run via live directoryAccess (no host fallback)
+    const runHash = recipeHash({ id: "sub-check", description: "Sub check", command: cmd, cwd: "sub" });
+    await rm(join(sub, "ran.txt"), { force: true });
+    let runStep = 0;
+    const runOutputs: unknown[] = [];
+    const app2 = await createRuntimeApp({
+      directory: join(root, "tr-revoke"), assistant: { dataDirectory: dataDir, threadId: "revoke", configPath: cfg },
+      modelAlias: "s", env: {}, cwd: root, output: new PassThrough().resume(),
+      model: new MockLanguageModelV3({ doStream: async () => ++runStep === 1 ? streamOf({ name: "recipe_run", id: "rr1", input: { id: "sub-check", expectedHash: runHash } }) : streamOf() }),
+    });
+    const ctrl2 = createAssistantController(app2);
+    ctrl2.subscribe((e) => {
+      if (e.type === "approval") {
+        void writeCfg({ projectDirectory: null, authorizedDirectories: [{ path: wsB, access: "readwrite" }], modules: { shell: { enabled: true } } }).then(() => {
+          ctrl2.confirm({ approvalId: e.approval.approvalId, decision: "allow" });
+        });
+      }
+      if (e.type === "run-event" && e.event.type === "tool.call.completed" && e.event.data.toolName === "recipe_run") runOutputs.push(e.event.data.output);
+    });
+    try {
+      assert.ok((await ctrl2.run("run revoked")).ok); await settle(ctrl2);
+      assert.deepEqual(runOutputs[0], { ok: false, error: { code: "PATH_OUTSIDE_WORKSPACE", message: "Selected directory is not authorized" } });
+      await assert.rejects(readFile(join(sub, "ran.txt"), "utf8"));
+    } finally { await ctrl2.shutdown(); }
+
+    // 5. Direct module checks: ~/ expansion, cross-directory mismatch, traversal/NUL/outside cwd, post-test terminal_exec/herdr_pi_control invalidation
+    await mkdir(join(root, "direct-rec"));
+    const records = createExecutionRecordStore(join(root, "direct-rec"));
+    const directStore = new RecipeStore(wsA, join(root, "direct-recipes.json"));
+    const directDirs = new DirectoryAccess({ load: async () => [{ path: wsA, access: "readwrite" }, { path: wsB, access: "readwrite" }], protectedPaths: [] });
+    const host = createModuleHost([createRecipeModule({ store: directStore, records, threadId: "t", currentRun: () => ({ runId: "r", phase: "primary" }), shell: { directories: directDirs, home: root } })], { notify() {} });
+    const saveTool = host.tools.find((t) => t.metadata.name === "recipe_save")!.tool;
+    const callSave = (input: Record<string, unknown>) => saveTool.execute!({ id: "neg", description: "Neg", command: "true", cwd: ".", testCallId: "ok-call", expectedRevision: 0, ...input } as never, { toolCallId: "sv", messages: [], context: undefined, abortSignal: sig() }) as Promise<{ ok: boolean; error?: { code: string } }>;
+    const seedRun = async (runId: string, tools: { id: string; name: string; input: Record<string, unknown>; shell?: boolean }[]) => {
+      await records.startRun({ runId, threadId: "t", phase: "primary" });
+      for (const item of tools) {
+        await records.recordToolEvent(runId, { id: `${item.id}-1`, runId, threadId: "t", sequence: 1, occurredAt: "2026-10-01T00:00:00.000Z", type: "tool.call.requested", data: { toolCallId: item.id, toolName: item.name, input: item.input } });
+        await records.recordToolEvent(runId, { id: `${item.id}-2`, runId, threadId: "t", sequence: 2, occurredAt: "2026-10-01T00:00:01.000Z", type: "tool.call.started", data: { toolCallId: item.id, toolName: item.name } });
+        await records.recordToolEvent(runId, { id: `${item.id}-3`, runId, threadId: "t", sequence: 3, occurredAt: "2026-10-01T00:00:02.000Z", type: "tool.call.completed", data: { toolCallId: item.id, toolName: item.name, output: item.shell ? { ok: true, exitCode: 0, termination: "exited", signal: null, cancelled: false, timedOut: false, output: "", truncated: false } : { ok: true } } });
+      }
+    };
+    try {
+      // Cross-dir shell_exec({ directory: wsB }) refused in wsA
+      await seedRun("r", [{ id: "cross", name: "shell_exec", input: { command: "true", directory: wsB }, shell: true }]);
+      assert.equal((await callSave({ testCallId: "cross", cwd: "." })).error?.code, "RECIPE_TEST_MISMATCH");
+      assert.equal((await callSave({ testCallId: "cross", cwd: wsB })).error?.code, "RECIPE_INVALID_INPUT");
+      assert.equal((await callSave({ testCallId: "cross", cwd: "../evil" })).error?.code, "RECIPE_INVALID_INPUT");
+      assert.equal((await callSave({ testCallId: "cross", cwd: "sub\0x" })).error?.code, "RECIPE_INVALID_INPUT");
+      assert.deepEqual(await directStore.list(sig()), []);
+
+      // ~/wsA/sub canonicalizes cleanly to "sub"
+      const homeHost = createModuleHost([createRecipeModule({ store: directStore, records, threadId: "t", currentRun: () => ({ runId: "r-home", phase: "primary" }), shell: { directories: directDirs, home: root } })], { notify() {} });
+      try {
+        await seedRun("r-home", [{ id: "tilde", name: "shell_exec", input: { command: "true", cwd: "~/wsA/sub" }, shell: true }]);
+        const saved = await homeHost.tools.find((t) => t.metadata.name === "recipe_save")!.tool.execute!({ id: "tilde-ok", description: "Tilde", command: "true", cwd: "~/wsA/sub", testCallId: "tilde", expectedRevision: 0 } as never, { toolCallId: "sv2", messages: [], context: undefined, abortSignal: sig() }) as { ok: boolean; recipe?: { versions: { cwd: string }[] } };
+        assert.equal(saved.ok, true);
+        assert.equal(saved.recipe?.versions[0]?.cwd, "sub");
+      } finally { homeHost.dispose(); }
+
+      // Post-test terminal_exec and herdr_pi_control invalidate earlier shell test
+      for (const mutator of ["terminal_exec", "herdr_pi_control"] as const) {
+        const staleRunId = `r-stale-${mutator}`;
+        await seedRun(staleRunId, [
+          { id: "ok", name: "shell_exec", input: { command: "true", cwd: "." }, shell: true },
+          { id: "later", name: mutator, input: {} },
+        ]);
+        const staleHost = createModuleHost([createRecipeModule({ store: directStore, records, threadId: "t", currentRun: () => ({ runId: staleRunId, phase: "primary" }), shell: { directories: directDirs, home: root } })], { notify() {} });
+        try {
+          const res = await staleHost.tools.find((t) => t.metadata.name === "recipe_save")!.tool.execute!({ id: "stale", description: "Stale", command: "true", cwd: ".", testCallId: "ok", expectedRevision: 0 } as never, { toolCallId: "sv3", messages: [], context: undefined, abortSignal: sig() }) as { ok: boolean; error?: { code: string } };
+          assert.equal(res.error?.code, "RECIPE_TEST_STALE");
+        } finally { staleHost.dispose(); }
+      }
+    } finally { host.dispose(); }
+  });
 });
 
 describe("skill catalog, hooks, scheduled skills & plan-save", () => {

@@ -190,6 +190,16 @@ describe("personal Today brief, settings routes, spotlight search, header contro
 
     const doneItem = { id: "done", promptPreview: "睡觉", runAt: briefNow.toISOString(), status: "completed", finishedAt: briefNow.toISOString(), resultPreview: "睡", acknowledgedAt: null, error: null };
     assert.deepEqual(projectInboxFeeds({ tasks: [doneItem], truncated: false } as TaskListV3, briefNow, () => true), []);
+    const rssArr = { kind: "rss-digest", source: "existing-rss-binding", notification: "new-items", declarationVersion: 1 } as const;
+    const projected = projectInboxFeeds({
+      tasks: [
+        { ...doneItem, id: "rss-silent", resultPreview: "没有新条目", arrangement: rssArr, silentCompletion: true },
+        { ...doneItem, id: "rss-fail", status: "pending", error: { code: "RSS_FETCH_FAILED", messagePreview: "down" }, resultPreview: null, arrangement: rssArr },
+        doneItem,
+      ],
+      truncated: false,
+    } as TaskListV3, briefNow);
+    assert.deepEqual(projected.map((x) => x.subject), ["睡觉", "睡"]);
     assert.deepEqual(projectReminderFeeds({ scheduled: [doneItem], recurring: [] } as unknown as AutomationOverview, briefNow), []);
 
     const inbox: TodayFeedInbox[] = ["一", "二", "三", "四"].map((s) => ({ eyebrow: "定时结果", subject: s, at: "2026-10-08T00:20:00Z", status: "执行中断", attention: true, notification: "omitted" }));

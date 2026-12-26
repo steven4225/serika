@@ -487,6 +487,7 @@ function AssistantPage({
       await window.runloom.createThread({ preserveDraft: input.length > 0, ...(chatDraft !== undefined ? { chatDraft } : {}) });
       setDetailsOpen(false);
       setMobileDashboard(false);
+      if (chatDraft !== undefined) requestAnimationFrame(() => inputRef.current?.focus());
     } catch {
       setError("新对话未打开，请查看当前会话；不会自动重试。");
     } finally {

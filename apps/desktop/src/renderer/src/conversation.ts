@@ -296,7 +296,7 @@ export function overlayExecutionReceipts(
       : tool.status === "completed" ? (existing?.outcomeSource === "full" ? existing.errorCode : complete ? outputErrorCode(parsed) : undefined) : undefined;
     const metadata = {
       ...receiptInputFields(tool),
-      ...(complete && (tool.toolName === "shell_exec" || tool.toolName === "terminal_exec") ? shellOutputFields(parsed) : {}),
+      ...(complete && (tool.toolName === "shell_exec" || tool.toolName === "terminal_exec" || tool.toolName === "recipe_run") ? shellOutputFields(parsed) : {}),
       recordedAt: tool.requestedAt, ...(tool.fileInput?.path ? { inputPath: tool.fileInput.path } : {}),
     };
     if (index < 0) {
@@ -431,7 +431,7 @@ export function applyEvent(live: LiveRun, event: AgentEvent): LiveRun {
 export function overlayShellProgress(rows: ConversationRow[], buffer: ShellProgressBuffer): ConversationRow[] {
   const turnStart = lastUserTurnStart(rows);
   return rows.map((row, index) => {
-    if (index < turnStart || row.kind !== "tool" || (row.toolName !== "shell_exec" && row.toolName !== "terminal_exec")) return row;
+    if (index < turnStart || row.kind !== "tool" || (row.toolName !== "shell_exec" && row.toolName !== "terminal_exec" && row.toolName !== "recipe_run")) return row;
     const view = buffer.view(row.toolCallId);
     return view === undefined ? row : { ...row, stdout: view.stdout, stderr: view.stderr, progressTruncated: view.truncated };
   });

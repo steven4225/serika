@@ -4,6 +4,7 @@ import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { acquireFlock } from "./flock.js";
+import { isPathWithin } from "./protected-paths.js";
 import { readFileFromWorkspace } from "./read-file.js";
 import { rejectSymlinkComponents, validateWorkspacePath } from "./workspace-path.js";
 
@@ -33,6 +34,18 @@ export class RecipeError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
 }
 function fail(code: string, message: string): never { throw new RecipeError(code, message); }
+
+export function resolveRecipeWorkspace(input: {
+  projectDirectory?: string | null | undefined;
+  authorizedDirectories: readonly { path: string }[];
+}): string | undefined {
+  if (input.authorizedDirectories.length === 0) return undefined;
+  if (input.projectDirectory) {
+    const target = resolve(input.projectDirectory);
+    return input.authorizedDirectories.some(dir => isPathWithin(resolve(dir.path), target)) ? target : undefined;
+  }
+  return input.authorizedDirectories.length === 1 ? resolve(input.authorizedDirectories[0]!.path) : undefined;
+}
 
 /** A bounded workspace-local command catalog, not an installer, permission store or replay queue. */
 export class RecipeStore {
