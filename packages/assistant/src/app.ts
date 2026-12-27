@@ -865,8 +865,9 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
       web: { enabled: webEnabled, searchEnabled: webSearchEnabled },
       report: moduleConfig ? { configPath: moduleConfig.configPath, directory: moduleConfig.projectDirectory } : undefined,
       autoApprove: [
-        input => input.definition.id === PRIMARY_AGENT_ID && seatbeltRun() && input.toolName === "shell_exec" &&
-          moduleHost?.toolModules.get(input.toolName) === "shell",
+        input => input.definition.id === PRIMARY_AGENT_ID && seatbeltRun() &&
+          ((input.toolName === "shell_exec" && moduleHost?.toolModules.get(input.toolName) === "shell") ||
+           (input.toolName === "recipe_run" && moduleHost?.toolModules.get(input.toolName) === "recipes")),
         input => input.definition.id === PRIMARY_AGENT_ID && memoryReaders.some(item => item.metadata.name === input.toolName &&
           registeredTools.find(entry => entry.metadata.name === input.toolName) === item),
         input => input.definition.id === PRIMARY_AGENT_ID && input.toolName === "capability_status" &&
