@@ -1703,4 +1703,147 @@ describe("Telegram WorkTask mobile closeout", () => {
       await f.cleanup();
     }
   });
+
+  it("reports uncertain outcome when channelWorkTaskDecision throws unexpectedly instead of claiming no mutation", async () => {
+    let step = 0;
+    const f = await fixture(async () => {
+      const cur = step++;
+      if (cur === 0) return response({ name: "write_file", input: { path: "thrown.md", content: "draft" } }, "写入完成", "t1");
+      return response(undefined, "交付完成", "t2");
+    });
+    try {
+      await f.bind();
+      const owner = f.store.snapshot().owner!;
+      await f.host.setTelegramAutonomyEnabled({ enabled: true, expectedEnabled: false, expectedOwner: { userId: owner.userId, chatId: owner.chatId, threadId: owner.threadId } });
+      const origChannelRun = f.host.channelRun.bind(f.host);
+      const created = await f.host.current.createWorkTask({
+        goal: "决策抛错不确定结果测试",
+        acceptance: [
+          { id: "file", description: "文件存在", method: "automatic", required: true, verification: { kind: "artifact_exists", path: "thrown.md" } },
+          { id: "human", description: "人工验收", method: "human", required: true, verification: { kind: "human" } },
+        ],
+      });
+      assert.equal(created.ok, true);
+      if (!created.ok) return;
+      f.host.channelRun = async (threadId, text, task, bind, options) => {
+        if (!task) return origChannelRun(threadId, text, task, bind, options);
+        return f.host.channelResumeWorkTask(threadId, { taskId: created.value.id, expectedRevision: created.value.revision }, bind);
+      };
+      await f.gateway.receive(update(2, "任务：决策抛错不确定结果测试"));
+      const prop = f.store.snapshot().deliveries.find((d) => d.key.startsWith("proposal:"))!;
+      await f.gateway.receive(callback(3, f.keyboards.find((k) => k.messageId === prop.messageId)!.markup.inline_keyboard[0]![0]!.callback_data, prop.messageId!));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")?.state === "submitted");
+      const card = f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")!;
+      const acceptData = f.keyboards.find((k) => k.messageId === card.messageId)!.markup.inline_keyboard[0]![0]!.callback_data;
+
+      let decisionCalls = 0;
+      f.host.channelWorkTaskDecision = async () => {
+        decisionCalls += 1;
+        throw new Error("unexpected I/O error after dispatch");
+      };
+      await f.gateway.receive(callback(4, acceptData, card.messageId!));
+      assert.equal(decisionCalls, 1);
+      const reply = f.sent.at(-1)!;
+      assert.match(reply, /不确定/);
+      assert.match(reply, /桌面端/);
+      assert.match(reply, /切勿盲目重试/);
+      assert.equal(reply.includes("未修改完成状态"), false);
+      assert.equal(reply.includes("未标记完成"), false);
+      assert.equal(reply.includes("unexpected I/O error"), false);
+      assert.equal(f.store.snapshot().inputs.find((i) => i.key === "callback:callback-4")?.state, "rejected");
+
+      // Single-use permit was already consumed before dispatch, so a duplicate click cannot re-invoke channelWorkTaskDecision.
+      await f.gateway.receive(callback(5, acceptData, card.messageId!));
+      assert.equal(decisionCalls, 1);
+      assert.equal(f.store.snapshot().inputs.find((i) => i.key === "callback:callback-5")?.state, "rejected");
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+  it("rejects expired work task permits and clears pending transient keyboards before the final part is sent", async () => {
+    let step = 0;
+    const f = await fixture(async () => {
+      const cur = step++;
+      if (cur === 0) return response({ name: "write_file", input: { path: "expired.md", content: "draft" } }, "写入完成", "e1");
+      // Escaped HTML expands past the 3800-char part split while staying within the 2000-char summary cap.
+      return response(undefined, "<&> ".repeat(350), "e2");
+    });
+    try {
+      await f.bind();
+      const owner = f.store.snapshot().owner!;
+      await f.host.setTelegramAutonomyEnabled({ enabled: true, expectedEnabled: false, expectedOwner: { userId: owner.userId, chatId: owner.chatId, threadId: owner.threadId } });
+      const origChannelRun = f.host.channelRun.bind(f.host);
+      const created = await f.host.current.createWorkTask({
+        goal: "过期操作清理临时键盘测试",
+        acceptance: [
+          { id: "file", description: "文件存在", method: "automatic", required: true, verification: { kind: "artifact_exists", path: "expired.md" } },
+          { id: "human", description: "人工验收", method: "human", required: true, verification: { kind: "human" } },
+        ],
+      });
+      assert.equal(created.ok, true);
+      if (!created.ok) return;
+      f.host.channelRun = async (threadId, text, task, bind, options) => {
+        if (!task) return origChannelRun(threadId, text, task, bind, options);
+        return f.host.channelResumeWorkTask(threadId, { taskId: created.value.id, expectedRevision: created.value.revision }, bind);
+      };
+
+      const origSend = f.api.send;
+      let releasePart0!: () => void;
+      let part0Started!: () => void;
+      const part0Paused = new Promise<void>((resolve) => { releasePart0 = resolve; });
+      const part0Seen = new Promise<void>((resolve) => { part0Started = resolve; });
+      let pausedOnce = false;
+      const cardMarkups: Array<unknown> = [];
+      f.api.send = async (chatId, text, signal, format, markup) => {
+        if (!pausedOnce && text.includes("任务已交付，待你验收。")) {
+          pausedOnce = true;
+          cardMarkups.push(markup);
+          part0Started();
+          await part0Paused;
+          return origSend(chatId, text, signal, format, markup);
+        }
+        if (pausedOnce && f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")?.state === "sending") {
+          cardMarkups.push(markup);
+        }
+        return origSend(chatId, text, signal, format, markup);
+      };
+
+      await f.gateway.receive(update(2, "任务：过期操作清理临时键盘测试"));
+      const prop = f.store.snapshot().deliveries.find((d) => d.key.startsWith("proposal:"))!;
+      await f.gateway.receive(callback(3, f.keyboards.find((k) => k.messageId === prop.messageId)!.markup.inline_keyboard[0]![0]!.callback_data, prop.messageId!));
+      await part0Seen;
+
+      const cardDelivery = f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")!;
+      assert.equal((cardDelivery.parts?.length ?? 0) >= 2, true);
+      const code = /验收 ([A-F0-9]{10})/.exec(cardDelivery.text)?.[1];
+      assert.notEqual(code, undefined);
+
+      const taskBefore = await f.host.channelWorkTask(owner.threadId, created.value.id);
+      assert.equal(taskBefore.ok && workTaskPhase(taskBefore.value), "awaiting_acceptance");
+      if (!taskBefore.ok) return;
+
+      // Expire the permit while part 0 is still in flight and the transient keyboard is still buffered.
+      f.advanceTime(30 * 60_000);
+      const expiredAction = f.gateway.receive(update(4, `验收 ${code}`));
+      await until(() => f.store.snapshot().inputs.find((i) => i.key === "42:4")?.state === "rejected");
+
+      releasePart0();
+      await expiredAction;
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")?.state === "submitted");
+
+      const reply = f.store.snapshot().deliveries.find((d) => d.key === "input:42:4")?.text ?? "";
+      assert.match(reply, /已过期/);
+      assert.match(reply, /未修改任务/);
+      // Part 0 and the final part must both go out without the stale transient keyboard after expiration cleanup.
+      assert.equal(cardMarkups.length >= 2, true);
+      assert.equal(cardMarkups.every((markup) => markup === undefined), true);
+
+      const taskAfter = await f.host.channelWorkTask(owner.threadId, created.value.id);
+      assert.equal(taskAfter.ok && workTaskPhase(taskAfter.value), "awaiting_acceptance");
+      assert.equal(taskAfter.ok && taskAfter.value.revision, taskBefore.value.revision);
+    } finally {
+      await f.cleanup();
+    }
+  });
 });
