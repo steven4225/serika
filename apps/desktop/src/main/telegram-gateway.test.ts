@@ -1584,4 +1584,123 @@ describe("Telegram WorkTask mobile closeout", () => {
       await f.cleanup();
     }
   });
+
+  it("fails closed when 续做： is ambiguous across multiple paused task cards without consuming permits", async () => {
+    let calls = 0;
+    const f = await fixture(async () => {
+      calls += 1;
+      if (calls <= 2) return response(undefined, `暂停回复 ${calls}`);
+      return response(undefined, "定向续做完成。");
+    });
+    try {
+      await f.bind();
+      const owner = f.store.snapshot().owner!;
+
+      // Create two live paused task cards in the same Thread (no #pendingTaskReturn set).
+      await f.gateway.receive(update(2, "任务：第一个暂停任务"));
+      const prop1 = f.store.snapshot().deliveries.filter((d) => d.key.startsWith("proposal:")).at(-1)!;
+      await f.gateway.receive(callback(3, f.keyboards.find((k) => k.messageId === prop1.messageId)!.markup.inline_keyboard[0]![0]!.callback_data, prop1.messageId!));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")?.state === "submitted");
+      const task1Id = f.store.snapshot().inputs.find((i) => i.key === "callback:callback-3")!.taskId!;
+      const card1 = f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")!;
+      const code1 = /^task_resume:([A-F0-9]{10})$/.exec(f.keyboards.find((k) => k.messageId === card1.messageId)!.markup.inline_keyboard[0]![0]!.callback_data)![1]!;
+
+      await f.gateway.receive(update(4, "任务：第二个暂停任务"));
+      const prop2 = f.store.snapshot().deliveries.filter((d) => d.key.startsWith("proposal:")).at(-1)!;
+      await f.gateway.receive(callback(5, f.keyboards.find((k) => k.messageId === prop2.messageId)!.markup.inline_keyboard[0]![0]!.callback_data, prop2.messageId!));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-5")?.state === "submitted");
+      const task2Id = f.store.snapshot().inputs.find((i) => i.key === "callback:callback-5")!.taskId!;
+      assert.notEqual(task1Id, task2Id);
+      const card2 = f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-5")!;
+      const code2 = /^task_resume:([A-F0-9]{10})$/.exec(f.keyboards.find((k) => k.messageId === card2.messageId)!.markup.inline_keyboard[0]![0]!.callback_data)![1]!;
+
+      const task1Before = await f.host.channelWorkTask(owner.threadId, task1Id);
+      const task2Before = await f.host.channelWorkTask(owner.threadId, task2Id);
+      assert.equal(task1Before.ok && workTaskPhase(task1Before.value), "paused");
+      assert.equal(task2Before.ok && workTaskPhase(task2Before.value), "paused");
+      if (!task1Before.ok || !task2Before.ok) return;
+
+      const origResume = f.host.channelResumeWorkTask.bind(f.host);
+      let resumeCalls = 0;
+      f.host.channelResumeWorkTask = async (...args) => {
+        resumeCalls += 1;
+        return origResume(...args);
+      };
+
+      await f.gateway.receive(update(6, "续做：补充细节"));
+      const reply = f.sent.at(-1)!;
+      assert.equal(resumeCalls, 0);
+      assert.equal(calls, 2);
+      assert.match(reply, /多个已暂停/);
+      assert.match(reply, /继续执行/);
+      assert.match(reply, /继续任务 短码/);
+      assert.equal(reply.includes(task1Id), false);
+      assert.equal(reply.includes(task2Id), false);
+      assert.equal(reply.includes("revision"), false);
+
+      // Neither task mutated, and permits remain live for explicit targeted resume.
+      const task1After = await f.host.channelWorkTask(owner.threadId, task1Id);
+      const task2After = await f.host.channelWorkTask(owner.threadId, task2Id);
+      assert.equal(task1After.ok && task1After.value.revision, task1Before.value.revision);
+      assert.equal(task2After.ok && task2After.value.revision, task2Before.value.revision);
+      assert.equal(f.store.snapshot().inputs.find((i) => i.key === "42:6")?.state, "rejected");
+
+      await f.gateway.receive(update(7, `继续任务 ${code1}`));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:42:7")?.state === "submitted");
+      assert.equal(resumeCalls, 1);
+      assert.equal(f.store.snapshot().inputs.find((i) => i.key === "42:7")?.taskId, task1Id);
+      assert.notEqual(code1, code2);
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+  it("surfaces WORK_TASK_COMMIT_UNCERTAIN as uncertain outcome requiring desktop verification instead of claiming no-op", async () => {
+    let step = 0;
+    const f = await fixture(async () => {
+      const cur = step++;
+      if (cur === 0) return response({ name: "write_file", input: { path: "uncertain.md", content: "draft" } }, "写入完成", "u1");
+      return response(undefined, "交付完成", "u2");
+    });
+    try {
+      await f.bind();
+      const owner = f.store.snapshot().owner!;
+      await f.host.setTelegramAutonomyEnabled({ enabled: true, expectedEnabled: false, expectedOwner: { userId: owner.userId, chatId: owner.chatId, threadId: owner.threadId } });
+      const origChannelRun = f.host.channelRun.bind(f.host);
+      const created = await f.host.current.createWorkTask({
+        goal: "提交结果不确定测试",
+        acceptance: [
+          { id: "file", description: "文件存在", method: "automatic", required: true, verification: { kind: "artifact_exists", path: "uncertain.md" } },
+          { id: "human", description: "人工验收", method: "human", required: true, verification: { kind: "human" } },
+        ],
+      });
+      assert.equal(created.ok, true);
+      if (!created.ok) return;
+      f.host.channelRun = async (threadId, text, task, bind, options) => {
+        if (!task) return origChannelRun(threadId, text, task, bind, options);
+        return f.host.channelResumeWorkTask(threadId, { taskId: created.value.id, expectedRevision: created.value.revision }, bind);
+      };
+      await f.gateway.receive(update(2, "任务：提交结果不确定测试"));
+      const prop = f.store.snapshot().deliveries.find((d) => d.key.startsWith("proposal:"))!;
+      await f.gateway.receive(callback(3, f.keyboards.find((k) => k.messageId === prop.messageId)!.markup.inline_keyboard[0]![0]!.callback_data, prop.messageId!));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")?.state === "submitted");
+      const card = f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")!;
+      const acceptData = f.keyboards.find((k) => k.messageId === card.messageId)!.markup.inline_keyboard[0]![0]!.callback_data;
+
+      f.host.channelWorkTaskDecision = async () => ({
+        ok: false,
+        error: { code: "WORK_TASK_COMMIT_UNCERTAIN", message: "commit outcome uncertain" },
+      });
+      await f.gateway.receive(callback(4, acceptData, card.messageId!));
+      const reply = f.sent.at(-1)!;
+      assert.match(reply, /不确定/);
+      assert.match(reply, /桌面端/);
+      assert.match(reply, /切勿盲目重试|不要盲目重试|不要重试/);
+      assert.equal(reply.includes("未标记完成"), false);
+      assert.equal(reply.includes("未修改状态"), false);
+      assert.equal(f.store.snapshot().inputs.find((i) => i.key === "callback:callback-4")?.state, "rejected");
+    } finally {
+      await f.cleanup();
+    }
+  });
 });

@@ -1326,8 +1326,18 @@ export class TelegramGateway {
     threadId: string;
     deliveryKey: string;
   }): { permit: WorkTaskCardPermit; keyboard: TelegramKeyboard } {
+    const now = this.now();
+    for (const [code, permit] of this.#workTaskPermits) {
+      if (permit.expiresAt <= now) {
+        this.#transientKeyboards.delete(permit.deliveryKey);
+        this.#workTaskPermits.delete(code);
+      }
+    }
     this.#dropWorkTaskPermitsForTask(input.taskId);
-    const code = shortCode();
+    let code = shortCode();
+    while (this.#workTaskPermits.has(code)) {
+      code = shortCode();
+    }
     const permit: WorkTaskCardPermit = {
       code,
       kind: input.kind,
@@ -1338,7 +1348,7 @@ export class TelegramGateway {
       threadId: input.threadId,
       deliveryKey: input.deliveryKey,
       messageId: null,
-      expiresAt: this.now() + WORK_TASK_PERMIT_TTL_MS,
+      expiresAt: now + WORK_TASK_PERMIT_TTL_MS,
     };
     this.#workTaskPermits.set(code, permit);
     const keyboard: TelegramKeyboard = input.kind === "accept"
@@ -2613,11 +2623,13 @@ export class TelegramGateway {
     }
     if (!decision.ok) {
       return reject(
-        decision.error.code === "WORK_TASK_REVISION_CONFLICT"
-          ? "任务状态已变化，这次操作未生效；请查看最新状态。"
-          : decisionAction === "accept"
-            ? "当前任务未满足验收条件或状态不允许，未标记完成。请核对最新状态。"
-            : "当前任务无法退回续做，未修改状态。请核对最新状态。",
+        decision.error.code === "WORK_TASK_COMMIT_UNCERTAIN"
+          ? "操作结果不确定，可能已生效也可能未生效；请到桌面端核对任务状态，切勿盲目重试。"
+          : decision.error.code === "WORK_TASK_REVISION_CONFLICT"
+            ? "任务状态已变化，这次操作未生效；请查看最新状态。"
+            : decisionAction === "accept"
+              ? "当前任务未满足验收条件或状态不允许，未标记完成。请核对最新状态。"
+              : "当前任务无法退回续做，未修改状态。请核对最新状态。",
       );
     }
     await this.#setInputState(input.key, "finished");
@@ -2672,17 +2684,22 @@ export class TelegramGateway {
       target = { threadId: pending.threadId, taskId: pending.taskId, expectedRevision: pending.expectedRevision };
       this.#dropWorkTaskPermitsForTask(pending.taskId);
     } else if (explicit) {
-      const latestResume = [...this.#workTaskPermits.values()]
-        .filter((p) =>
-          p.kind === "resume" && p.expiresAt > this.now() &&
-          p.ownerId === owner.userId && p.chatId === owner.chatId &&
-          p.threadId === this.#activeThreadId() &&
-          this.store.snapshot().deliveries.find((d) => d.key === p.deliveryKey)?.state === "submitted",
-        )
-        .at(-1);
-      if (latestResume) {
-        target = { threadId: latestResume.threadId, taskId: latestResume.taskId, expectedRevision: latestResume.expectedRevision };
-        this.#dropWorkTaskPermitsForTask(latestResume.taskId);
+      const now = this.now();
+      const activeThreadId = this.#activeThreadId();
+      const deliveries = this.store.snapshot().deliveries;
+      const liveResumes = [...this.#workTaskPermits.values()].filter((p) =>
+        p.kind === "resume" && p.expiresAt > now &&
+        p.ownerId === owner.userId && p.chatId === owner.chatId &&
+        p.threadId === activeThreadId &&
+        deliveries.find((d) => d.key === p.deliveryKey)?.state === "submitted",
+      );
+      if (liveResumes.length > 1) {
+        return reject("当前有多个已暂停的工作任务，无法确定要续做哪一个；请点击对应暂停卡片的“继续执行”，或发送“继续任务 短码”。未修改任何任务。");
+      }
+      if (liveResumes.length === 1) {
+        const resume = liveResumes[0]!;
+        target = { threadId: resume.threadId, taskId: resume.taskId, expectedRevision: resume.expectedRevision };
+        this.#dropWorkTaskPermitsForTask(resume.taskId);
       }
     }
     if (!target) return reject("当前没有待续做的工作任务；未修改任务或启动执行。");
