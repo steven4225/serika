@@ -64,4 +64,4 @@ pnpm test:file apps/desktop/src/main/backup.test.ts
 ```
 
 > [!NOTE]
-> `apps/desktop/src/renderer/src/ui-kit/upstream/` 适配的 ZCode 组件来源固定在 `29628c9acdb81b703bbd4080c207a0e7ce5e276e`，许可与修改记录见 [third-party/zcode/NOTICE.md](third-party/zcode/NOTICE.md)。
+> `apps/desktop/src/renderer/src/personal/conversation.tsx` 等处适配的 ZCode 界面参考来源固定在 `29628c9acdb81b703bbd4080c207a0e7ce5e276e`，许可与修改记录见 [third-party/zcode/NOTICE.md](third-party/zcode/NOTICE.md)。
