@@ -1,7 +1,7 @@
 # Serika 开发导航与核心约束
 
 > 本文件每次会话常驻加载，保持在 **80 行以内**；机械可检规则已下沉至 `pnpm verify` 门禁，新增长期约束须先征得用户同意。
-> 架构全局见 `docs/architecture-v2.md` 与 `docs/adr/`；涉及权限、沙箱、自主执行、网页抓取、Computer Use、Telegram 信任或回执时先核对 `docs/security-invariants.md`（勿读 `docs/legacy/` 历史归档）。
+> 架构全局见 `docs/architecture-v2.md` 与 `docs/adr/`；涉及权限、沙箱、自主执行、网页抓取、Computer Use、Telegram 信任或回执时先核对 `docs/security-invariants.md`。
 
 ## 1. 验证命令路标
 
