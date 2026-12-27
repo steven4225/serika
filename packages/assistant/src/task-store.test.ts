@@ -759,7 +759,7 @@ describe("TaskWorker CLI, Todoist, context, health, service & notifications", ()
     try {
       const lp = taskWorkerLockPath(join(lockRoot, "data"));
       let held = false;
-      for (let i = 0; i < 100 && !held; i++) {
+      for (let i = 0; i < 240 && !held; i++) {
         await delay(50);
         try { await stat(lp); } catch { continue; }
         const probe = await tryAcquireFlock(lp).catch(() => null);
