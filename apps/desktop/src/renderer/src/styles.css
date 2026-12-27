@@ -916,6 +916,58 @@ button.chip { font-size: 12px; padding: 5px 9px; border-color: var(--line); }
 .personal-theme-dark .personal-layout .tok-number { color: #eab27d; }
 .personal-theme-dark .personal-layout .tok-property { color: #90bdf0; }
 
+/* Markdown callouts, diff line tokens, and refined GFM typography. */
+.message-content .md-quote,
+.personal-layout .personal-message .message-content .md-quote { margin: 1em 0; padding: 6px 14px; border-left: 3px solid var(--line-strong); color: var(--muted); background: var(--sunken); border-radius: 0 8px 8px 0; }
+.message-content .md-callout {
+  --callout-accent: var(--blue);
+  --callout-bg: #365c8a10;
+  margin: 1em 0; padding: 11px 15px; border-left: 3px solid var(--callout-accent);
+  border-radius: 0 10px 10px 0; background: var(--callout-bg); color: var(--text);
+}
+.message-content .md-callout-title {
+  margin: 0 0 4px; font-size: 12px; font-weight: 650; line-height: 1.4;
+  letter-spacing: .02em; color: var(--callout-accent);
+}
+.message-content .md-callout-body > :first-child { margin-top: 0; }
+.message-content .md-callout-body > :last-child { margin-bottom: 0; }
+.message-content .md-callout-body p { margin: .55em 0; }
+.message-content .md-callout-note { --callout-accent: #365c8a; --callout-bg: #365c8a10; }
+.message-content .md-callout-tip { --callout-accent: #2b6f4a; --callout-bg: #2b6f4a10; }
+.message-content .md-callout-important { --callout-accent: #6d4c8a; --callout-bg: #6d4c8a10; }
+.message-content .md-callout-warning { --callout-accent: #8a5931; --callout-bg: #8a593112; }
+.message-content .md-callout-caution { --callout-accent: #a04444; --callout-bg: #a0444412; }
+.message-content .table-scroll {
+  overflow: auto; width: 100%; margin: 16px 0; border: 1px solid var(--line-strong);
+  border-radius: 10px; background: var(--surface-soft, transparent);
+}
+.message-content .table-scroll table { font-variant-numeric: tabular-nums; }
+.message-content .table-scroll th,
+.personal-layout .personal-message .message-content .table-scroll th {
+  background: var(--sunken); border-bottom: 1px solid var(--line-strong); color: var(--text);
+}
+.message-content .table-scroll td { border-bottom: 1px solid var(--line); }
+.message-content hr { border: 0; border-top: 1px solid var(--line-strong); margin: 1.5em 0; opacity: .65; }
+.message-content li.task-list-item { list-style: none; margin-left: -18px; }
+.message-content input[type="checkbox"] {
+  width: 14px; height: 14px; margin: 0 7px 0 0; vertical-align: -2px;
+  accent-color: var(--accent); cursor: default;
+}
+.tok-diff-add { background: #2b6f4a1a; color: #225c3c; border-radius: 3px; }
+.tok-diff-del { background: #a044441a; color: #8c3434; border-radius: 3px; }
+.tok-diff-hunk { background: #365c8a16; color: #365c8a; border-radius: 3px; font-weight: 550; }
+.personal-theme-dark .message-content .md-callout-note { --callout-accent: #90bdf0; --callout-bg: #90bdf01a; }
+.personal-theme-dark .message-content .md-callout-tip { --callout-accent: #83d2a4; --callout-bg: #83d2a418; }
+.personal-theme-dark .message-content .md-callout-important { --callout-accent: #c7a8e0; --callout-bg: #c7a8e01a; }
+.personal-theme-dark .message-content .md-callout-warning { --callout-accent: #e3c2a4; --callout-bg: #e3c2a41a; }
+.personal-theme-dark .message-content .md-callout-caution { --callout-accent: #f09898; --callout-bg: #f098981c; }
+.personal-theme-dark .message-content .table-scroll { border-color: var(--line-strong); }
+.personal-theme-dark .personal-layout .personal-message .message-content .table-scroll th,
+.personal-theme-dark .message-content .table-scroll th { background: #ffffff10; border-bottom-color: var(--line-strong); }
+.personal-theme-dark .tok-diff-add { background: #83d2a424; color: #9be0b8; }
+.personal-theme-dark .tok-diff-del { background: #f0989824; color: #f6b0b0; }
+.personal-theme-dark .tok-diff-hunk { background: #90bdf020; color: #a3c8f5; }
+
 /* One button vocabulary across personal-shell surfaces: primary for the single next step, secondary for other actions, danger for removal. */
 .personal-layout button:is(.btn-primary, .btn-secondary, .btn-danger) {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; max-width: 100%;
