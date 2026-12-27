@@ -1367,6 +1367,7 @@ export class TelegramGateway {
     const permit = this.#workTaskPermits.get(code.toUpperCase());
     if (!permit) return undefined;
     if (permit.expiresAt <= this.now()) {
+      this.#transientKeyboards.delete(permit.deliveryKey);
       this.#workTaskPermits.delete(permit.code);
       return undefined;
     }
@@ -2619,7 +2620,7 @@ export class TelegramGateway {
         action: decisionAction,
       });
     } catch {
-      return reject("任务状态未能更新，未修改完成状态；请查看最新状态。");
+      return reject("操作结果不确定，可能已生效也可能未生效；请到桌面端核对任务状态，切勿盲目重试。");
     }
     if (!decision.ok) {
       return reject(
