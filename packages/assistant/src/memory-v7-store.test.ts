@@ -23,7 +23,7 @@ import { memoryPage, validMemoryEdit } from "./memory-management.js";
 import { mergeMemory } from "./memory-merge.js";
 import { memorySnapshot } from "./memory-snapshot.js";
 import type { MemoryEntry, ScopedMemoryStore } from "./memory-types.js";
-import { createMemoryStore, V7MemoryStore, v7Conflicts, type V7Change, type V7Document } from "./memory-v7-store.js";
+import { createMemoryStore, V7MemoryStore, v7Conflicts, validateV7MemoryDocument, type V7Change, type V7Document, type V7Entry } from "./memory-v7-store.js";
 import { bindMemoryWrite, MEMORY_WRITE_RULES } from "./memory-write.js";
 import { SKILL_INSTRUCTIONS_MAX_BYTES } from "./skill-catalog.js";
 
@@ -419,5 +419,236 @@ describe("Memory library, import, receipts, health, merge & management", () => {
       assert.match(extMismatch.diagnostics().error ?? "", /MEMORY_CURSOR_MISMATCH/);
       assert.equal(mismatchCalls, 0);
     } finally { await extMismatch.close(); }
+  });
+});
+
+describe("V7MemoryStore terminal tombstone eviction", () => {
+  const makeEntry = (overrides: Partial<V7Entry> & { id: string }): V7Entry => ({
+    revision: 1,
+    text: `entry-${overrides.id}`,
+    uncertain: false,
+    category: "note",
+    scope: { kind: "user" },
+    pinned: false,
+    state: "active",
+    createdAt: "2026-10-01T00:00:00.000Z",
+    updatedAt: "2026-10-01T00:00:00.000Z",
+    sources: [{ kind: "manual" }],
+    replaces: [],
+    supersededBy: null,
+    withdrawal: null,
+    ...overrides,
+  });
+
+  const baseDoc = (entries: V7Entry[], extra: Partial<V7Document> = {}): V7Document => ({
+    version: 7,
+    lastWrittenAt: "2026-10-20T00:00:00.000Z",
+    entries,
+    excludedSources: [],
+    progress: [],
+    suppressed: [],
+    library: { revision: 0, folders: [], documents: [] },
+    importReceipts: [],
+    ...extra,
+  });
+
+  it("evicts oldest unreferenced tombstones deterministically while preserving active, disabled, and metadata", async () => {
+    const root = await makeDir();
+    const file = join(root, "memory.json");
+    const activeEntries = Array.from({ length: 49 }, (_, i) => makeEntry({ id: `a-${i}` }));
+    const disabledEntry = makeEntry({ id: "disabled-1", state: "disabled", updatedAt: "2020-01-01T00:00:00.000Z" });
+    // Oldest three tombstones exercise timezone-offset comparison, createdAt tie-break, and id tie-break.
+    const oldest = makeEntry({ id: "t-z-oldest", state: "retracted", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T08:00:00.000+08:00" });
+    const secondOldest = makeEntry({ id: "t-a-second", state: "superseded", createdAt: "2026-01-01T00:00:01.000Z", updatedAt: "2026-01-01T01:00:00.000Z" });
+    const thirdOldest = makeEntry({ id: "t-b-third", state: "retracted", createdAt: "2026-01-01T00:00:01.000Z", updatedAt: "2026-01-01T01:00:00.000Z" });
+    const otherTombstones = Array.from({ length: 459 }, (_, i) => makeEntry({
+      id: `t-${String(i).padStart(3, "0")}`,
+      state: i % 2 === 0 ? "superseded" : "retracted",
+      createdAt: "2026-02-01T00:00:00.000Z",
+      updatedAt: new Date(Date.parse("2026-02-01T00:00:00.000Z") + i * 1000).toISOString(),
+    }));
+    const excludedSources = [{ threadId: "t-ex", messageId: "m-ex" }];
+    const suppressed = [{ threadId: "t-sup", messageId: "m-sup", scope: { kind: "user" as const }, identity: { subject: "user", attribute: "city" } }];
+    const progress: V7Document["progress"] = [{ threadId: "t-prog", projectId: "p1", throughMessageId: "m1", prefixHash: "h1", pending: [], retry: null }];
+    const importReceipts: V7Document["importReceipts"] = [{
+      operationId: "op-1", requestHash: "a".repeat(64), threadId: "t-imp", projectId: "p1",
+      items: [{ id: "a-0", status: "saved" }], committedAt: "2026-10-01T00:00:00.000Z",
+    }];
+
+    await writeFile(file, JSON.stringify(baseDoc(
+      [...activeEntries, disabledEntry, oldest, secondOldest, thirdOldest, ...otherTombstones],
+      { excludedSources, suppressed, progress, importReceipts },
+    )));
+
+    const store = new V7MemoryStore(file, "p1");
+    const autoWrite = await store.writeV7([change("自动新增")], undefined, { automatic: true, now: new Date("2026-10-21T00:00:00.000Z") });
+    assert.equal(autoWrite.ok, true);
+    const afterAuto = validateV7MemoryDocument(JSON.parse(await readFile(file, "utf8")));
+    assert.equal(afterAuto.entries.length, 511);
+    assert.equal(afterAuto.entries.some(e => e.id === oldest.id), false);
+    assert.equal(afterAuto.entries.some(e => e.id === secondOldest.id), false);
+    assert.equal(afterAuto.entries.some(e => e.id === thirdOldest.id), true);
+
+    const explicit1 = await store.writeV7([change("显式1")], undefined, { now: new Date("2026-10-21T00:01:00.000Z") });
+    assert.equal(explicit1.ok, true);
+    const afterExp1 = validateV7MemoryDocument(JSON.parse(await readFile(file, "utf8")));
+    assert.equal(afterExp1.entries.length, 512);
+    assert.equal(afterExp1.entries.some(e => e.id === thirdOldest.id), true);
+
+    const explicit2 = await store.writeV7([change("显式2")], undefined, { now: new Date("2026-10-21T00:02:00.000Z") });
+    assert.equal(explicit2.ok, true);
+    const afterExp2 = validateV7MemoryDocument(JSON.parse(await readFile(file, "utf8")));
+    assert.equal(afterExp2.entries.length, 512);
+    assert.equal(afterExp2.entries.some(e => e.id === thirdOldest.id), false);
+    assert.equal(afterExp2.entries.some(e => e.id === disabledEntry.id && e.state === "disabled"), true);
+    for (const active of activeEntries) assert.equal(afterExp2.entries.some(e => e.id === active.id && e.state === "active"), true);
+    assert.deepEqual(afterExp2.excludedSources, excludedSources);
+    assert.deepEqual(afterExp2.suppressed, suppressed);
+    assert.deepEqual(afterExp2.progress, progress);
+    assert.deepEqual(afterExp2.importReceipts, importReceipts);
+
+    // confirmImport and changeLibrary also evict oldest tombstones under pressure
+    const prev = await store.previewImport([{ text: "导入项", kind: "note", scope: { kind: "user" } }]);
+    assert.equal(prev.ok, true);
+    if (!prev.ok) throw new Error("preview failed");
+    const imported = await store.confirmImport({ operationId: "imp-evict", snapshot: prev.value.snapshot, entries: [{ text: "导入项", kind: "note", scope: { kind: "user" } }] }, "t-imp");
+    assert.equal(imported.ok, true);
+    const docAfterImport = validateV7MemoryDocument(JSON.parse(await readFile(file, "utf8")));
+    assert.equal(docAfterImport.entries.length, 512);
+    assert.equal(docAfterImport.entries.some(e => e.id === "t-000"), false);
+
+    const libSaved = await store.changeLibrary({ operation: "save-document", expectedRevision: docAfterImport.library.revision, id: randomUUID(), title: "新文档", folderId: null, text: "文档内容", entries: [] });
+    assert.equal(libSaved.ok, true);
+    const docAfterLib = validateV7MemoryDocument(JSON.parse(await readFile(file, "utf8")));
+    assert.equal(docAfterLib.entries.length, 512);
+    assert.equal(docAfterLib.entries.some(e => e.id === "t-001"), false);
+  });
+
+  it("rejects full active writes and reservation breaches while allowing 512/512 mergeV7 of 3 entries down to 510 active", async () => {
+    const root = await makeDir();
+    const file = join(root, "memory.json");
+    const mergeId = { subject: "user", attribute: "pref", value: "concise" };
+    const m1 = makeEntry({ id: "m-1", category: "preference", identity: mergeId, text: "回答要简洁，直接给结论，不要客套", createdAt: "2026-01-01T00:00:00.000Z" });
+    const m2 = makeEntry({ id: "m-2", category: "preference", identity: mergeId, text: "回答要简洁，直接给结论，不要废话", createdAt: "2026-01-02T00:00:00.000Z" });
+    const m3 = makeEntry({ id: "m-3", category: "preference", identity: mergeId, text: "回答要简洁，直接给结论，少用铺垫", createdAt: "2026-01-03T00:00:00.000Z" });
+    const fillers = Array.from({ length: 508 }, (_, i) => makeEntry({ id: `f-${i}` }));
+    const singleTombstone = makeEntry({ id: "t-only", state: "retracted" });
+
+    // 511 active + 1 tombstone: automatic write must still fail closed and leave file untouched
+    const reserveRaw = JSON.stringify(baseDoc([m1, m2, m3, ...fillers, singleTombstone]));
+    await writeFile(file, reserveRaw);
+    const store = new V7MemoryStore(file, null);
+    const autoReserve = await store.writeV7([change("越界自动")], undefined, { automatic: true });
+    assert.equal(autoReserve.ok, false);
+    if (!autoReserve.ok) assert.equal(autoReserve.error.code, "MEMORY_LIMIT_EXCEEDED");
+    assert.equal(await readFile(file, "utf8"), reserveRaw);
+
+    // 512 active: explicit add fails closed with MEMORY_LIMIT_EXCEEDED
+    const fullEntries = [m1, m2, m3, ...fillers, makeEntry({ id: "f-508" })];
+    const fullRaw = JSON.stringify(baseDoc(fullEntries));
+    await writeFile(file, fullRaw);
+    const addFull = await store.writeV7([change("显式满额")]);
+    assert.equal(addFull.ok, false);
+    if (!addFull.ok) assert.equal(addFull.error.code, "MEMORY_LIMIT_EXCEEDED");
+    assert.equal(await readFile(file, "utf8"), fullRaw);
+
+    // 512 active: mergeV7 of 3 entries supersedes members, evicts 1 oldest member, and leaves 510 active
+    const merged = await store.mergeV7({
+      members: [{ id: m1.id, revision: 1 }, { id: m2.id, revision: 1 }, { id: m3.id, revision: 1 }],
+      text: "回答要简洁，直接给结论，不要客套，不要废话，少用铺垫",
+    });
+    assert.equal(merged.ok, true);
+    if (!merged.ok) throw new Error("merge failed");
+    const afterMerge = validateV7MemoryDocument(JSON.parse(await readFile(file, "utf8")));
+    assert.equal(afterMerge.entries.length, 512);
+    assert.equal(afterMerge.entries.filter(e => e.state === "active").length, 510);
+    assert.equal(afterMerge.entries.some(e => e.id === m1.id), false);
+    const mergedEntry = afterMerge.entries.find(e => e.id === merged.value.id)!;
+    assert.deepEqual(mergedEntry.replaces, []);
+
+    const beforeUndo = await readFile(file, "utf8");
+    const undoMerged = await store.writeV7([{ operation: "undo", id: mergedEntry.id, expectedRevision: mergedEntry.revision, source: { kind: "manual" } }]);
+    assert.equal(undoMerged.ok, false);
+    if (!undoMerged.ok) assert.equal(undoMerged.error.code, "MEMORY_REVISION_CONFLICT");
+    assert.equal(await readFile(file, "utf8"), beforeUndo);
+  });
+
+  it("never evicts tombstones referenced by library documents and fails closed when no unreferenced tombstones exist", async () => {
+    const root = await makeDir();
+    const file = join(root, "memory.json");
+    const protectedTombstone = makeEntry({
+      id: "doc-tomb",
+      category: "document",
+      scope: { kind: "project", projectId: "p1" },
+      state: "superseded",
+      updatedAt: "2020-01-01T00:00:00.000Z",
+    });
+    const active = Array.from({ length: 511 }, (_, i) => makeEntry({ id: `a-${i}` }));
+    const rawProtected = JSON.stringify(baseDoc([protectedTombstone, ...active], {
+      library: { revision: 1, folders: [], documents: [{ id: randomUUID(), title: "归档文档", folderId: null, entryIds: [protectedTombstone.id], scope: { kind: "project", projectId: "p1" } }] },
+    }));
+    await writeFile(file, rawProtected);
+
+    const store = new V7MemoryStore(file, "p1");
+    const prev = await store.previewImport([{ text: "导入失败项", kind: "note", scope: { kind: "user" } }]);
+    assert.equal(prev.ok, true);
+    if (!prev.ok) throw new Error("preview failed");
+
+    for (const res of [
+      await store.writeV7([change("禁止挤掉")]),
+      await store.writeV7([change("禁止自动挤掉")], undefined, { automatic: true }),
+      await store.confirmImport({ operationId: "imp-blocked", snapshot: prev.value.snapshot, entries: [{ text: "导入失败项", kind: "note", scope: { kind: "user" } }] }, "t"),
+      await store.changeLibrary({ operation: "save-document", expectedRevision: 1, id: randomUUID(), title: "新文档", folderId: null, text: "内容", entries: [] }),
+    ]) {
+      assert.equal(res.ok, false);
+      if (!res.ok) assert.equal(res.error.code, "MEMORY_LIMIT_EXCEEDED");
+    }
+    assert.equal(await readFile(file, "utf8"), rawProtected);
+
+    // When an unreferenced newer tombstone exists alongside the older library-referenced tombstone, evict only the unreferenced one
+    const unrefNewer = makeEntry({ id: "t-unref", state: "retracted", updatedAt: "2026-09-01T00:00:00.000Z" });
+    await writeFile(file, JSON.stringify(baseDoc([protectedTombstone, unrefNewer, ...active.slice(0, 510)], {
+      library: { revision: 1, folders: [], documents: [{ id: randomUUID(), title: "归档文档", folderId: null, entryIds: [protectedTombstone.id], scope: { kind: "project", projectId: "p1" } }] },
+    })));
+    const added = await store.writeV7([change("仅淘汰未引用")]);
+    assert.equal(added.ok, true);
+    const parsed = validateV7MemoryDocument(JSON.parse(await readFile(file, "utf8")));
+    assert.equal(parsed.entries.some(e => e.id === protectedTombstone.id), true);
+    assert.equal(parsed.entries.some(e => e.id === unrefNewer.id), false);
+  });
+
+  it("prunes evicted IDs from replaces and makes undo fail closed without partial resurrection or dangling IDs", async () => {
+    const root = await makeDir();
+    const file = join(root, "memory.json");
+    const tOld = makeEntry({ id: "t-old", state: "superseded", supersededBy: "a-rep", updatedAt: "2026-01-01T00:00:00.000Z" });
+    const aRep = makeEntry({ id: "a-rep", state: "active", replaces: [tOld.id] });
+    const tMerge1 = makeEntry({ id: "t-m1", state: "superseded", supersededBy: "a-merge", updatedAt: "2026-01-02T00:00:00.000Z" });
+    const tMerge2 = makeEntry({ id: "t-m2", state: "superseded", supersededBy: "a-merge", updatedAt: "2026-09-01T00:00:00.000Z" });
+    const aMerge = makeEntry({ id: "a-merge", state: "active", replaces: [tMerge1.id, tMerge2.id] });
+    const fillers = Array.from({ length: 507 }, (_, i) => makeEntry({ id: `f-${i}` }));
+    await writeFile(file, JSON.stringify(baseDoc([tOld, aRep, tMerge1, tMerge2, aMerge, ...fillers])));
+
+    const store = new V7MemoryStore(file, null);
+    // Automatic write needs 2 free slots, evicting tOld and tMerge1 while keeping tMerge2
+    const autoAdd = await store.writeV7([change("触发双淘汰")], undefined, { automatic: true });
+    assert.equal(autoAdd.ok, true);
+    const rawAfter = await readFile(file, "utf8");
+    const doc = validateV7MemoryDocument(JSON.parse(rawAfter));
+    const entryIds = new Set(doc.entries.map(e => e.id));
+    assert.equal(entryIds.has(tOld.id), false);
+    assert.equal(entryIds.has(tMerge1.id), false);
+    assert.equal(entryIds.has(tMerge2.id), true);
+    for (const entry of doc.entries) {
+      for (const refId of entry.replaces) assert.equal(entryIds.has(refId), true);
+    }
+    assert.deepEqual(doc.entries.find(e => e.id === aRep.id)!.replaces, []);
+    assert.deepEqual(doc.entries.find(e => e.id === aMerge.id)!.replaces, []);
+
+    for (const id of [aRep.id, aMerge.id]) {
+      const undoRes = await store.writeV7([{ operation: "undo", id, expectedRevision: 1, source: { kind: "manual" } }]);
+      assert.equal(undoRes.ok, false);
+      if (!undoRes.ok) assert.equal(undoRes.error.code, "MEMORY_REVISION_CONFLICT");
+    }
+    assert.equal(await readFile(file, "utf8"), rawAfter);
   });
 });
