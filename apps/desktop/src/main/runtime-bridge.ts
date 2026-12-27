@@ -1,7 +1,7 @@
 import { lstat } from "node:fs/promises";
 import { Writable } from "node:stream";
 import {
-  BUILTIN_MODULE_IDS, ExecutionRecordStore, validateChatAttachments,
+  BUILTIN_MODULE_IDS, ExecutionRecordStore, validateChatAttachments, workTaskPhase,
   type AssistantController, type AssistantEvent, type AssistantRunOptions,
   type AutomationDiagnostics, type AutomationScheduleAction, type ChatAttachment, type DreamingChangeInput,
   type ExecutionRunRecord, type HomeSnapshot, type MemoryAction, type MemoryEditInput,
@@ -336,6 +336,75 @@ export class RuntimeBridge {
   async getWorkTask(id: string): Promise<WorkTaskResult<WorkTask>> {
     if (typeof id !== "string" || !id.trim()) return { ok: false, error: { code: "WORK_TASK_INVALID_INPUT", message: "Task id must be non-empty" } };
     return this.#controller.workTasks.get(id);
+  }
+
+  async getWorkTaskForChannel(threadId: string, id: string): Promise<WorkTaskResult<WorkTask>> {
+    if (typeof threadId !== "string" || !threadId.trim() || typeof id !== "string" || !id.trim()) {
+      return { ok: false, error: { code: "WORK_TASK_INVALID_INPUT", message: "Thread id and task id must be non-empty" } };
+    }
+    const found = await this.#app.workTasks?.get(id);
+    if (!found) return { ok: false, error: { code: "WORK_TASK_INVALID_STATE", message: "WorkTask requires a configured workspace" } };
+    if (!found.ok) return found;
+    if (found.value.threadId !== threadId) return { ok: false, error: { code: "WORK_TASK_NOT_FOUND", message: "Work task not found" } };
+    return found;
+  }
+
+  async decideWorkTaskFromChannel(input: {
+    taskId: string;
+    expectedRevision: number;
+    action: "accept" | "request_changes";
+  }): Promise<WorkTaskResult<WorkTask>> {
+    if (
+      typeof input !== "object" || input === null ||
+      typeof input.taskId !== "string" || !input.taskId.trim() ||
+      !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1 ||
+      (input.action !== "accept" && input.action !== "request_changes")
+    ) {
+      return { ok: false, error: { code: "WORK_TASK_INVALID_INPUT", message: "Invalid work task decision input" } };
+    }
+    if (this.#controller.getSnapshot().state.kind !== "idle") {
+      return { ok: false, error: { code: "WORK_TASK_INVALID_STATE", message: "Controller busy; task decision was not queued" } };
+    }
+    const found = await this.#controller.workTasks.get(input.taskId);
+    if (!found.ok) return found;
+    const task = found.value;
+    if (task.threadId !== this.#app.threadId) {
+      return { ok: false, error: { code: "WORK_TASK_NOT_FOUND", message: "Work task not found" } };
+    }
+    if (task.revision !== input.expectedRevision) {
+      return { ok: false, error: { code: "WORK_TASK_REVISION_CONFLICT", message: "Task changed before decision" } };
+    }
+    if (task.effectReviewRequired || workTaskPhase(task) !== "awaiting_acceptance" || !task.delivery) {
+      return { ok: false, error: { code: "WORK_TASK_INVALID_STATE", message: "Task is not awaiting acceptance" } };
+    }
+    if (input.action === "request_changes") {
+      return this.#controller.workTasks.requestChanges({ id: task.id, expectedRevision: task.revision });
+    }
+    if (task.acceptance.some((c) => c.required && c.method === "automatic" && c.status !== "passed")) {
+      return { ok: false, error: { code: "WORK_TASK_INVALID_STATE", message: "Required automatic criteria have not passed" } };
+    }
+    // Record optional human criteria before required ones so completing on the last required criterion records all.
+    const pendingHuman = task.acceptance
+      .filter((c) => c.method === "human" && c.status !== "passed")
+      .sort((a, b) => Number(a.required) - Number(b.required));
+    if (pendingHuman.length === 0) {
+      return { ok: false, error: { code: "WORK_TASK_INVALID_STATE", message: "No pending human acceptance criterion" } };
+    }
+    let current: WorkTaskResult<WorkTask> = { ok: true, value: task };
+    for (const criterion of pendingHuman) {
+      current = await this.#controller.workTasks.recordHumanAcceptance({
+        id: task.id,
+        expectedRevision: current.value.revision,
+        criterionId: criterion.id,
+        decision: "passed",
+      });
+      if (!current.ok) return current;
+      if (workTaskPhase(current.value) !== "awaiting_acceptance") break;
+    }
+    if (current.value.status !== "completed") {
+      return { ok: false, error: { code: "WORK_TASK_INVALID_STATE", message: "Task did not pass final verification" } };
+    }
+    return current;
   }
 
   async getWorkTaskContinuation(input: WorkTaskReadInput): Promise<WorkTaskResult<WorkTaskContinuation>> {

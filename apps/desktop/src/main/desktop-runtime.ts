@@ -4,7 +4,7 @@ import {
   ExecutionRecordStore, MAX_THREAD_SEARCH_QUERY_CHARS, assertExperimentalDataPaths, assistantDataPaths,
   createAssistantController, createPomodoroService, createRuntimeApp, createTaskStore, inspectModelPresets,
   resolveAssistantModel, resolveTuiModuleConfig, selectProject, validateChatAttachments,
-  type ChatAttachment, type PomodoroService, type TaskAutomationHost, type TaskListInput,
+  type ChatAttachment, type PomodoroService, type TaskAutomationHost, type TaskListInput, type WorkTask, type WorkTaskResult,
 } from "@serika/assistant";
 import type { RunRecord } from "@serika/core";
 import type { LanguageModel } from "ai";
@@ -212,6 +212,55 @@ export class DesktopRuntime {
     const thread = (await listDesktopThreads(this.#scope())).find((item) => item.threadId === threadId);
     if (!thread) throw new Error("Telegram 对话未登记到当前工作区");
     return new ExecutionRecordStore(thread.transcriptDirectory).getRun(threadId, runId);
+  }
+  async channelWorkTask(threadId: string, taskId: string): Promise<WorkTaskResult<WorkTask>> {
+    const thread = (await listDesktopThreads(this.#scope())).find((item) => item.threadId === threadId);
+    if (!thread) throw new Error("Telegram 对话未登记到当前工作区");
+    if (!this.#available || this.#changing) {
+      return { ok: false, error: { code: "WORK_TASK_INVALID_STATE", message: "助手连接未恢复，请稍候" } };
+    }
+    return this.#bridge.getWorkTaskForChannel(threadId, taskId);
+  }
+  async channelWorkTaskDecision(
+    threadId: string,
+    input: { taskId: string; expectedRevision: number; action: "accept" | "request_changes" },
+  ): Promise<WorkTaskResult<WorkTask>> {
+    if (
+      typeof threadId !== "string" || !threadId.trim() ||
+      typeof input !== "object" || input === null ||
+      typeof input.taskId !== "string" || !input.taskId.trim() ||
+      !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1 ||
+      (input.action !== "accept" && input.action !== "request_changes")
+    ) {
+      return { ok: false, error: { code: "WORK_TASK_INVALID_INPUT", message: "Invalid work task decision input" } };
+    }
+    let result: WorkTaskResult<WorkTask> = { ok: false, error: { code: "WORK_TASK_INVALID_STATE", message: "Work task decision did not run" } };
+    await this.#replace(() => selectDesktopThread(this.#scope(), threadId), true, undefined, async () => {
+      result = await this.#bridge.decideWorkTaskFromChannel(input);
+    });
+    return result;
+  }
+  async channelResumeWorkTask(
+    threadId: string,
+    input: { taskId: string; expectedRevision: number; instruction?: string },
+    bind: (record: RunRecord, taskId: string) => Promise<void>,
+  ) {
+    let response: Awaited<ReturnType<RuntimeBridge["run"]>> = { ok: false, reason: "starting" };
+    await this.#replace(() => selectDesktopThread(this.#scope(), threadId), true, undefined, async () => {
+      await this.#threadNavigation.withChannelContext({ task: true, forwarded: false }, async () => {
+        this.#sourceBarrier = (record) => bind(record, input.taskId);
+        try {
+          response = await this.#bridge.runWorkTaskFromChannel({
+            id: input.taskId,
+            expectedRevision: input.expectedRevision,
+            ...(input.instruction !== undefined ? { instruction: input.instruction } : {}),
+          });
+        } finally {
+          this.#sourceBarrier = undefined;
+        }
+      });
+    });
+    return response;
   }
   async channelRun(
     threadId: string, text: string, task: boolean,

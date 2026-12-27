@@ -12,6 +12,7 @@ import {
   reminderWhen,
   userWaitLabel,
   validateChatAttachments,
+  workTaskPhase,
   type ChatAttachment,
   type ExecutionRunRecord,
   type ExecutionToolRecord,
@@ -20,6 +21,7 @@ import {
   type SelectHerdrTargetInput,
   type TaskListInput,
   type TelegramAutonomyGrant,
+  type WorkTask,
 } from "@serika/assistant";
 import type { AgentErrorData } from "@serika/core";
 import remarkGfm from "remark-gfm";
@@ -740,6 +742,9 @@ type Host = Pick<
   | "channelCreateAndSelectThread"
   | "channelCreateThread"
   | "channelRun"
+  | "channelWorkTask"
+  | "channelWorkTaskDecision"
+  | "channelResumeWorkTask"
   | "channelReceipt"
   | "channelScheduledTask"
   | "channelRecurringTask"
@@ -748,7 +753,9 @@ type Host = Pick<
   | "setAuthorizedDirectories"
 >;
 
-const isControlDelivery = (key: string) => /^(?:approval|selection|directory|proposal|review|threads):/.test(key);
+const isControlDelivery = (key: string) => /^(?:approval|selection|directory|proposal|review|threads|task_paused):/.test(key);
+const isTransientKeyboardKey = (key: string) => /^(?:selection|result|task_paused):/.test(key);
+const WORK_TASK_PERMIT_TTL_MS = 30 * 60_000;
 const TELEGRAM_COMMANDS = [
   { command: "new", description: "新建对话（可接内容直接发送）" },
   { command: "threads", description: "查看并切换最近对话" },
@@ -769,7 +776,59 @@ const CALLBACK_COMMANDS: Record<string, string> = {
   task_start: "开始",
   task_cancel: "取消任务",
   ack_unknown: "继续",
+  task_accept: "验收",
+  task_return: "退回",
+  task_resume: "继续任务",
 };
+
+interface WorkTaskCardPermit {
+  code: string;
+  kind: "accept" | "resume";
+  taskId: string;
+  expectedRevision: number;
+  ownerId: number;
+  chatId: number;
+  threadId: string;
+  deliveryKey: string;
+  messageId: number | null;
+  expiresAt: number;
+}
+
+interface PendingTaskReturn {
+  taskId: string;
+  expectedRevision: number;
+  ownerId: number;
+  chatId: number;
+  threadId: string;
+  expiresAt: number;
+}
+
+function formatWorkTaskCardText(task: WorkTask, mode: "accept" | "paused", code: string, fallbackText?: string): string {
+  const delivery = task.delivery;
+  if (mode === "accept" && delivery) {
+    const autoRequired = task.acceptance.filter((c) => c.required && c.method === "automatic");
+    const autoPassed = autoRequired.filter((c) => c.status === "passed").length;
+    const summary = telegramBoundedText(delivery.summary.trim() || fallbackText?.trim() || "任务已交付，等待你的验收。", 2000);
+    const lines = [
+      "任务已交付，待你验收。",
+      "",
+      summary,
+      ...(delivery.artifactRefs.length ? [`\n交付文件：${delivery.artifactRefs.slice(0, 12).join("、")}`] : []),
+      ...(autoRequired.length ? [`自动检查：已通过 ${autoPassed}/${autoRequired.length} 项`] : []),
+      ...(delivery.unresolved.length ? [`待确认项：${delivery.unresolved.slice(0, 5).join("；")}`] : []),
+      "",
+      `点下方按钮处理，或发送“验收 ${code}” / “退回 ${code}”（30 分钟内有效）。`,
+    ];
+    return telegramBoundedText(lines.join("\n"));
+  }
+  const detail = fallbackText?.trim();
+  return telegramBoundedText([
+    "任务已暂停，可继续执行。",
+    ...(detail ? ["", telegramBoundedText(detail, 2000)] : []),
+    "",
+    `点下方“继续执行”，或发送“继续任务 ${code}” / “续做：说明”（30 分钟内有效）。`,
+  ].join("\n"));
+}
 
 interface SelectionContext {
   runId: string;
@@ -1099,6 +1158,8 @@ export class TelegramGateway {
   #taskProposal: { code: string; goal: string; chatId: number; userId: number; threadId: string; expires: number } | undefined;
   #unknownReview: { code: string; keys: string[]; chatId: number; userId: number; threadId: string; expires: number } | undefined;
   #threadSelection: { code: string; items: { threadId: string; title: string }[]; chatId: number; userId: number; expires: number } | undefined;
+  #workTaskPermits = new Map<string, WorkTaskCardPermit>();
+  #pendingTaskReturn: PendingTaskReturn | undefined;
   #threadTitles = new Map<string, string>();
   #switchNoticeByInputKey = new Map<string, string>();
   #transientKeyboards = new Map<string, TelegramKeyboard>();
@@ -1237,6 +1298,100 @@ export class TelegramGateway {
     this.#taskProposal = undefined;
     this.#unknownReview = undefined;
     this.#threadSelection = undefined;
+    this.#pendingTaskReturn = undefined;
+    this.#workTaskPermits.clear();
+  }
+
+  #dropWorkTaskPermitsForTask(taskId: string) {
+    for (const [code, permit] of this.#workTaskPermits) {
+      if (permit.taskId === taskId) {
+        this.#transientKeyboards.delete(permit.deliveryKey);
+        this.#workTaskPermits.delete(code);
+      }
+    }
+    if (this.#pendingTaskReturn?.taskId === taskId) this.#pendingTaskReturn = undefined;
+  }
+
+  #dropWorkTaskPermitsForDelivery(deliveryKey: string) {
+    for (const [code, permit] of this.#workTaskPermits) {
+      if (permit.deliveryKey === deliveryKey) this.#workTaskPermits.delete(code);
+    }
+  }
+
+  #issueWorkTaskPermit(input: {
+    kind: "accept" | "resume";
+    taskId: string;
+    expectedRevision: number;
+    owner: NonNullable<TelegramStatus["owner"]>;
+    threadId: string;
+    deliveryKey: string;
+  }): { permit: WorkTaskCardPermit; keyboard: TelegramKeyboard } {
+    const now = this.now();
+    for (const [code, permit] of this.#workTaskPermits) {
+      if (permit.expiresAt <= now) {
+        this.#transientKeyboards.delete(permit.deliveryKey);
+        this.#workTaskPermits.delete(code);
+      }
+    }
+    this.#dropWorkTaskPermitsForTask(input.taskId);
+    let code = shortCode();
+    while (this.#workTaskPermits.has(code)) {
+      code = shortCode();
+    }
+    const permit: WorkTaskCardPermit = {
+      code,
+      kind: input.kind,
+      taskId: input.taskId,
+      expectedRevision: input.expectedRevision,
+      ownerId: input.owner.userId,
+      chatId: input.owner.chatId,
+      threadId: input.threadId,
+      deliveryKey: input.deliveryKey,
+      messageId: null,
+      expiresAt: now + WORK_TASK_PERMIT_TTL_MS,
+    };
+    this.#workTaskPermits.set(code, permit);
+    const keyboard: TelegramKeyboard = input.kind === "accept"
+      ? {
+          inline_keyboard: [[
+            { text: "验收通过", callback_data: `task_accept:${code}` },
+            { text: "退回续做", callback_data: `task_return:${code}` },
+          ]],
+        }
+      : { inline_keyboard: [[{ text: "继续执行", callback_data: `task_resume:${code}` }]] };
+    return { permit, keyboard };
+  }
+
+  #liveWorkTaskPermit(code: string, kind: "accept" | "resume"): WorkTaskCardPermit | undefined {
+    const owner = this.store.snapshot().owner;
+    const permit = this.#workTaskPermits.get(code.toUpperCase());
+    if (!permit) return undefined;
+    if (permit.expiresAt <= this.now()) {
+      this.#workTaskPermits.delete(permit.code);
+      return undefined;
+    }
+    if (
+      !owner || permit.kind !== kind ||
+      permit.ownerId !== owner.userId || permit.chatId !== owner.chatId ||
+      permit.threadId !== this.#activeThreadId()
+    ) {
+      return undefined;
+    }
+    return permit;
+  }
+
+  #livePendingTaskReturn(): PendingTaskReturn | undefined {
+    const pending = this.#pendingTaskReturn;
+    if (!pending) return undefined;
+    if (pending.expiresAt <= this.now()) {
+      this.#pendingTaskReturn = undefined;
+      return undefined;
+    }
+    const owner = this.store.snapshot().owner;
+    if (!owner || pending.ownerId !== owner.userId || pending.chatId !== owner.chatId || pending.threadId !== this.#activeThreadId()) {
+      return undefined;
+    }
+    return pending;
   }
 
   notifyThreadSwitchFailed(runId: string) {
@@ -1686,7 +1841,7 @@ export class TelegramGateway {
       cb.from?.is_bot === false && cb.from.id === owner.userId && cb.message?.chat.type === "private" &&
       cb.message.chat.id === owner.chatId && cb.message.from?.is_bot === true && cb.message.from.id === snap.botId && isPosInt(cb.message.message_id)) {
       const key = `callback:${cb.id}`;
-      const cmd = /^(allow|deny|directory_allow|directory_deny|task_start|task_cancel|ack_unknown):([A-F0-9]{10})$/.exec(cb.data ?? "");
+      const cmd = /^(allow|deny|directory_allow|directory_deny|task_start|task_cancel|ack_unknown|task_accept|task_return|task_resume):([A-F0-9]{10})$/.exec(cb.data ?? "");
       const threadSelect = !cmd ? /^thread_select:([A-F0-9]{10}):([1-5])$/.exec(cb.data ?? "") : null;
       const piSelect = !cmd && !threadSelect ? /^select_pi:([A-F0-9]{10}):([1-9][0-9]*)$/.exec(cb.data ?? "") : null;
       const callbackText = threadSelect
@@ -1695,7 +1850,9 @@ export class TelegramGateway {
           ? `选择 ${piSelect[1]} ${piSelect[2]}`
           : cb.data?.startsWith("select_pi:")
             ? "选择"
-            : !cmd ? "允许" : `${CALLBACK_COMMANDS[cmd[1]!] ?? cmd[1]} ${cmd[2]}`;
+            : /^task_(?:accept|return|resume):/.test(cb.data ?? "")
+              ? (cmd ? `${CALLBACK_COMMANDS[cmd[1]!] ?? cmd[1]} ${cmd[2]}` : "验收")
+              : !cmd ? "允许" : `${CALLBACK_COMMANDS[cmd[1]!] ?? cmd[1]} ${cmd[2]}`;
       if (!(await this.store.hasInput(key))) {
         input = { key, updateId: update.update_id, receivedAt, state: "received", runId: null, taskId: null, text: callbackText, callback: { id: cb.id, messageId: cb.message.message_id } };
       }
@@ -1819,6 +1976,12 @@ export class TelegramGateway {
     if (key.startsWith("threads:")) {
       const s = this.#liveThreadSelection();
       return !!s && chatId === s.chatId && key === `threads:${s.code}`;
+    }
+    if (key.startsWith("task_paused:")) {
+      for (const p of this.#workTaskPermits.values()) {
+        if (p.deliveryKey === key) return !!this.#liveWorkTaskPermit(p.code, "resume") && p.chatId === chatId;
+      }
+      return false;
     }
     if (key.startsWith("proposal:")) return this.#liveTaskProposal()?.chatId === chatId && key === `proposal:${this.#taskProposal!.code}`;
     if (key.startsWith("review:")) return this.#liveUnknownReview()?.chatId === chatId && key === `review:${this.#unknownReview!.code}`;
@@ -1947,7 +2110,7 @@ export class TelegramGateway {
         return reject(channelStatus ? `${formatCapabilityStatus(channelStatus)}\n${this.#readToolNotice()}` : "当前连接未提供能力状态；无法据此判断已注册或可用。");
       }
       if (text === "/start" || text === "/help") {
-        return reject("直接提问或说“几分钟后提醒我…”；转发纯文本会标明转发来源进入普通问答，不触发控制或个人记忆。/new [内容] 新建对话（可接首句直接发送），/threads 切换最近对话，/where 查看当前对话。点确认卡下的按钮即可批准或取消（备用：允许 短码 / 拒绝 短码）。/confirm 刷新当前确认，/details 查看详情，/capabilities 查看真实能力状态。/directories 查看目录；空闲时发送“授权目录 只读 /绝对路径”或“授权目录 读写 /绝对路径”，点击确认卡后持久保存。执行中直接补充会进入本轮调整，成功不另回复。停止：取消并暂停免确认；恢复自主执行：恢复原授权。工作任务用“任务：目标”并点“开始任务”按钮（备用：开始 短码 / 取消任务 短码）。遇未知效果阻塞时可核对后点确认按钮恢复后续对话。");
+        return reject("直接提问或说“几分钟后提醒我…”；转发纯文本会标明转发来源进入普通问答，不触发控制或个人记忆。/new [内容] 新建对话（可接首句直接发送），/threads 切换最近对话，/where 查看当前对话。点确认卡下的按钮即可批准或取消（备用：允许 短码 / 拒绝 短码）。/confirm 刷新当前确认，/details 查看详情，/capabilities 查看真实能力状态。/directories 查看目录；空闲时发送“授权目录 只读 /绝对路径”或“授权目录 读写 /绝对路径”，点击确认卡后持久保存。执行中直接补充会进入本轮调整，成功不另回复。停止：取消并暂停免确认；恢复自主执行：恢复原授权。工作任务用“任务：目标”并点“开始任务”按钮（备用：开始 短码 / 取消任务 短码）；交付后可点按钮或发送“验收 短码” / “退回 短码”，暂停时可点“继续执行”或发送“继续任务 短码” / “续做：说明”。遇未知效果阻塞时可核对后点确认按钮恢复后续对话。");
       }
       const switchResult = await this.#handleThreadSwitch({ input, owner, text, reject });
       if (switchResult.handled) {
@@ -2030,10 +2193,17 @@ export class TelegramGateway {
           await this.#discardStaleApprovals();
           task = true;
           goal = proposal.goal;
+        } else if (/^(验收|退回|继续任务)(?:[\s:：]|$)/.test(text)) {
+          return this.#handleWorkTaskAction({ input, owner, text, reject });
+        } else if (/^续做[:：]/.test(text)) {
+          return this.#handleWorkTaskInstruction({ input, owner, text: text.replace(/^续做[:：]/, "").trim(), explicit: true, reject });
         } else if (/^(?:开始\s|取消任务(?:\s|$)|\/)/.test(text)) {
           return reject("未识别的控制指令，未提交给模型。发送 /help 查看用法。");
         }
       }
+    }
+    if (!input.forwarded && !media && !task && this.#livePendingTaskReturn() && !this.#activeKey && this.host.channelSnapshot().snapshot.state.kind === "idle") {
+      return this.#handleWorkTaskInstruction({ input, owner, text, explicit: false, reject });
     }
     if (this.#activeKey || this.host.channelSnapshot().snapshot.state.kind !== "idle") {
       if (media) return reject("助手正在处理其他消息；附件未下载、未排队，也未启动新一轮。");
@@ -2359,11 +2529,43 @@ export class TelegramGateway {
     }
     const reminders = this.store.snapshot().inputs.find((x) => x.key === source.key)?.reminderReceipts;
     const { body: resultBody, uncertain } = telegramRunResult({ run, ...(text === undefined ? {} : { text }), task: !!source.taskId, ...(reminders ? { reminders } : {}) });
-    const switchTitle = this.#switchNoticeByInputKey.get(source.key);
-    this.#switchNoticeByInputKey.delete(source.key);
-    const body = switchTitle ? telegramBoundedText(`当前对话：《${switchTitle}》\n\n${resultBody}`) : resultBody;
     const resultKey = `result:${source.key}`;
     const delivered = await this.store.hasDelivery(resultKey);
+    let body = resultBody;
+    let cardKeyboard: TelegramKeyboard | undefined;
+    if (!uncertain && source.taskId && !delivered) {
+      const taskResult = await this.host.channelWorkTask(sourceThreadId, source.taskId).catch(() => null);
+      if (taskResult?.ok && !taskResult.value.effectReviewRequired) {
+        const phase = workTaskPhase(taskResult.value);
+        if (phase === "awaiting_acceptance" && taskResult.value.delivery !== null) {
+          const { permit, keyboard } = this.#issueWorkTaskPermit({
+            kind: "accept",
+            taskId: taskResult.value.id,
+            expectedRevision: taskResult.value.revision,
+            owner,
+            threadId: sourceThreadId,
+            deliveryKey: resultKey,
+          });
+          body = formatWorkTaskCardText(taskResult.value, "accept", permit.code, text ?? run.resultTextPreview ?? undefined);
+          cardKeyboard = keyboard;
+        } else if (phase === "paused") {
+          const { permit, keyboard } = this.#issueWorkTaskPermit({
+            kind: "resume",
+            taskId: taskResult.value.id,
+            expectedRevision: taskResult.value.revision,
+            owner,
+            threadId: sourceThreadId,
+            deliveryKey: resultKey,
+          });
+          body = formatWorkTaskCardText(taskResult.value, "paused", permit.code, text ?? run.resultTextPreview ?? undefined);
+          cardKeyboard = keyboard;
+        }
+      }
+    }
+    const switchTitle = this.#switchNoticeByInputKey.get(source.key);
+    this.#switchNoticeByInputKey.delete(source.key);
+    body = switchTitle ? telegramBoundedText(`当前对话：《${switchTitle}》\n\n${body}`) : body;
+    if (cardKeyboard) this.#transientKeyboards.set(resultKey, cardKeyboard);
     await this.store.update((data) => {
       data.inputs.find((x) => x.key === source.key)!.state = uncertain ? "unknown" : "finished";
       if (!delivered && !data.deliveries.some((x) => x.key === resultKey)) {
@@ -2374,11 +2576,192 @@ export class TelegramGateway {
     await this.#flush();
   }
 
+  #validWorkTaskCallback(input: TelegramInbound, permit: WorkTaskCardPermit): boolean {
+    if (!input.callback) return this.store.snapshot().deliveries.find((x) => x.key === permit.deliveryKey)?.state === "submitted";
+    return permit.messageId !== null && permit.messageId === input.callback.messageId && this.#validCallbackCard(input, permit.deliveryKey);
+  }
+
+  async #handleWorkTaskAction({ input, owner, text, reject }: {
+    input: TelegramInbound;
+    owner: NonNullable<TelegramStatus["owner"]>;
+    text: string;
+    reject: (reason: string) => Promise<void>;
+  }) {
+    const match = /^(验收|退回|继续任务)[\s:：]*([A-F0-9]{10})$/i.exec(text);
+    if (!match) return reject("请点击任务卡片上的按钮，或完整发送“验收 短码” / “退回 短码” / “继续任务 短码”。未修改任务。");
+    const action = match[1]!;
+    const kind: "accept" | "resume" = action === "继续任务" ? "resume" : "accept";
+    const permit = this.#liveWorkTaskPermit(match[2]!, kind);
+    if (!permit || !this.#validWorkTaskCallback(input, permit)) {
+      return reject("任务操作已过期、已处理或来源卡片不匹配；未修改任务。");
+    }
+    if (this.#activeKey || this.host.channelSnapshot().snapshot.state.kind !== "idle") {
+      return reject("助手正在处理，请结束后再操作任务；未修改任务。");
+    }
+    if (action === "继续任务") {
+      const unknownInputs = this.store.snapshot().inputs.filter((x) => x.state === "unknown");
+      if (unknownInputs.length > 0) return this.#promptUnknownReview(input, owner.chatId, unknownInputs);
+      this.#dropWorkTaskPermitsForTask(permit.taskId);
+      const task = await this.host.channelWorkTask(permit.threadId, permit.taskId).catch(() => null);
+      if (!task?.ok || task.value.effectReviewRequired || workTaskPhase(task.value) !== "paused" || task.value.revision !== permit.expectedRevision) {
+        return reject("任务状态已变化，无法从这张卡片继续执行；未修改任务。");
+      }
+      return this.#startWorkTaskResume({ input, owner, threadId: permit.threadId, taskId: permit.taskId, expectedRevision: permit.expectedRevision });
+    }
+    // Single-use permit consumption before external state transition.
+    this.#dropWorkTaskPermitsForTask(permit.taskId);
+    const decisionAction = action === "验收" ? "accept" : "request_changes";
+    let decision: Awaited<ReturnType<Host["channelWorkTaskDecision"]>>;
+    try {
+      decision = await this.host.channelWorkTaskDecision(permit.threadId, {
+        taskId: permit.taskId,
+        expectedRevision: permit.expectedRevision,
+        action: decisionAction,
+      });
+    } catch {
+      return reject("任务状态未能更新，未修改完成状态；请查看最新状态。");
+    }
+    if (!decision.ok) {
+      return reject(
+        decision.error.code === "WORK_TASK_COMMIT_UNCERTAIN"
+          ? "操作结果不确定，可能已生效也可能未生效；请到桌面端核对任务状态，切勿盲目重试。"
+          : decision.error.code === "WORK_TASK_REVISION_CONFLICT"
+            ? "任务状态已变化，这次操作未生效；请查看最新状态。"
+            : decisionAction === "accept"
+              ? "当前任务未满足验收条件或状态不允许，未标记完成。请核对最新状态。"
+              : "当前任务无法退回续做，未修改状态。请核对最新状态。",
+      );
+    }
+    await this.#setInputState(input.key, "finished");
+    if (decisionAction === "accept") {
+      await this.#reply(`input:${input.key}`, owner.chatId, "已验收通过，任务已完成。");
+      return;
+    }
+    const pausedKey = `task_paused:${shortCode()}`;
+    const issued = this.#issueWorkTaskPermit({
+      kind: "resume",
+      taskId: decision.value.id,
+      expectedRevision: decision.value.revision,
+      owner,
+      threadId: permit.threadId,
+      deliveryKey: pausedKey,
+    });
+    this.#pendingTaskReturn = {
+      taskId: decision.value.id,
+      expectedRevision: decision.value.revision,
+      ownerId: owner.userId,
+      chatId: owner.chatId,
+      threadId: permit.threadId,
+      expiresAt: this.now() + WORK_TASK_PERMIT_TTL_MS,
+    };
+    const state = await this.#reply(
+      pausedKey,
+      owner.chatId,
+      `已退回任务，当前为已暂停状态。\n请直接发送一条修改说明，我将按你的说明继续执行（30 分钟内有效）；也可以发送“续做：说明”或点击下方“继续执行”。发送 /new 可取消本次续做绑定。`,
+      issued.keyboard,
+    );
+    if (state !== "submitted" && this.#pendingTaskReturn?.taskId === decision.value.id) {
+      this.#pendingTaskReturn = undefined;
+    }
+  }
+
+  async #handleWorkTaskInstruction({ input, owner, text, explicit, reject }: {
+    input: TelegramInbound;
+    owner: NonNullable<TelegramStatus["owner"]>;
+    text: string;
+    explicit: boolean;
+    reject: (reason: string) => Promise<void>;
+  }) {
+    if (!text || text.length > 8000) return reject("请用 1–8000 字说明续做要求。");
+    if (this.#activeKey || this.host.channelSnapshot().snapshot.state.kind !== "idle") {
+      return reject("助手正在处理，请结束后再续做任务；未排队或修改任务。");
+    }
+    const unknownInputs = this.store.snapshot().inputs.filter((x) => x.state === "unknown");
+    if (unknownInputs.length > 0) return this.#promptUnknownReview(input, owner.chatId, unknownInputs);
+    const pending = this.#livePendingTaskReturn();
+    let target: { threadId: string; taskId: string; expectedRevision: number } | undefined;
+    if (pending) {
+      target = { threadId: pending.threadId, taskId: pending.taskId, expectedRevision: pending.expectedRevision };
+      this.#dropWorkTaskPermitsForTask(pending.taskId);
+    } else if (explicit) {
+      const now = this.now();
+      const activeThreadId = this.#activeThreadId();
+      const deliveries = this.store.snapshot().deliveries;
+      const liveResumes = [...this.#workTaskPermits.values()].filter((p) =>
+        p.kind === "resume" && p.expiresAt > now &&
+        p.ownerId === owner.userId && p.chatId === owner.chatId &&
+        p.threadId === activeThreadId &&
+        deliveries.find((d) => d.key === p.deliveryKey)?.state === "submitted",
+      );
+      if (liveResumes.length > 1) {
+        return reject("当前有多个已暂停的工作任务，无法确定要续做哪一个；请点击对应暂停卡片的“继续执行”，或发送“继续任务 短码”。未修改任何任务。");
+      }
+      if (liveResumes.length === 1) {
+        const resume = liveResumes[0]!;
+        target = { threadId: resume.threadId, taskId: resume.taskId, expectedRevision: resume.expectedRevision };
+        this.#dropWorkTaskPermitsForTask(resume.taskId);
+      }
+    }
+    if (!target) return reject("当前没有待续做的工作任务；未修改任务或启动执行。");
+    const task = await this.host.channelWorkTask(target.threadId, target.taskId).catch(() => null);
+    if (!task?.ok || task.value.effectReviewRequired || workTaskPhase(task.value) !== "paused" || task.value.revision !== target.expectedRevision) {
+      return reject("任务状态已变化，这次续做未启动；请查看最新状态。");
+    }
+    return this.#startWorkTaskResume({ input, owner, ...target, instruction: text });
+  }
+
+  async #startWorkTaskResume({ input, owner, threadId, taskId, expectedRevision, instruction }: {
+    input: TelegramInbound;
+    owner: NonNullable<TelegramStatus["owner"]>;
+    threadId: string;
+    taskId: string;
+    expectedRevision: number;
+    instruction?: string;
+  }) {
+    await this.store.update((data) => {
+      const saved = data.inputs.find((x) => x.key === input.key)!;
+      saved.state = "reserved";
+      saved.threadId = threadId;
+      if (data.owner) data.owner.threadId = threadId;
+    });
+    this.#activeKey = input.key;
+    this.#sendTyping(owner.chatId, true);
+    const settleFailure = async (fallbackMsg: string) => {
+      const bound = this.store.snapshot().inputs.find((x) => x.key === input.key)!;
+      if (bound.runId) await this.#finish(bound);
+      else {
+        await this.#setInputState(input.key, "rejected");
+        await this.#reply(`input:${input.key}`, owner.chatId, fallbackMsg);
+      }
+      this.#activeKey = undefined;
+    };
+    try {
+      const result = await this.host.channelResumeWorkTask(
+        threadId,
+        { taskId, expectedRevision, ...(instruction !== undefined ? { instruction } : {}) },
+        async (record, boundTaskId) => {
+          if (record.threadId !== threadId) throw new Error("Source Thread mismatch");
+          await this.store.update((data) => {
+            const saved = data.inputs.find((x) => x.key === input.key)!;
+            if (saved.state !== "reserved" || saved.runId !== null) throw new Error("Source already used");
+            saved.state = "bound";
+            saved.runId = record.id;
+            saved.taskId = boundTaskId;
+          });
+        },
+      );
+      if (!result.ok) await settleFailure("续做未启动；任务状态可能已变化或助手正忙，不会自动重试。");
+    } catch {
+      await settleFailure("续做启动未成功；未自动重试，请查看任务状态。");
+    }
+  }
+
   async #reply(key: string, chatId: number, text: string, keyboard?: TelegramKeyboard): Promise<TelegramDelivery["state"] | undefined> {
     if (await this.store.hasDelivery(key)) return this.store.snapshot().deliveries.find((x) => x.key === key)?.state;
     const body = telegramBoundedText(text);
-    const persistKeyboard = keyboard && !key.startsWith("selection:") ? keyboard : undefined;
-    if (keyboard && key.startsWith("selection:")) this.#transientKeyboards.set(key, keyboard);
+    const transient = !!keyboard && isTransientKeyboardKey(key);
+    const persistKeyboard = keyboard && !transient ? keyboard : undefined;
+    if (transient && keyboard) this.#transientKeyboards.set(key, keyboard);
     await this.store.update((data) => {
       if (!data.deliveries.some((x) => x.key === key)) {
         data.deliveries.push({
@@ -2407,6 +2790,7 @@ export class TelegramGateway {
 
   async #cancelDelivery(key: string, resetPartIndex?: number) {
     this.#transientKeyboards.delete(key);
+    this.#dropWorkTaskPermitsForDelivery(key);
     await this.store.update((data) => {
       const saved = data.deliveries.find((x) => x.key === key)!;
       saved.state = "cancelled";
@@ -2435,7 +2819,10 @@ export class TelegramGateway {
           saved.state = "sending";
           claimed = true;
         });
-        if (cancelled) this.#transientKeyboards.delete(delivery.key);
+        if (cancelled) {
+          this.#transientKeyboards.delete(delivery.key);
+          this.#dropWorkTaskPermitsForDelivery(delivery.key);
+        }
         if (!claimed) continue;
         if (isControlDelivery(delivery.key) && !this.#liveControlDelivery(delivery.key, delivery.chatId)) {
           await this.#cancelDelivery(delivery.key);
@@ -2472,7 +2859,12 @@ export class TelegramGateway {
               parts ? "HTML" : undefined,
               index === total - 1 ? (delivery.keyboard ?? this.#transientKeyboards.get(delivery.key)) : undefined,
             );
-            if (index === total - 1) this.#transientKeyboards.delete(delivery.key);
+            if (index === total - 1) {
+              this.#transientKeyboards.delete(delivery.key);
+              for (const permit of this.#workTaskPermits.values()) {
+                if (permit.deliveryKey === delivery.key) permit.messageId = id;
+              }
+            }
             await this.store.update((data) => {
               const saved = data.deliveries.find((x) => x.key === delivery.key)!;
               if (saved.parts) {
@@ -2487,6 +2879,7 @@ export class TelegramGateway {
           }
         } catch (error) {
           this.#transientKeyboards.delete(delivery.key);
+          this.#dropWorkTaskPermitsForDelivery(delivery.key);
           await this.store.update((data) => {
             const saved = data.deliveries.find((x) => x.key === delivery.key)!;
             saved.state = error instanceof TelegramApiError && error.outcome === "not_sent" ? "failed" : "unknown";

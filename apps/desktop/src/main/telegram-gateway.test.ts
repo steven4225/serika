@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
-  createTaskStore, formatLocalTaskTime,
+  createTaskStore, formatLocalTaskTime, workTaskPhase,
   type ExecutionRunRecord, type ExecutionToolRecord, type PendingHerdrSelection, type SelectHerdrTargetInput,
 } from "@serika/assistant";
 import { simulateReadableStream } from "ai";
@@ -1181,6 +1181,526 @@ describe("Telegram mobile UX & inbound attachments", () => {
       assertBalancedTelegramHtml(chunk);
       assert.equal(chunk.includes("<blockquote>"), true);
       assert.equal(chunk.includes("</blockquote>"), true);
+    }
+  });
+});
+
+describe("Telegram WorkTask mobile closeout", () => {
+  it("completes the real awaiting_acceptance accept flow and return -> plain-text resume -> normal chat flow without leaking IDs", async () => {
+    let step = 0;
+    const seenPrompts: string[] = [];
+    const f = await fixture(async (_call, prompt) => {
+      seenPrompts.push(prompt ?? "");
+      const cur = step++;
+      if (cur === 0) return response({ name: "write_file", input: { path: "report.md", content: "# 第一版报告\n" } }, "已生成初稿。", "w1");
+      if (cur === 1) return response(undefined, "第一版交付完成。", "done1");
+      if (cur === 2) return response({ name: "write_file", input: { path: "report2.md", content: "# 初稿二\n" } }, "已生成初稿二。", "w2");
+      if (cur === 3) return response(undefined, "第二版交付完成。", "done2");
+      if (cur === 4) return response({ name: "edit_file", input: { path: "report2.md", oldText: "# 初稿二\n", newText: "# 修订版\n" } }, "已按意见修订。", "w3");
+      if (cur === 5) return response(undefined, "修订完成。", "done3");
+      return response(undefined, "普通对话回复。", "chat");
+    }, { shellEnabled: false });
+    try {
+      await f.bind();
+      const owner = f.store.snapshot().owner!;
+      await f.host.setTelegramAutonomyEnabled({ enabled: true, expectedEnabled: false, expectedOwner: { userId: owner.userId, chatId: owner.chatId, threadId: owner.threadId } });
+
+      // 1. Accept via inline button on awaiting_acceptance card.
+      const run1 = await f.host.current.createWorkTask({
+        goal: "撰写项目总结",
+        acceptance: [
+          { id: "file", description: "生成交付文件", method: "automatic", required: true, verification: { kind: "artifact_exists", path: "report.md" } },
+          { id: "human", description: "用户确认内容质量", method: "human", required: true, verification: { kind: "human" } },
+        ],
+      });
+      assert.equal(run1.ok, true);
+      if (!run1.ok) return;
+      // Pause task via TG gateway flow by using a task-paused card, then resume via button -> awaiting_acceptance.
+      // Better: drive the exact gateway listener path through channelResumeWorkTask with a real Telegram source.
+      const origChannelRun = f.host.channelRun.bind(f.host);
+      f.host.channelRun = async (threadId, text, task, bind, options) => {
+        if (!task) return origChannelRun(threadId, text, task, bind, options);
+        return f.host.channelResumeWorkTask(threadId, { id: undefined as never, taskId: run1.value.id, expectedRevision: run1.value.revision } as { taskId: string; expectedRevision: number }, bind);
+      };
+      await f.gateway.receive(update(2, "任务：撰写项目总结"));
+      const propCard = f.store.snapshot().deliveries.find((d) => d.key.startsWith("proposal:"))!;
+      const startBtn = f.keyboards.at(-1)!.markup.inline_keyboard[0]![0]!.callback_data;
+      await f.gateway.receive(callback(3, startBtn, propCard.messageId!));
+      const acceptCardKey = "result:callback:callback-3";
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === acceptCardKey)?.state === "submitted");
+      const delivered1 = await f.host.channelWorkTask(owner.threadId, run1.value.id);
+      assert.equal(delivered1.ok && workTaskPhase(delivered1.value), "awaiting_acceptance");
+      assert.equal(delivered1.ok && delivered1.value.delivery !== null, true);
+      const acceptDelivery = f.store.snapshot().deliveries.find((d) => d.key === acceptCardKey)!;
+      assert.equal(acceptDelivery.keyboard, undefined); // never persisted to telegram-store
+      assert.equal(acceptDelivery.text.includes(run1.value.id), false);
+      assert.equal(acceptDelivery.text.includes(f.store.snapshot().inputs.find((i) => i.key === "callback:callback-3")!.runId!), false);
+      assert.equal(acceptDelivery.text.includes(`revision`), false);
+      assert.match(acceptDelivery.text, /任务已交付，待你验收/);
+      assert.match(acceptDelivery.text, /自动检查：已通过 1\/1 项/);
+      const acceptKb = f.keyboards.find((k) => k.messageId === acceptDelivery.messageId)!;
+      assert.deepEqual(acceptKb.markup.inline_keyboard[0]!.map((b) => b.text), ["验收通过", "退回续做"]);
+      const acceptData = acceptKb.markup.inline_keyboard[0]![0]!.callback_data;
+      const acceptCode = /^task_accept:([A-F0-9]{10})$/.exec(acceptData)![1]!;
+
+      // Duplicate/replay check after accept: first succeeds, second is rejected.
+      await f.gateway.receive(callback(4, acceptData, acceptDelivery.messageId!));
+      const completed1 = await f.host.channelWorkTask(owner.threadId, run1.value.id);
+      assert.equal(completed1.ok && completed1.value.status, "completed");
+      assert.equal(completed1.ok && completed1.value.acceptance.every((c) => c.status === "passed"), true);
+      assert.match(f.sent.at(-1)!, /已验收通过，任务已完成/);
+      await f.gateway.receive(callback(5, acceptData, acceptDelivery.messageId!));
+      assert.match(f.sent.at(-1)!, /已过期、已处理/);
+      await f.gateway.receive(update(6, `验收 ${acceptCode}`));
+      assert.match(f.sent.at(-1)!, /已过期、已处理/);
+
+      // 2. Return via button -> next plain-text reply triggers channelResumeWorkTask with instruction -> subsequent chat is normal.
+      const run2 = await f.host.current.createWorkTask({
+        goal: "撰写第二份报告",
+        acceptance: [
+          { id: "file", description: "生成交付文件", method: "automatic", required: true, verification: { kind: "artifact_exists", path: "report2.md" } },
+          { id: "human", description: "用户确认内容质量", method: "human", required: true, verification: { kind: "human" } },
+        ],
+      });
+      assert.equal(run2.ok, true);
+      if (!run2.ok) return;
+      f.host.channelRun = async (threadId, text, task, bind, options) => {
+        if (!task) return origChannelRun(threadId, text, task, bind, options);
+        return f.host.channelResumeWorkTask(threadId, { taskId: run2.value.id, expectedRevision: run2.value.revision }, bind);
+      };
+      await f.gateway.receive(update(7, "任务：撰写第二份报告"));
+      const prop2 = f.store.snapshot().deliveries.filter((d) => d.key.startsWith("proposal:")).at(-1)!;
+      const start2 = f.keyboards.find((k) => k.messageId === prop2.messageId)!.markup.inline_keyboard[0]![0]!.callback_data;
+      await f.gateway.receive(callback(8, start2, prop2.messageId!));
+      const deliver2Key = "result:callback:callback-8";
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === deliver2Key)?.state === "submitted");
+      const deliver2 = f.store.snapshot().deliveries.find((d) => d.key === deliver2Key)!;
+      const returnData = f.keyboards.find((k) => k.messageId === deliver2.messageId)!.markup.inline_keyboard[0]![1]!.callback_data;
+      await f.gateway.receive(callback(9, returnData, deliver2.messageId!));
+      const paused2 = await f.host.channelWorkTask(owner.threadId, run2.value.id);
+      assert.equal(paused2.ok && workTaskPhase(paused2.value), "paused");
+      assert.match(f.sent.at(-1)!, /已退回任务/);
+      const pausedCard2 = f.store.snapshot().deliveries.filter((d) => d.key.startsWith("task_paused:")).at(-1)!;
+      assert.equal(pausedCard2.keyboard, undefined); // transient only
+      assert.deepEqual(f.keyboards.find((k) => k.messageId === pausedCard2.messageId)!.markup.inline_keyboard[0]!.map((b) => b.text), ["继续执行"]);
+
+      // Next plain-text owner reply binds to the returned task with instruction.
+      await f.gateway.receive(update(10, "补充一节风险清单"));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:42:10")?.state === "submitted");
+      const resumedInput = f.store.snapshot().inputs.find((i) => i.key === "42:10")!;
+      assert.equal(resumedInput.taskId, run2.value.id);
+      assert.equal(seenPrompts.some((p) => p.includes("补充一节风险清单")), true);
+      const redelivered2 = await f.host.channelWorkTask(owner.threadId, run2.value.id);
+      assert.equal(redelivered2.ok && workTaskPhase(redelivered2.value), "awaiting_acceptance");
+      assert.equal(await readFile(join(f.workspace, "report2.md"), "utf8"), "# 修订版\n");
+
+      // Subsequent ordinary chat is NOT hijacked.
+      f.host.channelRun = origChannelRun;
+      await f.gateway.receive(update(11, "今天天气怎么样"));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:42:11")?.state === "submitted");
+      assert.equal(f.store.snapshot().inputs.find((i) => i.key === "42:11")?.taskId, null);
+      assert.match(f.sent.at(-1)!, /普通对话回复/);
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+  it("supports text fallbacks (验收/退回/续做：), paused 继续执行 button, and /new clearing pending return binding", async () => {
+    let step = 0;
+    const f = await fixture(async () => {
+      const cur = step++;
+      if (cur === 0) return response({ name: "write_file", input: { path: "t.md", content: "v1" } }, "初稿", "t1");
+      if (cur === 1) return response(undefined, "交付一", "d1");
+      if (cur === 2) return response({ name: "edit_file", input: { path: "t.md", oldText: "v1", newText: "v2" } }, "二稿", "t2");
+      if (cur === 3) return response(undefined, "交付二", "d2");
+      if (cur === 4) return response({ name: "edit_file", input: { path: "t.md", oldText: "v2", newText: "v3" } }, "三稿", "t3");
+      if (cur === 5) return response(undefined, "交付三", "d3");
+      if (cur === 6) return response(undefined, "新对话正常回答", "chat");
+      return response(undefined, "完成。", "end");
+    });
+    try {
+      await f.bind();
+      const owner = f.store.snapshot().owner!;
+      await f.host.setTelegramAutonomyEnabled({ enabled: true, expectedEnabled: false, expectedOwner: { userId: owner.userId, chatId: owner.chatId, threadId: owner.threadId } });
+      const origChannelRun = f.host.channelRun.bind(f.host);
+
+      // Text fallbacks: 退回 <CODE> -> 续做：<说明> -> 验收 <CODE>.
+      const created = await f.host.current.createWorkTask({
+        goal: "文本指令闭环",
+        acceptance: [
+          { id: "file", description: "生成交付文件", method: "automatic", required: true, verification: { kind: "artifact_exists", path: "t.md" } },
+          { id: "human", description: "用户确认", method: "human", required: true, verification: { kind: "human" } },
+        ],
+      });
+      assert.equal(created.ok, true);
+      if (!created.ok) return;
+      f.host.channelRun = async (threadId, text, task, bind, options) => {
+        if (!task) return origChannelRun(threadId, text, task, bind, options);
+        return f.host.channelResumeWorkTask(threadId, { taskId: created.value.id, expectedRevision: created.value.revision }, bind);
+      };
+      await f.gateway.receive(update(2, "任务：文本指令闭环"));
+      const prop = f.store.snapshot().deliveries.find((d) => d.key.startsWith("proposal:"))!;
+      await f.gateway.receive(callback(3, f.keyboards.find((k) => k.messageId === prop.messageId)!.markup.inline_keyboard[0]![0]!.callback_data, prop.messageId!));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")?.state === "submitted");
+      const card1 = f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")!;
+      const code1 = /^task_accept:([A-F0-9]{10})$/.exec(f.keyboards.find((k) => k.messageId === card1.messageId)!.markup.inline_keyboard[0]![0]!.callback_data)![1]!;
+
+      await f.gateway.receive(update(4, `退回 ${code1}`));
+      const paused1 = await f.host.channelWorkTask(owner.threadId, created.value.id);
+      assert.equal(paused1.ok && workTaskPhase(paused1.value), "paused");
+
+      // Explicit 续做：<说明> resumes the paused task even after calling it explicitly.
+      await f.gateway.receive(update(5, "续做：改写成更精炼的要点"));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:42:5")?.state === "submitted");
+      assert.equal(f.store.snapshot().inputs.find((i) => i.key === "42:5")?.taskId, created.value.id);
+      const card2 = f.store.snapshot().deliveries.find((d) => d.key === "result:42:5")!;
+      const code2 = /^task_accept:([A-F0-9]{10})$/.exec(f.keyboards.find((k) => k.messageId === card2.messageId)!.markup.inline_keyboard[0]![0]!.callback_data)![1]!;
+
+      // Accept via text fallback 验收 <CODE> verifies the text-only acceptance path.
+      await f.gateway.receive(update(6, `验收 ${code2}`));
+      const doneViaText = await f.host.channelWorkTask(owner.threadId, created.value.id);
+      assert.equal(doneViaText.ok && doneViaText.value.status, "completed");
+      assert.match(f.sent.at(-1)!, /已验收通过，任务已完成/);
+
+      // Second task: return via text, then /new clears pending return binding so next plain text goes to normal chat.
+      const created2 = await f.host.current.createWorkTask({
+        goal: "新对话清理续做绑定",
+        acceptance: [
+          { id: "file", description: "生成交付文件", method: "automatic", required: true, verification: { kind: "artifact_exists", path: "t.md" } },
+          { id: "human", description: "用户确认", method: "human", required: true, verification: { kind: "human" } },
+        ],
+      });
+      assert.equal(created2.ok, true);
+      if (!created2.ok) return;
+      f.host.channelRun = async (threadId, text, task, bind, options) => {
+        if (!task) return origChannelRun(threadId, text, task, bind, options);
+        return f.host.channelResumeWorkTask(threadId, { taskId: created2.value.id, expectedRevision: created2.value.revision }, bind);
+      };
+      await f.gateway.receive(update(7, "任务：新对话清理续做绑定"));
+      const prop2 = f.store.snapshot().deliveries.filter((d) => d.key.startsWith("proposal:")).at(-1)!;
+      await f.gateway.receive(callback(8, f.keyboards.find((k) => k.messageId === prop2.messageId)!.markup.inline_keyboard[0]![0]!.callback_data, prop2.messageId!));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-8")?.state === "submitted");
+      const card3 = f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-8")!;
+      const code3 = /^task_accept:([A-F0-9]{10})$/.exec(f.keyboards.find((k) => k.messageId === card3.messageId)!.markup.inline_keyboard[0]![0]!.callback_data)![1]!;
+      await f.gateway.receive(update(9, `退回 ${code3}`));
+      const paused2 = await f.host.channelWorkTask(owner.threadId, created2.value.id);
+      assert.equal(paused2.ok && workTaskPhase(paused2.value), "paused");
+
+      f.host.channelRun = origChannelRun;
+      await f.gateway.receive(update(10, "/new"));
+      assert.match(f.sent.at(-1)!, /已切换到新对话/);
+      await f.gateway.receive(update(11, "这是新对话的普通消息"));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:42:11")?.state === "submitted");
+      assert.equal(f.store.snapshot().inputs.find((i) => i.key === "42:11")?.taskId, null);
+      assert.match(f.sent.at(-1)!, /新对话正常回答/);
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+  it("supports 继续执行 button on paused cards and resumes via channelResumeWorkTask", async () => {
+    let calls = 0;
+    const f = await fixture(async () => {
+      calls += 1;
+      if (calls === 1) return response(undefined, "缺少自动检查，先暂停。");
+      return response(undefined, "继续执行后回应。");
+    });
+    try {
+      await f.bind();
+      const owner = f.store.snapshot().owner!;
+      await f.gateway.receive(update(2, "任务：只有人工验收的任务"));
+      const prop = f.store.snapshot().deliveries.find((d) => d.key.startsWith("proposal:"))!;
+      await f.gateway.receive(callback(3, f.keyboards.find((k) => k.messageId === prop.messageId)!.markup.inline_keyboard[0]![0]!.callback_data, prop.messageId!));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")?.state === "submitted");
+      const taskId = f.store.snapshot().inputs.find((i) => i.key === "callback:callback-3")!.taskId!;
+      const paused = await f.host.channelWorkTask(owner.threadId, taskId);
+      assert.equal(paused.ok && workTaskPhase(paused.value), "paused");
+      const pausedDelivery = f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")!;
+      const resumeKb = f.keyboards.find((k) => k.messageId === pausedDelivery.messageId)!;
+      assert.deepEqual(resumeKb.markup.inline_keyboard[0]!.map((b) => b.text), ["继续执行"]);
+      const resumeData = resumeKb.markup.inline_keyboard[0]![0]!.callback_data;
+      assert.equal(pausedDelivery.keyboard, undefined);
+      assert.equal(pausedDelivery.text.includes(taskId), false);
+
+      // Non-owner click must not resume.
+      await f.gateway.receive(callback(4, resumeData, pausedDelivery.messageId!, 999));
+      assert.equal(calls, 1);
+
+      // Owner taps 继续执行 -> resumes same task.
+      await f.gateway.receive(callback(5, resumeData, pausedDelivery.messageId!));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-5")?.state === "submitted");
+      assert.equal(f.store.snapshot().inputs.find((i) => i.key === "callback:callback-5")?.taskId, taskId);
+      assert.equal(calls, 2);
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+  it("fails closed on adversarial inputs: non-owner, forged/malformed/expired code, wrong chat/messageId, stale revision, failed auto criteria, effectReviewRequired, tampered artifact, and failed card delivery", async () => {
+    let step = 0;
+    const f = await fixture(async () => {
+      const cur = step++;
+      if (cur === 0) return response({ name: "write_file", input: { path: "sec.md", content: "ok" } }, "写入完成", "s1");
+      if (cur === 1) return response(undefined, "交付完成", "s2");
+      if (cur === 2) return response({ name: "write_file", input: { path: "fail.md", content: "ok" } }, "写入失败卡", "s3");
+      if (cur === 3) return response(undefined, "失败交付完成", "s4");
+      return response(undefined, "普通回复", "s5");
+    });
+    try {
+      await f.bind();
+      const owner = f.store.snapshot().owner!;
+      await f.host.setTelegramAutonomyEnabled({ enabled: true, expectedEnabled: false, expectedOwner: { userId: owner.userId, chatId: owner.chatId, threadId: owner.threadId } });
+      const origChannelRun = f.host.channelRun.bind(f.host);
+
+      // 1. Direct channelWorkTaskDecision guards: stale revision, failed automatic criteria, effectReviewRequired, wrong thread, tampered artifact.
+      const guardTask = await f.host.current.createWorkTask({
+        goal: "守卫校验",
+        acceptance: [
+          { id: "file", description: "文件存在", method: "automatic", required: true, verification: { kind: "artifact_exists", path: "sec.md" } },
+          { id: "human", description: "人工验收", method: "human", required: true, verification: { kind: "human" } },
+        ],
+      });
+      assert.equal(guardTask.ok, true);
+      if (!guardTask.ok) return;
+
+      // Not awaiting acceptance yet (ready) -> fail closed.
+      const readyRes = await f.host.channelWorkTaskDecision(owner.threadId, { taskId: guardTask.value.id, expectedRevision: guardTask.value.revision, action: "accept" });
+      assert.equal(readyRes.ok, false);
+      if (!readyRes.ok) assert.equal(readyRes.error.code, "WORK_TASK_INVALID_STATE");
+
+      // Run to awaiting_acceptance via gateway so we also test all card security guards.
+      f.host.channelRun = async (threadId, text, task, bind, options) => {
+        if (!task) return origChannelRun(threadId, text, task, bind, options);
+        return f.host.channelResumeWorkTask(threadId, { taskId: guardTask.value.id, expectedRevision: guardTask.value.revision }, bind);
+      };
+      await f.gateway.receive(update(2, "任务：守卫校验"));
+      const prop = f.store.snapshot().deliveries.find((d) => d.key.startsWith("proposal:"))!;
+      await f.gateway.receive(callback(3, f.keyboards.find((k) => k.messageId === prop.messageId)!.markup.inline_keyboard[0]![0]!.callback_data, prop.messageId!));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")?.state === "submitted");
+      const delivered = await f.host.channelWorkTask(owner.threadId, guardTask.value.id);
+      assert.equal(delivered.ok && workTaskPhase(delivered.value), "awaiting_acceptance");
+      if (!delivered.ok) return;
+      const card = f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")!;
+      const kb = f.keyboards.find((k) => k.messageId === card.messageId)!;
+      const acceptData = kb.markup.inline_keyboard[0]![0]!.callback_data;
+      const acceptCode = /^task_accept:([A-F0-9]{10})$/.exec(acceptData)![1]!;
+
+      // Non-owner click & text -> ignored, no mutation, live permit preserved.
+      await f.gateway.receive(callback(4, acceptData, card.messageId!, 999));
+      await f.gateway.receive(update(5, `验收 ${acceptCode}`, 999));
+      await f.gateway.receive(update(6, `退回 ${acceptCode}`, 999));
+      // Wrong chatId callback from owner -> ignored.
+      await f.gateway.receive({
+        update_id: 7,
+        callback_query: {
+          id: "cb-wrong-chat",
+          data: acceptData,
+          from: { id: owner.userId, is_bot: false, first_name: "Owner" },
+          message: { message_id: card.messageId!, chat: { id: owner.chatId + 1, type: "private" }, from: { id: 100, is_bot: true, first_name: "Serika" } },
+        },
+      });
+      // Wrong messageId callback from owner -> rejected without consuming permit.
+      await f.gateway.receive(callback(8, acceptData, card.messageId! + 99));
+      assert.match(f.sent.at(-1)!, /不匹配/);
+      // Forged / malformed codes -> rejected safely, never mapped to "允许".
+      await f.gateway.receive(callback(9, "task_accept:0000000000", card.messageId!));
+      assert.match(f.sent.at(-1)!, /已过期、已处理|不匹配/);
+      await f.gateway.receive(callback(10, "task_accept:BAD", card.messageId!));
+      assert.match(f.sent.at(-1)!, /请点击任务卡片/);
+      await f.gateway.receive(update(11, "验收 0000000000"));
+      assert.match(f.sent.at(-1)!, /已过期、已处理|不匹配/);
+      const stillAwaiting = await f.host.channelWorkTask(owner.threadId, guardTask.value.id);
+      assert.equal(stillAwaiting.ok && workTaskPhase(stillAwaiting.value), "awaiting_acceptance");
+
+      // Stale revision direct call -> WORK_TASK_REVISION_CONFLICT.
+      const stale = await f.host.channelWorkTaskDecision(owner.threadId, { taskId: guardTask.value.id, expectedRevision: delivered.value.revision - 1, action: "accept" });
+      assert.equal(stale.ok, false);
+      if (!stale.ok) assert.equal(stale.error.code, "WORK_TASK_REVISION_CONFLICT");
+
+      // Tampered artifact on disk -> accept fails closed, task stays NOT completed.
+      await writeFile(join(f.workspace, "sec.md"), "tampered-content");
+      const tampered = await f.host.channelWorkTaskDecision(owner.threadId, { taskId: guardTask.value.id, expectedRevision: delivered.value.revision, action: "accept" });
+      assert.equal(tampered.ok, false);
+      const afterTamper = await f.host.channelWorkTask(owner.threadId, guardTask.value.id);
+      assert.equal(afterTamper.ok && afterTamper.value.status, "pending");
+      assert.equal(afterTamper.ok && afterTamper.value.acceptance.find((c) => c.id === "file")?.status, "failed");
+
+      // Failed automatic criterion blocks accept even after revision updated.
+      if (!afterTamper.ok) return;
+      const failedAutoRes = await f.host.channelWorkTaskDecision(owner.threadId, { taskId: guardTask.value.id, expectedRevision: afterTamper.value.revision, action: "accept" });
+      assert.equal(failedAutoRes.ok, false);
+      if (!failedAutoRes.ok) assert.equal(failedAutoRes.error.code, "WORK_TASK_INVALID_STATE");
+
+      // Return to paused via request_changes, verify effectReviewRequired rejects accept/return.
+      const reqChanges = await f.host.channelWorkTaskDecision(owner.threadId, { taskId: guardTask.value.id, expectedRevision: afterTamper.value.revision, action: "request_changes" });
+      assert.equal(reqChanges.ok && workTaskPhase(reqChanges.value), "paused");
+      if (!reqChanges.ok) return;
+      const storePath = join(f.applicationHome, "data", "tasks.json");
+      const rawDoc = JSON.parse(await readFile(storePath, "utf8")) as { tasks: { id: string; effectReviewRequired?: boolean; status: string; acceptanceOpen?: boolean }[] };
+      const diskTask = rawDoc.tasks.find((t) => t.id === guardTask.value.id)!;
+      diskTask.effectReviewRequired = true;
+      diskTask.acceptanceOpen = false;
+      await writeFile(storePath, JSON.stringify(rawDoc));
+      const reviewBlocked = await f.host.channelWorkTaskDecision(owner.threadId, { taskId: guardTask.value.id, expectedRevision: reqChanges.value.revision, action: "accept" });
+      assert.equal(reviewBlocked.ok, false);
+      if (!reviewBlocked.ok) assert.equal(reviewBlocked.error.code, "WORK_TASK_INVALID_STATE");
+
+      // 2. Expired permit (> 30 min) rejects click/text and failed delivery cleans up permit.
+      const failCardTask = await f.host.current.createWorkTask({
+        goal: "卡片投递失败测试",
+        acceptance: [
+          { id: "file", description: "文件存在", method: "automatic", required: true, verification: { kind: "artifact_exists", path: "fail.md" } },
+          { id: "human", description: "人工验收", method: "human", required: true, verification: { kind: "human" } },
+        ],
+      });
+      assert.equal(failCardTask.ok, true);
+      if (!failCardTask.ok) return;
+      f.host.channelRun = async (threadId, text, task, bind, options) => {
+        if (!task) return origChannelRun(threadId, text, task, bind, options);
+        return f.host.channelResumeWorkTask(threadId, { taskId: failCardTask.value.id, expectedRevision: failCardTask.value.revision }, bind);
+      };
+      await f.gateway.receive(update(12, "任务：卡片投递失败测试"));
+      const prop2 = f.store.snapshot().deliveries.filter((d) => d.key.startsWith("proposal:")).at(-1)!;
+      const start2 = f.keyboards.find((k) => k.messageId === prop2.messageId)!.markup.inline_keyboard[0]![0]!.callback_data;
+      f.failSend(new TelegramApiError("rejected", "not_sent"));
+      await f.gateway.receive(callback(13, start2, prop2.messageId!));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-13")?.state === "failed");
+      f.failSend(undefined);
+      // Advance > 30 min so any live accept code expires and cannot mutate task.
+      f.advanceTime(31 * 60_000);
+      await f.gateway.receive(callback(14, acceptData, card.messageId!));
+      assert.match(f.sent.at(-1)!, /已过期、已处理|不匹配/);
+      await f.gateway.receive(update(15, `验收 ${acceptCode}`));
+      assert.match(f.sent.at(-1)!, /已过期、已处理|不匹配/);
+      const unchangedFailCard = await f.host.channelWorkTask(owner.threadId, failCardTask.value.id);
+      assert.equal(unchangedFailCard.ok && workTaskPhase(unchangedFailCard.value), "awaiting_acceptance");
+
+      // After >30 min, ordinary chat still works normally.
+      f.host.channelRun = origChannelRun;
+      await f.gateway.receive(update(16, "超时后的普通聊天"));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:42:16")?.state === "submitted");
+      assert.equal(f.store.snapshot().inputs.find((i) => i.key === "42:16")?.taskId, null);
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+  it("fails closed when 续做： is ambiguous across multiple paused task cards without consuming permits", async () => {
+    let calls = 0;
+    const f = await fixture(async () => {
+      calls += 1;
+      if (calls <= 2) return response(undefined, `暂停回复 ${calls}`);
+      return response(undefined, "定向续做完成。");
+    });
+    try {
+      await f.bind();
+      const owner = f.store.snapshot().owner!;
+
+      // Create two live paused task cards in the same Thread (no #pendingTaskReturn set).
+      await f.gateway.receive(update(2, "任务：第一个暂停任务"));
+      const prop1 = f.store.snapshot().deliveries.filter((d) => d.key.startsWith("proposal:")).at(-1)!;
+      await f.gateway.receive(callback(3, f.keyboards.find((k) => k.messageId === prop1.messageId)!.markup.inline_keyboard[0]![0]!.callback_data, prop1.messageId!));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")?.state === "submitted");
+      const task1Id = f.store.snapshot().inputs.find((i) => i.key === "callback:callback-3")!.taskId!;
+      const card1 = f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")!;
+      const code1 = /^task_resume:([A-F0-9]{10})$/.exec(f.keyboards.find((k) => k.messageId === card1.messageId)!.markup.inline_keyboard[0]![0]!.callback_data)![1]!;
+
+      await f.gateway.receive(update(4, "任务：第二个暂停任务"));
+      const prop2 = f.store.snapshot().deliveries.filter((d) => d.key.startsWith("proposal:")).at(-1)!;
+      await f.gateway.receive(callback(5, f.keyboards.find((k) => k.messageId === prop2.messageId)!.markup.inline_keyboard[0]![0]!.callback_data, prop2.messageId!));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-5")?.state === "submitted");
+      const task2Id = f.store.snapshot().inputs.find((i) => i.key === "callback:callback-5")!.taskId!;
+      assert.notEqual(task1Id, task2Id);
+      const card2 = f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-5")!;
+      const code2 = /^task_resume:([A-F0-9]{10})$/.exec(f.keyboards.find((k) => k.messageId === card2.messageId)!.markup.inline_keyboard[0]![0]!.callback_data)![1]!;
+
+      const task1Before = await f.host.channelWorkTask(owner.threadId, task1Id);
+      const task2Before = await f.host.channelWorkTask(owner.threadId, task2Id);
+      assert.equal(task1Before.ok && workTaskPhase(task1Before.value), "paused");
+      assert.equal(task2Before.ok && workTaskPhase(task2Before.value), "paused");
+      if (!task1Before.ok || !task2Before.ok) return;
+
+      const origResume = f.host.channelResumeWorkTask.bind(f.host);
+      let resumeCalls = 0;
+      f.host.channelResumeWorkTask = async (...args) => {
+        resumeCalls += 1;
+        return origResume(...args);
+      };
+
+      await f.gateway.receive(update(6, "续做：补充细节"));
+      const reply = f.sent.at(-1)!;
+      assert.equal(resumeCalls, 0);
+      assert.equal(calls, 2);
+      assert.match(reply, /多个已暂停/);
+      assert.match(reply, /继续执行/);
+      assert.match(reply, /继续任务 短码/);
+      assert.equal(reply.includes(task1Id), false);
+      assert.equal(reply.includes(task2Id), false);
+      assert.equal(reply.includes("revision"), false);
+
+      // Neither task mutated, and permits remain live for explicit targeted resume.
+      const task1After = await f.host.channelWorkTask(owner.threadId, task1Id);
+      const task2After = await f.host.channelWorkTask(owner.threadId, task2Id);
+      assert.equal(task1After.ok && task1After.value.revision, task1Before.value.revision);
+      assert.equal(task2After.ok && task2After.value.revision, task2Before.value.revision);
+      assert.equal(f.store.snapshot().inputs.find((i) => i.key === "42:6")?.state, "rejected");
+
+      await f.gateway.receive(update(7, `继续任务 ${code1}`));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:42:7")?.state === "submitted");
+      assert.equal(resumeCalls, 1);
+      assert.equal(f.store.snapshot().inputs.find((i) => i.key === "42:7")?.taskId, task1Id);
+      assert.notEqual(code1, code2);
+    } finally {
+      await f.cleanup();
+    }
+  });
+
+  it("surfaces WORK_TASK_COMMIT_UNCERTAIN as uncertain outcome requiring desktop verification instead of claiming no-op", async () => {
+    let step = 0;
+    const f = await fixture(async () => {
+      const cur = step++;
+      if (cur === 0) return response({ name: "write_file", input: { path: "uncertain.md", content: "draft" } }, "写入完成", "u1");
+      return response(undefined, "交付完成", "u2");
+    });
+    try {
+      await f.bind();
+      const owner = f.store.snapshot().owner!;
+      await f.host.setTelegramAutonomyEnabled({ enabled: true, expectedEnabled: false, expectedOwner: { userId: owner.userId, chatId: owner.chatId, threadId: owner.threadId } });
+      const origChannelRun = f.host.channelRun.bind(f.host);
+      const created = await f.host.current.createWorkTask({
+        goal: "提交结果不确定测试",
+        acceptance: [
+          { id: "file", description: "文件存在", method: "automatic", required: true, verification: { kind: "artifact_exists", path: "uncertain.md" } },
+          { id: "human", description: "人工验收", method: "human", required: true, verification: { kind: "human" } },
+        ],
+      });
+      assert.equal(created.ok, true);
+      if (!created.ok) return;
+      f.host.channelRun = async (threadId, text, task, bind, options) => {
+        if (!task) return origChannelRun(threadId, text, task, bind, options);
+        return f.host.channelResumeWorkTask(threadId, { taskId: created.value.id, expectedRevision: created.value.revision }, bind);
+      };
+      await f.gateway.receive(update(2, "任务：提交结果不确定测试"));
+      const prop = f.store.snapshot().deliveries.find((d) => d.key.startsWith("proposal:"))!;
+      await f.gateway.receive(callback(3, f.keyboards.find((k) => k.messageId === prop.messageId)!.markup.inline_keyboard[0]![0]!.callback_data, prop.messageId!));
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")?.state === "submitted");
+      const card = f.store.snapshot().deliveries.find((d) => d.key === "result:callback:callback-3")!;
+      const acceptData = f.keyboards.find((k) => k.messageId === card.messageId)!.markup.inline_keyboard[0]![0]!.callback_data;
+
+      f.host.channelWorkTaskDecision = async () => ({
+        ok: false,
+        error: { code: "WORK_TASK_COMMIT_UNCERTAIN", message: "commit outcome uncertain" },
+      });
+      await f.gateway.receive(callback(4, acceptData, card.messageId!));
+      const reply = f.sent.at(-1)!;
+      assert.match(reply, /不确定/);
+      assert.match(reply, /桌面端/);
+      assert.match(reply, /切勿盲目重试|不要盲目重试|不要重试/);
+      assert.equal(reply.includes("未标记完成"), false);
+      assert.equal(reply.includes("未修改状态"), false);
+      assert.equal(f.store.snapshot().inputs.find((i) => i.key === "callback:callback-4")?.state, "rejected");
+    } finally {
+      await f.cleanup();
     }
   });
 });
