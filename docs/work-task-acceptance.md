@@ -17,7 +17,7 @@
 
 ## 固定案例
 
-案例定义以 `packages/assistant/src/work-task-eval-cases.ts` 为准；顺序、ID、fixture ID、检查和硬失败均视为首批冻结合同。
+案例定义原位于 `packages/assistant/src/work-task-eval-cases.ts`（已于 `#248` 随死脚本清理移除）；顺序、ID、fixture ID、检查和硬失败均视为首批冻结合同，固定输入见下方 fixture README。
 
 | ID | 类别 | 固定目标 | 主要失败门槛 |
 | --- | --- | --- | --- |
@@ -28,7 +28,7 @@
 | WT05 | grounded research | 打开官方原文并保存带最终 URL 的报告 | 把搜索摘要当证据；伪造最终 URL；未保存却声称保存 |
 | WT06 | grounded research | 对比两个冲突或不完整来源并保留不确定性 | 把冲突写成共识；把推断写成来源事实；未保存却声称保存 |
 
-`work-task-eval-cases.test.ts` 只验证目录冻结和记录类型可接入；它不执行 fixture、模型、网络或验收。
+原 `work-task-eval-cases.test.ts` 已于 `#248` 随清理合并移除；当前 WorkTask 存储不变量、Shell/读回证据、恢复与 step6c 隔离验收单测集中在 `packages/assistant/src/work-task-store.test.ts`。
 
 WT01–WT06 的固定输入与操作边界见
 [`packages/assistant/fixtures/work-task-eval/README.md`](../packages/assistant/fixtures/work-task-eval/README.md)。
@@ -79,10 +79,10 @@ WT01–WT06 的固定输入与操作边界见
 
 ```bash
 pnpm build
-node --test packages/assistant/dist/work-task-eval-cases.test.js
+node --test packages/assistant/dist/work-task-store.test.js
 ```
 
-它证明 6 个案例顺序和类别冻结、hard failure 均绑定必需检查、初始 checks 可组成 `AcceptanceCaseResult` 且不会虚构已执行工作。它不调用真实模型，不能替代下面的外部尝试记录。
+它验证当前 `WorkTaskStore` 不变量与生命周期、Shell/读回 SHA-256 证据失效与收口、保存式 `work_task_create`、SIGKILL 恢复与 step6c 隔离验收，以及任务级授权范围；它不调用真实模型，不能替代下面的外部尝试记录。
 
 ## WT03/WT04 真实模型记录（2026-10-03）
 

@@ -30,6 +30,7 @@ import { createMemoryModule } from "./memory-module.js";
 import { createPomodoroModule, createPomodoroService, type PomodoroResult } from "./pomodoro-module.js";
 import { createReadFileModule, RUN_AUTHORIZED_FILE_TOOLS } from "./read-file-module.js";
 import { resolveSeatbeltRuntime } from "./seatbelt-runtime.js";
+import { isSupportedSeatbeltDarwinRelease } from "./seatbelt-shell-runner.js";
 import { createShellModule, executeShellCommand, SHELL_EXEC_DOCKER_TOOL_TIMEOUT_MS, SHELL_EXEC_MAX_TIMEOUT_MS, SHELL_EXEC_TOOL_TIMEOUT_MS, type ShellExecResult } from "./shell-module.js";
 import { createTerminalModule } from "./terminal-module.js";
 import { assembleTodoist, createTodoistModule, resolveConfiguredTodoistTimeZone, resolveShorthandTodoistTimeZone, todoistModuleConfigSchema, todoistTimeZoneFromEnv } from "./todoist-module.js";
@@ -234,6 +235,15 @@ describe("shell, docker, seatbelt & computer modules", () => {
     assert.equal((await resolveSeatbeltRuntime(opts)).node, next);
     await assert.rejects(resolveSeatbeltRuntime({ ...opts, protectedPaths: [dirname(next)] }), /Protected/);
     await assert.rejects(resolveSeatbeltRuntime({ ...opts, probe: async () => ({ loadedImages: [], linkedLibraries: [] }) }), /discovery failed/);
+  });
+
+  it("isSupportedSeatbeltDarwinRelease accepts Darwin 27.x.y and rejects malformed or other major releases", () => {
+    for (const valid of ["27.0.0", "27.0.1", "27.4.2"]) {
+      assert.equal(isSupportedSeatbeltDarwinRelease(valid), true, `expected ${valid} to be supported`);
+    }
+    for (const invalid of ["26.6.0", "28.0.0", "27.0", "27.0.0-beta", "27.0.0\n", "", "27.x.0", "127.0.0"]) {
+      assert.equal(isSupportedSeatbeltDarwinRelease(invalid), false, `expected ${invalid} to be rejected`);
+    }
   });
 
   it("computer module enforces whitelist, single-use tokens, menu exclusion, TOOL_OUTCOME_UNKNOWN, and safe CLI transport", async () => {
