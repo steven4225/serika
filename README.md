@@ -19,18 +19,17 @@ pnpm build
 
 迁仓不改变 bundle ID、`serika://`、原 userData、workspace、Thread、transcript、记忆、草稿或任务格式。已有本机入口和 launchd 服务需要显式切换路径，不在启动时偷偷替换。安装迁移、回滚和可直接交给 Grokbot 的检查步骤见 [桌面使用与验收](apps/desktop/README.md#单仓入口与-grokbot-检查)。
 
-这是一个已具备本地 Agent 执行能力的实验性运行时。M10 之后不再预建通用平台功能；当前是用真实小开发任务验证单 Agent 能否交付可 review 的修改。
+Serika 是一个面向本机真实日用的个人助理单仓应用，聚焦项目交办闭环、桌面端体验、模型层能力与 Telegram 实战化。
 
 ## 当前结论
 
-- TypeScript + Node.js，使用 pnpm 管理依赖。
-- AI SDK adapter 使用 `streamText`，由框架自行控制模型—工具循环。
-- 对上提供自己的 `AgentRuntime` 契约，不让应用直接依赖 AI SDK 的循环实现。
-- 当前本地路径支持单 Agent、多步工具调用、流式事件、取消、超时，以及基于 JSONL 的对话恢复。
-- TUI 已支持受控的文件读写、当前工具调用的临时 y/n 确认，以及显式的 workspace 记忆；后台 worker 支持一次性/重复任务和结果 inbox。
-- 持久化人工审批、Web UI、RAG、自动写入的长期/全局记忆、多 Agent 和 Durable 执行不在当前本地主链内。workspace JSON/JSONL 不提供可恢复的外部副作用保证。
+- TypeScript + Node.js（pnpm workspace）：`packages/core`、`packages/ai-sdk-adapter`、`packages/assistant`、`apps/cli`、`apps/desktop`。
+- AI SDK adapter 在 `AgentLoop`（`packages/ai-sdk-adapter`）内封装 `streamText`，对上暴露 `AgentRuntime` 契约；桌面、CLI/TUI、Telegram 网关与后台 worker 共用同一套执行循环。
+- 单一本地真值：用户级 home（`~/.serika` 或显式 `SERIKA_HOME`）与授权项目工作区下的 JSON/JSONL 文件；已移除 PostgreSQL durable 编排器（见 ADR 0001）。
+- 当前 `main` 核心能力：五层稳定前缀上下文与后台压缩、v7 `user`/`project` 隔离记忆（含原话来源校验、撤回与隐私排除）、四态 `TaskStore` 与证据驱动的 `WorkTask`（含前台交办短回复续做与结单前产物/测试复核）、D10 命令配方与无变化静默提醒过滤、静态白名单 stdio MCP（阶段 5A/5B）、Electron 桌面与常驻宿主、Telegram 多对话切换与交互按钮、以及 macOS Seatbelt / Docker Shell 沙箱。
+- 副作用底线（I1–I5）：未知外部效果绝不伪装为普通失败、取消或超时；非幂等工具不自动重试，进入显式核对；审批先于工具执行落盘。
 
-完整设计见 [docs/architecture-v0.md](docs/architecture-v0.md)。
+完整架构与演进路线见 [docs/architecture-v2.md](docs/architecture-v2.md)，文档总索引见 [docs/INDEX.md](docs/INDEX.md)，安全与权限底线见 [docs/security-invariants.md](docs/security-invariants.md)。
 
 ## 本机指定应用（Cua Driver，实验性）
 
