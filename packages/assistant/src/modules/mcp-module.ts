@@ -1,4 +1,5 @@
 import { jsonSchema, tool } from "ai";
+import { hashCanonicalJson, type CanonicalJsonValue } from "@serika/core";
 import type { RegisteredTool } from "@serika/ai-sdk-adapter";
 import { EXECUTION_RECORD_PREVIEW_BYTES } from "../execution-record-store.js";
 import { SHELL_EXEC_KILL_GRACE_MS } from "./shell-module.js";
@@ -83,6 +84,41 @@ export interface ConnectedMcpServer {
   readonly config: ResolvedMcpServerConfig;
   readonly client: McpStdioClient;
   readonly tools: readonly McpDiscoveredTool[];
+  readonly reconnect?: (() => Promise<McpStdioClient | null>) | undefined;
+}
+
+interface McpConnectionState {
+  readonly entry: ConnectedMcpServer;
+  client: McpStdioClient;
+  reconnecting: Promise<McpStdioClient | null> | null;
+}
+
+function matchesExpectedTools(
+  config: ResolvedMcpServerConfig,
+  expected: readonly McpDiscoveredTool[],
+  discovered: readonly McpDiscoveredTool[],
+): boolean {
+  const allowlist = config.allowedTools === undefined ? null : new Set(config.allowedTools);
+  const eligible = discovered.filter(
+    (item) => RAW_TOOL_NAME_PATTERN.test(item.name) && (allowlist === null || allowlist.has(item.name)),
+  );
+  if (eligible.length !== expected.length) return false;
+  const byName = new Map<string, McpDiscoveredTool>();
+  for (const item of eligible) {
+    if (byName.has(item.name)) return false;
+    byName.set(item.name, item);
+  }
+  return expected.every((item) => {
+    const actual = byName.get(item.name);
+    if (actual === undefined) return false;
+    try {
+      const canonical = (schema: Record<string, unknown>) =>
+        hashCanonicalJson(JSON.parse(JSON.stringify(schema)) as CanonicalJsonValue);
+      return canonical(actual.inputSchema) === canonical(item.inputSchema);
+    } catch {
+      return false;
+    }
+  });
 }
 
 export interface McpAssembly {
@@ -134,8 +170,52 @@ export function createMcpModule(
   }> = [];
   const seenNames = new Set<string>();
 
-  for (const entry of servers) {
-    const { config, client, tools } = entry;
+  const connections: McpConnectionState[] = servers.map((entry) => ({
+    entry,
+    client: entry.client,
+    reconnecting: null,
+  }));
+
+  const ensureClient = async (conn: McpConnectionState): Promise<McpStdioClient | null> => {
+    if (disposed) return null;
+    if (!conn.client.isClosed()) return conn.client;
+    if (!conn.entry.reconnect) return null;
+    if (conn.reconnecting === null) {
+      const previous = conn.client;
+      const attempt = (async (): Promise<McpStdioClient | null> => {
+        let next: McpStdioClient | null = null;
+        try {
+          next = await conn.entry.reconnect!();
+          if (disposed || next === null || next.isClosed()) {
+            next?.dispose();
+            return null;
+          }
+          const nextTools = await next.listTools();
+          if (disposed || !matchesExpectedTools(conn.entry.config, conn.entry.tools, nextTools)) {
+            next.dispose();
+            return null;
+          }
+          conn.client = next;
+          previous.dispose();
+          return next;
+        } catch {
+          next?.dispose();
+          return null;
+        }
+      })();
+      conn.reconnecting = attempt;
+      void attempt.finally(() => {
+        if (conn.reconnecting === attempt) {
+          conn.reconnecting = null;
+        }
+      });
+    }
+    const active = await conn.reconnecting;
+    return !disposed && active !== null && !active.isClosed() ? active : null;
+  };
+
+  for (const conn of connections) {
+    const { config, tools } = conn.entry;
     const allowlist = config.allowedTools === undefined ? null : new Set(config.allowedTools);
     for (const discovered of tools) {
       if (!RAW_TOOL_NAME_PATTERN.test(discovered.name)) {
@@ -168,7 +248,19 @@ export function createMcpModule(
           inputSchema: jsonSchema<Record<string, unknown>>(discovered.inputSchema),
           execute: async (input, { abortSignal }) => {
             const signal = abortSignal ?? neverAborted;
-            if (disposed || client.isClosed()) {
+            if (disposed) {
+              return {
+                ok: false as const,
+                dispatched: false as const,
+                error: {
+                  code: "MCP_SERVER_UNAVAILABLE",
+                  message: `MCP server ${config.id} is closed; no call was dispatched`,
+                },
+              };
+            }
+            signal.throwIfAborted();
+            const activeClient = await ensureClient(conn);
+            if (activeClient === null) {
               return {
                 ok: false as const,
                 dispatched: false as const,
@@ -180,7 +272,7 @@ export function createMcpModule(
             }
             signal.throwIfAborted();
             try {
-              return await client.callTool(discovered.name, input, signal);
+              return await activeClient.callTool(discovered.name, input, signal);
             } catch (error) {
               if (error instanceof McpClientError && !error.dispatched) {
                 if (signal.aborted) throw signal.reason ?? error;
@@ -230,8 +322,9 @@ export function createMcpModule(
       }
       return () => {
         disposed = true;
-        for (const entry of servers) {
-          entry.client.dispose();
+        for (const conn of connections) {
+          conn.client.dispose();
+          if (conn.client !== conn.entry.client) conn.entry.client.dispose();
         }
       };
     },
@@ -261,13 +354,19 @@ export async function assembleMcp(input: {
   const statuses: McpServerStatus[] = [];
   const warnings: string[] = [];
   const connected: ConnectedMcpServer[] = [];
+  const liveClients = new Map<string, McpStdioClient>();
   let disposed = false;
 
   const disposeAll = (): void => {
     if (disposed) return;
     disposed = true;
-    for (const entry of connected) {
-      entry.client.dispose();
+    const toDispose = new Set<McpStdioClient>([
+      ...liveClients.values(),
+      ...connected.map((entry) => entry.client),
+    ]);
+    liveClients.clear();
+    for (const client of toDispose) {
+      client.dispose();
     }
   };
 
@@ -315,7 +414,22 @@ export async function assembleMcp(input: {
         for (const name of registeredNames) {
           reserved.add(name);
         }
-        connected.push({ config: server, client, tools: eligible });
+        liveClients.set(server.id, client);
+        connected.push({
+          config: server,
+          client,
+          tools: eligible,
+          reconnect: async () => {
+            if (disposed) return null;
+            const next = await connect(server, { env: input.env });
+            if (disposed) {
+              next.dispose();
+              return null;
+            }
+            liveClients.set(server.id, next);
+            return next;
+          },
+        });
         statuses.push({
           id: server.id,
           enabled: true,

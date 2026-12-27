@@ -27,6 +27,7 @@ import { userWaitLabel } from "./task-trust.js";
 import type { PendingToolApproval } from "./tool-confirmation.js";
 import type { PendingHerdrSelection, SelectHerdrTargetInput } from "./foreground-herdr.js";
 import { memoryControlFailure } from "./memory-controls.js";
+import { findActiveModelPreset } from "./model-config.js";
 import type { ModelUsagePage } from "./model-usage.js";
 
 const MAX_RECENT_OUTPUT_CHARS = 16 * 1024;
@@ -643,6 +644,9 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
       if (text.trim().length === 0 && attachments.length === 0) return { ok: false, reason: "empty" };
       const previousBackground = state.kind === "running" && state.background === true ? backgroundTask : undefined;
       if (closed || (state.kind !== "idle" && previousBackground === undefined)) return { ok: false, reason: "busy" };
+      if (attachments.some(item => item.mediaType.startsWith("image/")) && findActiveModelPreset(app.moduleConfig?.models)?.supportsVision === false) {
+        throw new Error("当前模型预设不支持图片输入（supportsVision: false），请切换到支持视觉的模型或移除图片附件。");
+      }
       const excludeFromConsolidation = options?.memoryConsolidation === "exclude" || attachments.length > 0;
 
       cancelRequested = false;

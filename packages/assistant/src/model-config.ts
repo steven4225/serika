@@ -16,10 +16,12 @@ export interface ModelPreset {
   modelId: string;
   contextWindowTokens: number;
   thinking?: ModelThinkingMode | undefined;
+  supportsVision?: boolean | undefined;
 }
 
 export interface ModelsConfig {
   activePreset?: string | null | undefined;
+  backgroundPreset?: string | null | undefined;
   presets: readonly ModelPreset[];
 }
 
@@ -88,6 +90,14 @@ export function findActiveModelPreset(models?: ModelsConfig): ModelPreset | unde
   if (activeId == null) return undefined;
   const preset = models?.presets.find(item => item.id === activeId);
   if (!preset) throw new Error(`Active model preset not found: ${activeId}`);
+  return preset;
+}
+
+export function findBackgroundModelPreset(models?: ModelsConfig): ModelPreset | undefined {
+  const backgroundId = models?.backgroundPreset;
+  if (backgroundId == null) return undefined;
+  const preset = models?.presets.find(item => item.id === backgroundId);
+  if (!preset) throw new Error(`Background model preset not found: ${backgroundId}`);
   return preset;
 }
 
@@ -218,6 +228,7 @@ export function resolveAssistantModel(
   options?: { fetch?: typeof fetch; models?: ModelsConfig; disableThinking?: boolean; useMock?: boolean },
 ): ResolvedAssistantModel {
   const preset = findActiveModelPreset(options?.models);
+  const bgPreset = findBackgroundModelPreset(options?.models);
   if (shouldUseMockModel(env, preset, options?.useMock)) {
     const mock = createMockModel();
     if (typeof mock === "string") throw new Error("Mock model factory must return a LanguageModel object");
@@ -239,10 +250,22 @@ export function resolveAssistantModel(
   const baseURL = env[`${defaults.prefix}_BASE_URL`] ?? defaults.baseURL;
   const fetchOpts = options?.fetch ? { fetch: options.fetch } : undefined;
   const thinking: ModelThinkingMode = options?.disableThinking ? "off" : (preset?.thinking ?? "off");
-  const backgroundModel = createConfiguredModel({
-    adapter: "openai-compatible", baseURL, modelId, apiKey, ...buildThinkingConnection(provider, modelId, "off"),
-  }, fetchOpts);
-  const model = thinking === "off"
+  const backgroundModel = bgPreset
+    ? (() => {
+        const bgDefaults = PROVIDER_DEFAULTS[bgPreset.provider];
+        const bgApiKey = env[`${bgDefaults.prefix}_API_KEY`]?.trim();
+        if (!bgApiKey) {
+          throw new Error(`${bgDefaults.prefix}_API_KEY is required for background model preset ${bgPreset.id} (${bgPreset.provider})`);
+        }
+        const bgBaseURL = env[`${bgDefaults.prefix}_BASE_URL`] ?? bgDefaults.baseURL;
+        return createConfiguredModel({
+          adapter: "openai-compatible", baseURL: bgBaseURL, modelId: bgPreset.modelId, apiKey: bgApiKey, ...buildThinkingConnection(bgPreset.provider, bgPreset.modelId, "off"),
+        }, fetchOpts);
+      })()
+    : createConfiguredModel({
+        adapter: "openai-compatible", baseURL, modelId, apiKey, ...buildThinkingConnection(provider, modelId, "off"),
+      }, fetchOpts);
+  const model = !bgPreset && thinking === "off"
     ? backgroundModel
     : createConfiguredModel({
         adapter: "openai-compatible", baseURL, modelId, apiKey, ...buildThinkingConnection(provider, modelId, thinking),

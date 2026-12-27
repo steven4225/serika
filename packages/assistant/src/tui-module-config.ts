@@ -213,6 +213,7 @@ const tuiModuleConfigSchema = z.object({
   ).optional(),
   models: z.object({
     activePreset: nonEmptyString.nullable().optional(),
+    backgroundPreset: nonEmptyString.nullable().optional(),
     presets: z.array(z.object({
       id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
       label: nonEmptyString.max(64).optional(),
@@ -220,6 +221,7 @@ const tuiModuleConfigSchema = z.object({
       modelId: nonEmptyString.max(128),
       contextWindowTokens: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
       thinking: z.enum(MODEL_THINKING_MODES).optional(),
+      supportsVision: z.boolean().optional(),
     }).strict()).max(16),
   }).strict().superRefine((models, ctx) => {
     if (new Set(models.presets.map(preset => preset.id)).size !== models.presets.length) {
@@ -227,6 +229,9 @@ const tuiModuleConfigSchema = z.object({
     }
     if (models.activePreset != null && !models.presets.some(preset => preset.id === models.activePreset)) {
       ctx.addIssue({ code: "custom", message: "activePreset must reference an existing preset id" });
+    }
+    if (models.backgroundPreset != null && !models.presets.some(preset => preset.id === models.backgroundPreset)) {
+      ctx.addIssue({ code: "custom", message: "backgroundPreset must reference an existing preset id" });
     }
   }).optional(),
   automation: automationConfigSchema.optional(),

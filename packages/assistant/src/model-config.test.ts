@@ -14,7 +14,7 @@ import { availableInputTokens, DEFAULT_CONTEXT_BUDGET_CONFIG, defaultContextBudg
 import { createDemoModel } from "./demo-model.js";
 import { EXECUTION_RECORD_FILE, ExecutionRecordStore } from "./execution-record-store.js";
 import { ModelCallLog, modelInputSegments } from "./model-call-log.js";
-import { configureCliModel, inspectCliModelConfig, inspectModelPresets, resolveAssistantModel, resolveModelContextWindow } from "./model-config.js";
+import { configureCliModel, findBackgroundModelPreset, inspectCliModelConfig, inspectModelPresets, resolveAssistantModel, resolveModelContextWindow } from "./model-config.js";
 import { modelToolContext } from "./model-tool-context.js";
 import { observeModelUsage } from "./model-usage-observer.js";
 import { estimatedModelCost, validModelCall, validModelPrice, type ModelCallRecord, type ModelPurpose } from "./model-usage.js";
@@ -121,6 +121,76 @@ describe("model config, presets & context window resolution", () => {
       assert.equal(diag.value.budget.inputBudgetTokens, 91_136);
       assert.equal(diag.value.modelCapacity?.source, "environment");
     } finally { app.dispose(); }
+  });
+
+  it("validates backgroundPreset and supportsVision and routes backgroundModel with thinking disabled", async () => {
+    const basePresets = [
+      { id: "main-vision", provider: "command-code" as const, modelId: "deepseek/pro", contextWindowTokens: 128_000, thinking: "high" as const, supportsVision: true },
+      { id: "bg-fast", provider: "deepseek" as const, modelId: "deepseek-chat", contextWindowTokens: 64_000, thinking: "on" as const, supportsVision: false },
+    ];
+
+    const parsedValid = parseTuiModuleConfig({ version: 2, modules: {}, models: { activePreset: "main-vision", backgroundPreset: "bg-fast", presets: basePresets } });
+    assert.equal(findBackgroundModelPreset(parsedValid.models)?.id, "bg-fast");
+    assert.equal(parsedValid.models?.presets[0]?.supportsVision, true);
+    assert.equal(parsedValid.models?.presets[1]?.supportsVision, false);
+
+    const parsedNull = parseTuiModuleConfig({ version: 2, modules: {}, models: { activePreset: "main-vision", backgroundPreset: null, presets: basePresets } });
+    assert.equal(findBackgroundModelPreset(parsedNull.models), undefined);
+
+    const parsedOmitted = parseTuiModuleConfig({ version: 2, modules: {}, models: { activePreset: "plain", presets: [{ id: "plain", provider: "deepseek", modelId: "deepseek-chat", contextWindowTokens: 32_000 }] } });
+    assert.equal(findBackgroundModelPreset(parsedOmitted.models), undefined);
+    assert.equal(parsedOmitted.models?.presets[0]?.supportsVision, undefined);
+
+    // Negative cases: unknown backgroundPreset & invalid supportsVision type
+    assert.throws(() => parseTuiModuleConfig({ version: 2, modules: {}, models: { activePreset: "main-vision", backgroundPreset: "does-not-exist", presets: basePresets } }), /Invalid TUI config schema/);
+    assert.throws(() => findBackgroundModelPreset({ activePreset: "main-vision", backgroundPreset: "does-not-exist", presets: basePresets }), /Background model preset not found: does-not-exist/);
+    assert.throws(() => parseTuiModuleConfig({ version: 2, modules: {}, models: { activePreset: "main-vision", presets: [{ ...basePresets[0]!, supportsVision: "yes" }] } }), /Invalid TUI config schema/);
+    assert.throws(() => parseTuiModuleConfig({ version: 2, modules: {}, models: { activePreset: "main-vision", presets: [{ ...basePresets[0]!, supportsVision: 1 }] } }), /Invalid TUI config schema/);
+
+    // Fail closed when backgroundPreset provider key is missing (and in mock mode with unknown backgroundPreset)
+    assert.throws(() => resolveAssistantModel(createDemoModel, { COMMAND_CODE_API_KEY: "cc-k" }, { models: parsedValid.models! }), /DEEPSEEK_API_KEY is required for background model preset bg-fast \(deepseek\)/);
+    assert.throws(() => resolveAssistantModel(createDemoModel, { RUNLOOM_MODEL: "mock" }, { models: { activePreset: "main-vision", backgroundPreset: "missing", presets: basePresets } }), /Background model preset not found: missing/);
+
+    // Routes main model to activePreset (thinking enabled) and backgroundModel to bg-fast (thinking disabled)
+    const calls: Array<{ url: string; auth: string | null; model: string; thinking: unknown }> = [];
+    const routed = resolveAssistantModel(
+      createDemoModel,
+      { COMMAND_CODE_API_KEY: "cc-key", DEEPSEEK_API_KEY: "ds-key", DEEPSEEK_BASE_URL: "https://bg.test/v1" },
+      {
+        models: parsedValid.models!,
+        fetch: async (u, init) => {
+          const body = JSON.parse(String(init?.body)) as { model: string; thinking?: unknown };
+          const headers = new Headers(init?.headers);
+          calls.push({ url: String(u), auth: headers.get("authorization"), model: body.model, thinking: body.thinking });
+          return sse({ role: "assistant", content: "ok" });
+        },
+      },
+    );
+    assert.notEqual(routed.model, routed.backgroundModel);
+    await streamText({ model: routed.model, prompt: "hi", maxRetries: 0 }).text;
+    await streamText({ model: routed.backgroundModel, prompt: "compact", maxRetries: 0 }).text;
+    assert.deepEqual(calls, [
+      { url: "https://api.commandcode.ai/provider/v1/chat/completions", auth: "Bearer cc-key", model: "deepseek/pro", thinking: { type: "enabled" } },
+      { url: "https://bg.test/v1/chat/completions", auth: "Bearer ds-key", model: "deepseek-chat", thinking: { type: "disabled" } },
+    ]);
+
+    // When activePreset has thinking: off AND backgroundPreset is set, models stay distinct
+    const offMain = parseTuiModuleConfig({ version: 2, modules: {}, models: { activePreset: "main-off", backgroundPreset: "bg-fast", presets: [
+      { id: "main-off", provider: "command-code", modelId: "deepseek/main", contextWindowTokens: 128_000, thinking: "off" },
+      basePresets[1]!,
+    ] } });
+    const offCalls: string[] = [];
+    const routedOff = resolveAssistantModel(createDemoModel, { COMMAND_CODE_API_KEY: "cc-key", DEEPSEEK_API_KEY: "ds-key" }, {
+      models: offMain.models!,
+      fetch: async (_u, init) => {
+        offCalls.push(JSON.parse(String(init?.body)).model);
+        return sse({ role: "assistant", content: "ok" });
+      },
+    });
+    assert.notEqual(routedOff.model, routedOff.backgroundModel);
+    await streamText({ model: routedOff.model, prompt: "main", maxRetries: 0 }).text;
+    await streamText({ model: routedOff.backgroundModel, prompt: "bg", maxRetries: 0 }).text;
+    assert.deepEqual(offCalls, ["deepseek/main", "deepseek-chat"]);
   });
 });
 
