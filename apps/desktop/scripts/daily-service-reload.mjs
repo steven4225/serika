@@ -5,6 +5,8 @@ import { access, chmod, lstat, mkdir, open, readFile, realpath, rename, rm } fro
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { parseEnv } from "node:util";
 
 const RESIDENT_VERSION = 3;
@@ -13,6 +15,8 @@ const PRIVATE_CONFIG_MAX_BYTES = 64 * 1024;
 const WORK_TASK_MAX_BYTES = 512 * 1024;
 const TELEGRAM_STORE_MAX_BYTES = 8 * 1024 * 1024;
 const EXECUTION_RECORD_MAX_BYTES = 8 * 1024 * 1024;
+const EXECUTION_RECORD_SQLITE_MAX_BYTES = EXECUTION_RECORD_MAX_BYTES * 2;
+const SQLITE_HEADER = Buffer.from("SQLite format 3\0", "ascii");
 const TASK_FILE_MAX_BYTES = 16 * 1024 * 1024;
 const SERVICE_STOP_TIMEOUT_MS = 5_000;
 
@@ -80,6 +84,73 @@ async function readRegularJsonIfExists(filePath, maxBytes, label) {
   } finally {
     await handle.close();
   }
+}
+
+async function readRegularExecutionRunsIfExists(directory) {
+  const sqlitePath = join(directory, "execution-records.sqlite");
+  await assertNoSymlinkPath(sqlitePath);
+  await assertNoSymlinkPath(`${sqlitePath}-wal`);
+  await assertNoSymlinkPath(`${sqlitePath}-shm`);
+  let sqliteStats;
+  try {
+    sqliteStats = await lstat(sqlitePath);
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+    sqliteStats = null;
+  }
+  if (sqliteStats !== null) {
+    if (!sqliteStats.isFile() || sqliteStats.size < SQLITE_HEADER.length || sqliteStats.size > EXECUTION_RECORD_SQLITE_MAX_BYTES) {
+      throw new Error(`执行回执 execution-records.sqlite 不是普通文件或内容无效（${directory}）。`);
+    }
+    const handle = await open(sqlitePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const header = Buffer.alloc(SQLITE_HEADER.length);
+      const { bytesRead } = await handle.read(header, 0, SQLITE_HEADER.length, 0);
+      if (bytesRead !== SQLITE_HEADER.length || !header.equals(SQLITE_HEADER)) {
+        throw new Error(`execution-records.sqlite 文件头无效（${directory}）。`);
+      }
+    } finally {
+      await handle.close();
+    }
+    let walStats = null;
+    try {
+      walStats = await lstat(`${sqlitePath}-wal`);
+      if (!walStats.isFile() || walStats.size > EXECUTION_RECORD_SQLITE_MAX_BYTES) {
+        throw new Error(`执行回执 WAL 不是普通文件或超出上限（${directory}）。`);
+      }
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+    let db;
+    try {
+      if (walStats !== null && walStats.size > 0) {
+        db = new DatabaseSync(sqlitePath, { readOnly: true });
+      } else {
+        const immutableUrl = pathToFileURL(sqlitePath);
+        immutableUrl.searchParams.set("immutable", "1");
+        db = new DatabaseSync(immutableUrl.href, { readOnly: true });
+      }
+      const schemaRow = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
+      if (schemaRow?.value !== "2") throw new Error("unsupported schema version");
+      const rows = db.prepare("SELECT run_id, status, payload FROM runs ORDER BY ord ASC").all();
+      return rows.map((row) => {
+        if (typeof row?.payload !== "string") throw new Error("invalid payload");
+        const parsed = JSON.parse(row.payload);
+        if (!parsed || typeof parsed !== "object" || parsed.runId !== row.run_id || parsed.status !== row.status) {
+          throw new Error("mismatched run row");
+        }
+        return parsed;
+      });
+    } catch {
+      throw new Error(`execution-records.sqlite 内容损坏，无法安全确认服务空闲状态（${directory}）。`);
+    } finally {
+      try { db?.close(); } catch { /* ignore close error on corrupt db */ }
+    }
+  }
+  const execDoc = await readRegularJsonIfExists(join(directory, "execution-records.json"), EXECUTION_RECORD_MAX_BYTES, "执行回执 execution-records.json");
+  if (execDoc === null) return null;
+  if (!Array.isArray(execDoc.runs)) throw new Error(`execution-records.json 格式无效（${directory}）。`);
+  return execDoc.runs;
 }
 
 export function resolveDailyServicePaths({
@@ -399,10 +470,9 @@ export async function inspectHomeActivity({ paths, residentRegistered, residentR
     }
   }
   for (const directory of transcriptDirectories) {
-    const execDoc = await readRegularJsonIfExists(join(directory, "execution-records.json"), EXECUTION_RECORD_MAX_BYTES, "执行回执 execution-records.json");
-    if (execDoc === null) continue;
-    if (!Array.isArray(execDoc.runs)) throw new Error(`execution-records.json 格式无效（${directory}）。`);
-    for (const run of execDoc.runs) {
+    const runs = await readRegularExecutionRunsIfExists(directory);
+    if (runs === null) continue;
+    for (const run of runs) {
       if (run?.status === "running") {
         throw new Error(`检测到活跃运行中的执行记录（Run ${String(run.runId ?? "unknown")}），忙时拒绝切版或强杀服务。`);
       }

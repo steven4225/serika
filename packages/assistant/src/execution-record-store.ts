@@ -2,17 +2,47 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, readFile, rename, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import type { AgentErrorData, AgentEvent, RunResult } from "@serika/core";
 import { artifactReceiptPath } from "./workspace-path.js";
 import { acquireFlock, tryAcquireFlock, type FlockHandle } from "./flock.js";
 import { compactTraceEvent, TRACE_MAX_BYTES, TRACE_MAX_EVENTS, validTrace, validTraceUsage, type ExecutionTrace } from "./execution-trace.js";
 import { MODEL_CALL_LIMIT, validModelCall, type ModelCallRecord, type ModelUsagePage } from "./model-usage.js";
 
-export const EXECUTION_RECORD_FILE = "execution-records.json";
+export const EXECUTION_RECORD_FILE = "execution-records.sqlite";
+export const LEGACY_EXECUTION_RECORD_FILE = "execution-records.json";
+export const LEGACY_EXECUTION_RECORD_BACKUP_FILE = "execution-records.json.v1.bak";
 export const EXECUTION_RECORD_MAX_RUNS = 50;
 export const EXECUTION_RECORD_MAX_TOOLS = 1024;
 export const EXECUTION_RECORD_MAX_BYTES = 8 * 1024 * 1024;
 export const EXECUTION_RECORD_PREVIEW_BYTES = 2 * 1024;
+const SQLITE_MAX_FILE_BYTES = EXECUTION_RECORD_MAX_BYTES * 2;
+const SQLITE_HEADER = Buffer.from("SQLite format 3\0", "ascii");
+const SQLITE_SCHEMA_VERSION = "2";
+const NON_NEGATIVE_INT = /^(?:0|[1-9]\d*)$/;
+const SCHEMA_SQL = `
+  CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS runs (
+    ord INTEGER PRIMARY KEY,
+    run_id TEXT NOT NULL UNIQUE,
+    thread_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    payload TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_runs_thread_ord ON runs(thread_id, ord);
+  CREATE TABLE IF NOT EXISTS model_calls (
+    ord INTEGER PRIMARY KEY,
+    call_id TEXT NOT NULL UNIQUE,
+    thread_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    payload TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_model_calls_thread_ord ON model_calls(thread_id, ord);
+`;
 const FILE_WRITE_MAX_BYTES = 65_536;
 const FILE_PATH_MAX_BYTES = 1_024;
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -295,27 +325,402 @@ function closeOpenRunItems(run: ExecutionRunRecord, steerReason: string): void {
   }
 }
 
+interface StorePaths {
+  directory: string;
+  sqlite: string;
+  wal: string;
+  shm: string;
+  sqliteLock: string;
+  legacyJson: string;
+  legacyLock: string;
+  legacyBackup: string;
+}
+
+function storePaths(directory: string): StorePaths {
+  const dir = resolve(directory);
+  const sqlite = join(dir, EXECUTION_RECORD_FILE);
+  const legacyJson = join(dir, LEGACY_EXECUTION_RECORD_FILE);
+  return {
+    directory: dir,
+    sqlite,
+    wal: `${sqlite}-wal`,
+    shm: `${sqlite}-shm`,
+    sqliteLock: `${sqlite}.lock`,
+    legacyJson,
+    legacyLock: `${legacyJson}.lock`,
+    legacyBackup: join(dir, LEGACY_EXECUTION_RECORD_BACKUP_FILE),
+  };
+}
+
+async function inspectDirectory(directory: string): Promise<void> {
+  const stats = await lstat(directory).catch(error => fail("READ_FAILED", `Transcript directory unavailable: ${String(error)}`));
+  if (stats.isSymbolicLink()) fail("SYMLINK_NOT_ALLOWED", "Transcript directory must not be a symlink");
+  if (!stats.isDirectory()) fail("READ_FAILED", "Transcript path is not a directory");
+}
+
+async function inspectRegularFile(file: string, maxBytes: number): Promise<number | null> {
+  try {
+    const stats = await lstat(file);
+    if (stats.isSymbolicLink()) fail("SYMLINK_NOT_ALLOWED", "Execution record path must not be a symlink");
+    if (!stats.isFile()) fail("FILE_INVALID", "Execution record path is not a regular file");
+    if (stats.size > maxBytes) fail("FILE_INVALID", "Execution record file exceeds size limit");
+    return stats.size;
+  } catch (error) {
+    if (isObject(error) && error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+async function inspectSqliteHeader(file: string, size: number): Promise<void> {
+  if (size < SQLITE_HEADER.length) fail("FILE_INVALID", "Execution record file contains invalid SQLite data");
+  let handle;
+  try {
+    handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    if (isObject(error) && error.code === "ELOOP") fail("SYMLINK_NOT_ALLOWED", "Execution record path must not be a symlink");
+    fail("READ_FAILED", "Unable to read execution record file");
+  }
+  try {
+    const header = Buffer.alloc(SQLITE_HEADER.length);
+    const { bytesRead } = await handle.read(header, 0, SQLITE_HEADER.length, 0);
+    if (bytesRead !== SQLITE_HEADER.length || !header.equals(SQLITE_HEADER)) {
+      fail("FILE_INVALID", "Execution record file contains invalid SQLite data");
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+async function inspectStoreFiles(paths: StorePaths): Promise<{ sqliteSize: number | null; walSize: number | null; legacySize: number | null; backupSize: number | null }> {
+  const sqliteSize = await inspectRegularFile(paths.sqlite, SQLITE_MAX_FILE_BYTES);
+  const walSize = await inspectRegularFile(paths.wal, SQLITE_MAX_FILE_BYTES);
+  await inspectRegularFile(paths.shm, SQLITE_MAX_FILE_BYTES);
+  await inspectRegularFile(paths.sqliteLock, EXECUTION_RECORD_MAX_BYTES);
+  const legacySize = await inspectRegularFile(paths.legacyJson, EXECUTION_RECORD_MAX_BYTES);
+  await inspectRegularFile(paths.legacyLock, EXECUTION_RECORD_MAX_BYTES);
+  const backupSize = await inspectRegularFile(paths.legacyBackup, EXECUTION_RECORD_MAX_BYTES);
+  if (sqliteSize !== null) await inspectSqliteHeader(paths.sqlite, sqliteSize);
+  return { sqliteSize, walSize, legacySize, backupSize };
+}
+
+async function syncDirectory(directory: string): Promise<void> {
+  if (process.platform === "win32") return;
+  const handle = await open(directory, "r");
+  try { await handle.sync(); } finally { await handle.close(); }
+}
+
+async function readLegacyDocument(file: string): Promise<Document> {
+  try {
+    return validateDocument(JSON.parse(await readFile(file, "utf8")) as unknown);
+  } catch (error) {
+    if (error instanceof ExecutionRecordError) throw error;
+    if (error instanceof SyntaxError) fail("FILE_INVALID", "Execution record file contains invalid JSON");
+    fail("READ_FAILED", "Unable to read execution record file");
+  }
+}
+
+function configureDatabase(db: DatabaseSync): void {
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;");
+}
+
+function parseSqlitePayload(raw: unknown): unknown {
+  if (typeof raw !== "string") fail("FILE_INVALID", "Execution record file contains invalid SQLite data");
+  try { return JSON.parse(raw) as unknown; }
+  catch { fail("FILE_INVALID", "Execution record file contains invalid SQLite data"); }
+}
+
+function readSqliteDocument(paths: StorePaths, options: { walSize: number | null; checkpoint: boolean }): Document {
+  const readOnly = !options.checkpoint;
+  let db: DatabaseSync | undefined;
+  try {
+    if (readOnly && (options.walSize === null || options.walSize === 0)) {
+      const immutableUrl = pathToFileURL(paths.sqlite);
+      immutableUrl.searchParams.set("immutable", "1");
+      db = new DatabaseSync(immutableUrl.href, { readOnly: true });
+    } else if (readOnly) {
+      db = new DatabaseSync(paths.sqlite, { readOnly: true });
+    } else {
+      db = new DatabaseSync(paths.sqlite);
+      configureDatabase(db);
+    }
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('meta', 'runs', 'model_calls')").all() as { name: string }[];
+    if (tables.length !== 3) fail("FILE_INVALID", "Execution record file contains invalid SQLite data");
+    const metaRows = db.prepare("SELECT key, value FROM meta").all() as { key: unknown; value: unknown }[];
+    const meta = new Map<string, string>();
+    for (const row of metaRows) {
+      if (typeof row.key !== "string" || typeof row.value !== "string") fail("FILE_INVALID", "Execution record file contains invalid SQLite data");
+      meta.set(row.key, row.value);
+    }
+    const schemaVersion = meta.get("schema_version");
+    if (schemaVersion === undefined) fail("FILE_INVALID", "Execution record file contains invalid SQLite data");
+    if (schemaVersion !== SQLITE_SCHEMA_VERSION) fail("VERSION_UNSUPPORTED", "Unsupported execution record version");
+    const droppedRaw = meta.get("dropped_model_calls") ?? "0";
+    if (!NON_NEGATIVE_INT.test(droppedRaw) || !Number.isSafeInteger(Number(droppedRaw))) {
+      fail("FILE_INVALID", "Execution record file contains invalid SQLite data");
+    }
+    const droppedCount = Number(droppedRaw);
+
+    const runRows = db.prepare("SELECT ord, run_id, thread_id, status, payload FROM runs ORDER BY ord ASC").all() as
+      { ord: unknown; run_id: unknown; thread_id: unknown; status: unknown; payload: unknown }[];
+    if (runRows.length > EXECUTION_RECORD_MAX_RUNS) fail("FILE_INVALID", "Execution run list is invalid");
+    const runs: ExecutionRunRecord[] = [];
+    for (const row of runRows) {
+      if (!Number.isSafeInteger(row.ord)) fail("FILE_INVALID", "Execution record file contains invalid SQLite data");
+      const run = validateExecutionRunRecord(parseSqlitePayload(row.payload));
+      if (row.run_id !== run.runId || row.thread_id !== run.threadId || row.status !== run.status) {
+        fail("FILE_INVALID", "Execution record file contains invalid SQLite data");
+      }
+      runs.push(run);
+    }
+    if (new Set(runs.map(run => run.runId)).size !== runs.length) fail("FILE_INVALID", "Duplicate run ID");
+
+    const callRows = db.prepare("SELECT ord, call_id, thread_id, status, payload FROM model_calls ORDER BY ord ASC").all() as
+      { ord: unknown; call_id: unknown; thread_id: unknown; status: unknown; payload: unknown }[];
+    if (callRows.length > MODEL_CALL_LIMIT) fail("FILE_INVALID", "Model usage records are invalid");
+    const calls: ModelCallRecord[] = [];
+    for (const row of callRows) {
+      if (!Number.isSafeInteger(row.ord)) fail("FILE_INVALID", "Execution record file contains invalid SQLite data");
+      const call = parseSqlitePayload(row.payload);
+      if (!validModelCall(call) || row.call_id !== call.id || row.thread_id !== call.threadId || row.status !== call.status) {
+        fail("FILE_INVALID", "Model usage records are invalid");
+      }
+      calls.push(call);
+    }
+    if (new Set(calls.map(call => call.id)).size !== calls.length) fail("FILE_INVALID", "Model usage records are invalid");
+
+    if (options.checkpoint) db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    return {
+      version: 1,
+      runs,
+      ...(calls.length > 0 || droppedCount > 0 ? { modelUsage: { calls, droppedCount } } : {}),
+    };
+  } catch (error) {
+    if (error instanceof ExecutionRecordError) throw error;
+    throw new ExecutionRecordError("FILE_INVALID", "Execution record file contains invalid SQLite data");
+  } finally {
+    try { db?.close(); } catch { /* Best-effort close on corrupt database. */ }
+  }
+}
+
+async function cleanupTempSqlite(temporary: string): Promise<void> {
+  await Promise.all([
+    rm(temporary, { force: true }),
+    rm(`${temporary}-wal`, { force: true }),
+    rm(`${temporary}-shm`, { force: true }),
+  ]);
+}
+
+async function writeSqliteFileAtomic(
+  paths: StorePaths,
+  document: Document,
+  hooks: { onWriteFault?: (renamed: boolean, error: unknown) => never } = {},
+): Promise<void> {
+  const temporary = join(paths.directory, `.execution-records.sqlite.${randomUUID()}.tmp`);
+  let created = false;
+  let renamed = false;
+  try {
+    const createHandle = await open(temporary, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+    created = true;
+    await createHandle.close();
+
+    const db = new DatabaseSync(temporary);
+    try {
+      configureDatabase(db);
+      db.exec(SCHEMA_SQL);
+      db.exec("BEGIN IMMEDIATE;");
+      try {
+        const insertMeta = db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
+        insertMeta.run("schema_version", SQLITE_SCHEMA_VERSION);
+        insertMeta.run("dropped_model_calls", String(document.modelUsage?.droppedCount ?? 0));
+
+        const insertRun = db.prepare("INSERT INTO runs (ord, run_id, thread_id, status, payload) VALUES (?, ?, ?, ?, ?)");
+        for (let ord = 0; ord < document.runs.length; ord += 1) {
+          const run = document.runs[ord]!;
+          insertRun.run(ord, run.runId, run.threadId, run.status, JSON.stringify(run));
+        }
+
+        const calls = document.modelUsage?.calls ?? [];
+        const insertCall = db.prepare("INSERT INTO model_calls (ord, call_id, thread_id, status, payload) VALUES (?, ?, ?, ?, ?)");
+        for (let ord = 0; ord < calls.length; ord += 1) {
+          const call = calls[ord]!;
+          insertCall.run(ord, call.id, call.threadId, call.status, JSON.stringify(call));
+        }
+        db.exec("COMMIT;");
+      } catch (error) {
+        try { db.exec("ROLLBACK;"); } catch { /* Transaction may already be aborted. */ }
+        throw error;
+      }
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    } finally {
+      db.close();
+    }
+
+    const syncHandle = await open(temporary, "r+");
+    try {
+      await syncHandle.chmod(0o600);
+      await syncHandle.sync();
+    } finally {
+      await syncHandle.close();
+    }
+
+    await rename(temporary, paths.sqlite);
+    renamed = true;
+    created = false;
+    await syncDirectory(paths.directory);
+  } catch (error) {
+    if (hooks.onWriteFault) hooks.onWriteFault(renamed, error);
+    if (renamed) {
+      fail("COMMIT_UNCERTAIN", "Execution receipt was replaced but acknowledgement is uncertain; reread after restart, never replay tools");
+    }
+    fail("WRITE_FAILED", `Execution receipt save failed before replacement: ${String(error)}`);
+  } finally {
+    if (created) await cleanupTempSqlite(temporary);
+  }
+}
+
+async function writeTextFileAtomic(directory: string, target: string, content: string): Promise<void> {
+  const temporary = join(directory, `.execution-records.json.${randomUUID()}.tmp`);
+  let created = false;
+  try {
+    const handle = await open(temporary, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+    created = true;
+    try { await handle.writeFile(content, "utf8"); await handle.sync(); }
+    finally { await handle.close(); }
+    await rename(temporary, target);
+    created = false;
+    await syncDirectory(directory);
+  } finally {
+    if (created) await rm(temporary, { force: true });
+  }
+}
+
+async function migrateLegacyJsonLocked(paths: StorePaths): Promise<Document | null> {
+  const state = await inspectStoreFiles(paths);
+  if (state.sqliteSize !== null) return null;
+  if (state.legacySize === null) return null;
+  const legacyDoc = await readLegacyDocument(paths.legacyJson);
+  await writeSqliteFileAtomic(paths, legacyDoc);
+  if (state.backupSize === null) {
+    await rename(paths.legacyJson, paths.legacyBackup);
+  } else {
+    await rm(paths.legacyJson, { force: true });
+  }
+  await syncDirectory(paths.directory);
+  return legacyDoc;
+}
+
 export class ExecutionRecordStore {
-  readonly #directory: string;
-  readonly #file: string;
-  readonly #lock: string;
+  readonly #paths: StorePaths;
   readonly #now: () => Date;
   readonly #traceGaps = new Set<string>();
   #commitUncertain = false;
   #writeFailed = false;
 
   constructor(directory: string, options: { now?: () => Date } = {}) {
-    this.#directory = resolve(directory);
-    this.#file = join(this.#directory, EXECUTION_RECORD_FILE);
-    this.#lock = `${this.#file}.lock`;
+    this.#paths = storePaths(directory);
     this.#now = options.now ?? (() => new Date());
+  }
+
+  static lockPaths(directory: string): string[] {
+    const paths = storePaths(directory);
+    return [paths.sqliteLock, paths.legacyLock];
+  }
+
+  static async readAllRuns(directory: string): Promise<ExecutionRunRecord[]> {
+    const paths = storePaths(directory);
+    await inspectDirectory(paths.directory);
+    const state = await inspectStoreFiles(paths);
+    if (state.sqliteSize !== null) {
+      return readSqliteDocument(paths, { walSize: state.walSize, checkpoint: false }).runs;
+    }
+    if (state.legacySize !== null) {
+      return (await readLegacyDocument(paths.legacyJson)).runs;
+    }
+    return [];
+  }
+
+  static async writeRestoredRuns(directory: string, runs: readonly ExecutionRunRecord[]): Promise<void> {
+    const paths = storePaths(directory);
+    await inspectDirectory(paths.directory);
+    await inspectStoreFiles(paths);
+    if (!Array.isArray(runs) || runs.length > EXECUTION_RECORD_MAX_RUNS) {
+      fail("LIMIT_EXCEEDED", "Restored execution runs exceed retention limit");
+    }
+    const validated = runs.map(validateExecutionRunRecord);
+    if (new Set(validated.map(run => run.runId)).size !== validated.length) {
+      fail("INVALID_INPUT", "Duplicate run ID");
+    }
+    const document: Document = { version: 1, runs: validated };
+    if (Buffer.byteLength(`${JSON.stringify(document)}\n`, "utf8") > EXECUTION_RECORD_MAX_BYTES) {
+      fail("LIMIT_EXCEEDED", "Execution record file exceeds size limit");
+    }
+    await writeSqliteFileAtomic(paths, document);
+  }
+
+  static async rollbackToLegacyJson(directory: string): Promise<{ restoredRuns: number }> {
+    const paths = storePaths(directory);
+    await inspectDirectory(paths.directory);
+    await inspectStoreFiles(paths);
+    const legacyLock = await acquireFlock(paths.legacyLock);
+    try {
+      const sqliteLock = await acquireFlock(paths.sqliteLock);
+      try {
+        const state = await inspectStoreFiles(paths);
+        if (state.backupSize !== null) {
+          const bakText = await readFile(paths.legacyBackup, "utf8");
+          const doc = validateDocument(JSON.parse(bakText) as unknown);
+          await writeTextFileAtomic(paths.directory, paths.legacyJson, bakText);
+          await Promise.all([
+            rm(paths.sqlite, { force: true }),
+            rm(paths.wal, { force: true }),
+            rm(paths.shm, { force: true }),
+            rm(paths.legacyBackup, { force: true }),
+          ]);
+          await syncDirectory(paths.directory);
+          return { restoredRuns: doc.runs.length };
+        }
+        if (state.sqliteSize !== null) {
+          const doc = readSqliteDocument(paths, { walSize: state.walSize, checkpoint: true });
+          const legacy: Document = {
+            version: 1,
+            runs: doc.runs,
+            ...(doc.modelUsage === undefined ? {} : { modelUsage: doc.modelUsage }),
+          };
+          const serialized = `${JSON.stringify(legacy)}\n`;
+          if (Buffer.byteLength(serialized, "utf8") > EXECUTION_RECORD_MAX_BYTES) {
+            fail("LIMIT_EXCEEDED", "Execution record file exceeds size limit");
+          }
+          await writeTextFileAtomic(paths.directory, paths.legacyJson, serialized);
+          await Promise.all([
+            rm(paths.sqlite, { force: true }),
+            rm(paths.wal, { force: true }),
+            rm(paths.shm, { force: true }),
+          ]);
+          await syncDirectory(paths.directory);
+          return { restoredRuns: legacy.runs.length };
+        }
+        if (state.legacySize !== null) {
+          const doc = await readLegacyDocument(paths.legacyJson);
+          return { restoredRuns: doc.runs.length };
+        }
+        return { restoredRuns: 0 };
+      } finally {
+        await sqliteLock.release();
+      }
+    } catch (error) {
+      if (error instanceof ExecutionRecordError) throw error;
+      if (error instanceof SyntaxError) fail("FILE_INVALID", "Execution record file contains invalid JSON");
+      fail("READ_FAILED", `Unable to roll back execution records: ${String(error)}`);
+    } finally {
+      await legacyLock.release();
+    }
   }
 
   async claimThread(threadId: string): Promise<FlockHandle> {
     if (!threadId) fail("INVALID_INPUT", "Thread ID is required");
-    await this.#inspectDirectory();
-    const path = join(this.#directory, `.execution-owner-${createHash("sha256").update(threadId).digest("hex")}.lock`);
-    await this.#inspectFile(path);
+    await inspectDirectory(this.#paths.directory);
+    const path = join(this.#paths.directory, `.execution-owner-${createHash("sha256").update(threadId).digest("hex")}.lock`);
+    await inspectRegularFile(path, EXECUTION_RECORD_MAX_BYTES);
     const lease = await tryAcquireFlock(path);
     if (lease === null) fail("CONFLICT", "Thread is already owned by another controller process");
     return lease;
@@ -562,34 +967,26 @@ export class ExecutionRecordStore {
     return (await this.#load()).runs.find(run => run.threadId === threadId && run.runId === runId) ?? null;
   }
 
-  async #inspectDirectory(): Promise<void> {
-    const stats = await lstat(this.#directory).catch(error => fail("READ_FAILED", `Transcript directory unavailable: ${String(error)}`));
-    if (stats.isSymbolicLink()) fail("SYMLINK_NOT_ALLOWED", "Transcript directory must not be a symlink");
-    if (!stats.isDirectory()) fail("READ_FAILED", "Transcript path is not a directory");
-  }
-
-  async #inspectFile(file: string): Promise<boolean> {
-    try {
-      const stats = await lstat(file);
-      if (stats.isSymbolicLink()) fail("SYMLINK_NOT_ALLOWED", "Execution record path must not be a symlink");
-      if (!stats.isFile()) fail("FILE_INVALID", "Execution record path is not a regular file");
-      if (stats.size > EXECUTION_RECORD_MAX_BYTES) fail("FILE_INVALID", "Execution record file exceeds size limit");
-      return true;
-    } catch (error) {
-      if (isObject(error) && error.code === "ENOENT") return false;
-      throw error;
-    }
-  }
-
   async #load(): Promise<Document> {
-    await this.#inspectDirectory();
-    if (!(await this.#inspectFile(this.#file))) return { version: 1, runs: [] };
+    await inspectDirectory(this.#paths.directory);
+    const state = await inspectStoreFiles(this.#paths);
+    if (state.sqliteSize !== null) {
+      return readSqliteDocument(this.#paths, { walSize: state.walSize, checkpoint: false });
+    }
+    if (state.legacySize === null) return { version: 1, runs: [] };
+    const legacyLock = await acquireFlock(this.#paths.legacyLock);
     try {
-      return validateDocument(JSON.parse(await readFile(this.#file, "utf8")) as unknown);
-    } catch (error) {
-      if (error instanceof ExecutionRecordError) throw error;
-      if (error instanceof SyntaxError) fail("FILE_INVALID", "Execution record file contains invalid JSON");
-      fail("READ_FAILED", "Unable to read execution record file");
+      const sqliteLock = await acquireFlock(this.#paths.sqliteLock);
+      try {
+        await migrateLegacyJsonLocked(this.#paths);
+        const after = await inspectStoreFiles(this.#paths);
+        if (after.sqliteSize === null) return { version: 1, runs: [] };
+        return readSqliteDocument(this.#paths, { walSize: after.walSize, checkpoint: true });
+      } finally {
+        await sqliteLock.release();
+      }
+    } finally {
+      await legacyLock.release();
     }
   }
 
@@ -600,12 +997,36 @@ export class ExecutionRecordStore {
 
   async #mutate(update: (document: Document) => void, protectedRunId?: string): Promise<void> {
     this.#assertHealthy();
-    await this.#inspectDirectory();
-    await this.#inspectFile(this.#lock);
-    const lock = await acquireFlock(this.#lock);
+    await inspectDirectory(this.#paths.directory);
+    const initial = await inspectStoreFiles(this.#paths);
+    let legacyLock: FlockHandle | undefined;
+    let sqliteLock: FlockHandle | undefined;
     try {
+      if (initial.sqliteSize === null && initial.legacySize !== null) {
+        legacyLock = await acquireFlock(this.#paths.legacyLock);
+      }
+      sqliteLock = await acquireFlock(this.#paths.sqliteLock);
       this.#assertHealthy();
-      const document = await this.#load();
+      let state = await inspectStoreFiles(this.#paths);
+      if (state.sqliteSize === null && state.legacySize !== null) {
+        if (!legacyLock) {
+          // Rare race: legacy JSON appeared after initial check. Release sqliteLock first to keep lock order.
+          await sqliteLock.release();
+          sqliteLock = undefined;
+          legacyLock = await acquireFlock(this.#paths.legacyLock);
+          sqliteLock = await acquireFlock(this.#paths.sqliteLock);
+          this.#assertHealthy();
+        }
+        await migrateLegacyJsonLocked(this.#paths);
+        state = await inspectStoreFiles(this.#paths);
+      }
+      if (legacyLock) {
+        await legacyLock.release();
+        legacyLock = undefined;
+      }
+      const document = state.sqliteSize !== null
+        ? readSqliteDocument(this.#paths, { walSize: state.walSize, checkpoint: true })
+        : { version: 1 as const, runs: [] };
       update(document);
       const pruneCall = (): boolean => {
         const page = document.modelUsage;
@@ -652,34 +1073,20 @@ export class ExecutionRecordStore {
         document.runs.splice(index, 1);
         serialized = `${JSON.stringify(document)}\n`;
       }
-      const temporary = join(this.#directory, `.execution-records.${randomUUID()}.tmp`);
-      let created = false;
-      let renamed = false;
-      try {
-        const handle = await open(temporary, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-        created = true;
-        try { await handle.writeFile(serialized, "utf8"); await handle.sync(); }
-        finally { await handle.close(); }
-        await rename(temporary, this.#file);
-        renamed = true;
-        created = false;
-        if (process.platform !== "win32") {
-          const directory = await open(this.#directory, "r");
-          try { await directory.sync(); } finally { await directory.close(); }
-        }
-        for (const run of document.runs) this.#traceGaps.delete(run.runId);
-      } catch (error) {
-        this.#writeFailed = true;
-        if (renamed) {
-          this.#commitUncertain = true;
-          fail("COMMIT_UNCERTAIN", "Execution receipt was replaced but acknowledgement is uncertain; reread after restart, never replay tools");
-        }
-        fail("WRITE_FAILED", `Execution receipt save failed before replacement: ${String(error)}`);
-      } finally {
-        if (created) await rm(temporary, { force: true });
-      }
+      await writeSqliteFileAtomic(this.#paths, document, {
+        onWriteFault: (renamed, error) => {
+          this.#writeFailed = true;
+          if (renamed) {
+            this.#commitUncertain = true;
+            fail("COMMIT_UNCERTAIN", "Execution receipt was replaced but acknowledgement is uncertain; reread after restart, never replay tools");
+          }
+          fail("WRITE_FAILED", `Execution receipt save failed before replacement: ${String(error)}`);
+        },
+      });
+      for (const run of document.runs) this.#traceGaps.delete(run.runId);
     } finally {
-      await lock.release();
+      await sqliteLock?.release();
+      await legacyLock?.release();
     }
   }
 }

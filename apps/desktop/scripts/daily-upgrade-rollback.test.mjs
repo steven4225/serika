@@ -4,6 +4,7 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import {
   assertNoSymlinkPath,
@@ -603,6 +604,28 @@ test("service reload blocks active or unsettled resident/task-worker states and 
       /run_live_1/,
     );
     await writeFile(execRecordsPath, JSON.stringify({ version: 1, runs: [{ runId: "run_done_1", status: "completed" }] }));
+
+    // SQLite active-run busy block and corrupt-SQLite fail-closed check
+    const execSqlitePath = join(w.applicationHome, "transcripts/execution-records.sqlite");
+    const db = new DatabaseSync(execSqlitePath);
+    db.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE runs (ord INTEGER PRIMARY KEY, run_id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL); CREATE TABLE model_calls (ord INTEGER PRIMARY KEY, call_id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL);");
+    db.prepare("INSERT INTO meta VALUES ('schema_version', '2'), ('dropped_model_calls', '0')").run();
+    db.prepare("INSERT INTO runs VALUES (0, 'run_sq_live', 't1', 'running', ?)").run(JSON.stringify({ runId: "run_sq_live", threadId: "t1", status: "running" }));
+    db.close();
+    await assert.rejects(
+      installLocalLauncher({ desktop: relB.desktop, bundle: relB.bundle, migrateFrom: relA.desktop, reloadServices: true, serviceOptions, ...hooks }),
+      /run_sq_live/,
+    );
+    const dbDone = new DatabaseSync(execSqlitePath);
+    dbDone.prepare("UPDATE runs SET status = 'completed', payload = ? WHERE run_id = 'run_sq_live'").run(JSON.stringify({ runId: "run_sq_live", threadId: "t1", status: "completed" }));
+    dbDone.close();
+    const savedSqlite = await readFile(execSqlitePath);
+    await writeFile(execSqlitePath, "not a sqlite file header");
+    await assert.rejects(
+      installLocalLauncher({ desktop: relB.desktop, bundle: relB.bundle, migrateFrom: relA.desktop, reloadServices: true, serviceOptions, ...hooks }),
+      /文件头无效/,
+    );
+    await writeFile(execSqlitePath, savedSqlite);
 
     // 6. Unmanaged standalone task-worker holding real OS flock when launchd says unregistered must block!
     launchdState[paths.worker.target].registered = false;

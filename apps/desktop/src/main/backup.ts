@@ -6,6 +6,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import {
   CHECKPOINT_FILE_MAX_BYTES,
   EXECUTION_RECORD_MAX_BYTES,
+  ExecutionRecordStore,
   MEMORY_FILE_MAX_BYTES,
   WORK_TASK_FILE_MAX_BYTES,
   excludedRunView,
@@ -105,7 +106,7 @@ export async function exportBackup(options: ExportOptions): Promise<BackupResult
   const paths = new Set(STORE_NAMES.map((name) => join(workspace, "data", `${name}.lock`)));
   for (const thread of options.threads) {
     const directory = await realpath(thread.transcriptDirectory);
-    paths.add(join(directory, "execution-records.json.lock"));
+    for (const lockPath of ExecutionRecordStore.lockPaths(directory)) paths.add(lockPath);
     paths.add(join(directory, `${hash(thread.threadId)}.jsonl.append.lock`));
   }
   try {
@@ -194,11 +195,20 @@ async function exportLockedBackup(options: ExportOptions): Promise<BackupResult>
     directories.set(directory, [...(directories.get(directory) ?? []), thread.threadId]);
   }
   for (const [directory, threadIds] of directories) {
-    const text = await readSafe(join(directory, "execution-records.json"), EXECUTION_RECORD_MAX_BYTES);
-    if (text === null) continue;
-    const document = JSON.parse(text);
-    if (document.version !== 1 || !Array.isArray(document.runs)) throw new Error("备份执行记录无效");
-    let projected: ExecutionRunRecord[] = document.runs.filter((run: { threadId: string }) => threadIds.includes(run.threadId)).map(validateExecutionRunRecord);
+    let allRuns: ExecutionRunRecord[];
+    try {
+      allRuns = await ExecutionRecordStore.readAllRuns(directory);
+    } catch (error) {
+      if (error instanceof Error && error.message.includes("exceeds size limit")) {
+        throw new Error("备份执行记录超过限额；未导出");
+      }
+      throw error;
+    }
+    if (allRuns.length === 0) continue;
+    if (Buffer.byteLength(JSON.stringify({ version: 1, runs: allRuns })) > EXECUTION_RECORD_MAX_BYTES) {
+      throw new Error("备份执行记录超过限额；未导出");
+    }
+    let projected: ExecutionRunRecord[] = allRuns.filter((run) => threadIds.includes(run.threadId)).map(validateExecutionRunRecord);
     for (const view of threadViews) {
       projected = projected.map((run) => (run.threadId === view.threadId ? excludedRunView([run], view.messages, view.exclusions)[0]! : run));
     }
@@ -335,7 +345,7 @@ export async function restoreBackup(source: string, parent: string, expectedHash
     while (Buffer.byteLength(JSON.stringify({ version: 1, runs: retained })) > EXECUTION_RECORD_MAX_BYTES) {
       retained.pop();
     }
-    if (retained.length) await writeNew(join(target, "transcripts", "execution-records.json"), JSON.stringify({ version: 1, runs: retained }));
+    if (retained.length) await ExecutionRecordStore.writeRestoredRuns(join(target, "transcripts"), retained);
     await writeNew(join(target, "recovery.json"), JSON.stringify({ version: 1, originWorkspace: archive.originWorkspace, restoredAt, threads: archive.threads, futureExecutionDisabled: true }));
     for (const dir of ["data", "workspace", "transcripts", "receipts"]) {
       await syncDirectory(join(target, dir)).catch((err) => {

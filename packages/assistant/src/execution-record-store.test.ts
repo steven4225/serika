@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { appendFile, mkdir, mkdtemp, open, readFile, rm, stat, symlink, writeFile, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
 import { simulateReadableStream, tool } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
@@ -27,6 +28,9 @@ import {
   EXECUTION_RECORD_FILE,
   EXECUTION_RECORD_MAX_TOOLS,
   ExecutionRecordError,
+  ExecutionRecordStore,
+  LEGACY_EXECUTION_RECORD_BACKUP_FILE,
+  LEGACY_EXECUTION_RECORD_FILE,
   readFileWriteReceipt,
 } from "./execution-record-store.js";
 import { compactTraceEvent, TRACE_MAX_EVENTS, validTrace } from "./execution-trace.js";
@@ -94,16 +98,21 @@ describe("ExecutionRecordStore, adapter, trace & durability", () => {
     assert.equal((await stat(file)).mode & 0o777, 0o600);
 
     // Capacity overflow rejected before dispatch
-    const doc = JSON.parse(await readFile(file, "utf8"));
-    doc.runs[0].status = "running";
-    doc.runs[0].finishedAt = null;
-    doc.runs[0].tools = Array.from({ length: EXECUTION_RECORD_MAX_TOOLS }, (_, i) => ({ ...doc.runs[0].tools[0], toolCallId: `c-${i}` }));
-    await writeFile(file, JSON.stringify(doc));
+    const db = new DatabaseSync(file);
+    const row = db.prepare("SELECT payload FROM runs WHERE run_id = ?").get("run-1") as { payload: string };
+    const runDoc = JSON.parse(row.payload);
+    runDoc.status = "running";
+    runDoc.finishedAt = null;
+    runDoc.tools = Array.from({ length: EXECUTION_RECORD_MAX_TOOLS }, (_, i) => ({ ...runDoc.tools[0], toolCallId: `c-${i}` }));
+    db.prepare("UPDATE runs SET status = ?, payload = ? WHERE run_id = ?").run("running", JSON.stringify(runDoc), "run-1");
+    db.close();
     assert.equal(await recCode(() => createExecutionRecordStore(dir).recordToolEvent("run-1", toolEv("tool.call.requested", { toolCallId: "over", toolName: "shell_exec", input: {} }))), "LIMIT_EXCEEDED");
 
-    // Corrupt JSON & invalid error code & symlink fail closed without overwrite
-    doc.runs[0].errorCode = "INVALID_CODE";
-    await writeFile(file, JSON.stringify(doc));
+    // Corrupt SQLite payload, invalid error code & symlink fail closed without overwrite
+    const db2 = new DatabaseSync(file);
+    runDoc.errorCode = "INVALID_CODE";
+    db2.prepare("UPDATE runs SET payload = ? WHERE run_id = ?").run(JSON.stringify(runDoc), "run-1");
+    db2.close();
     assert.equal(await recCode(() => createExecutionRecordStore(dir).getRun("thread-1", "run-1")), "FILE_INVALID");
     await writeFile(file, "{broken");
     assert.equal(await recCode(() => createExecutionRecordStore(dir).startRun({ runId: "r2", threadId: "thread-1", phase: "primary" })), "FILE_INVALID");
@@ -213,7 +222,142 @@ describe("ExecutionRecordStore, adapter, trace & durability", () => {
 
     // Corrupt file blocks optional trace barrier
     await writeFile(join(dir, EXECUTION_RECORD_FILE), "{broken");
-    await assert.rejects(adapter.store.append(traceEv("step.started", { stepNumber: 2 }, 999)), /invalid JSON/);
+    await assert.rejects(adapter.store.append(traceEv("step.started", { stepNumber: 2 }, 999)), /invalid SQLite data/);
+  });
+
+  it("migrates legacy v1 JSON to SQLite atomically, preserves all fields, and rolls back cleanly", async () => {
+    const dir = await makeDir();
+    const legacyPath = join(dir, LEGACY_EXECUTION_RECORD_FILE);
+    const bakPath = join(dir, LEGACY_EXECUTION_RECORD_BACKUP_FILE);
+    const sqlitePath = join(dir, EXECUTION_RECORD_FILE);
+    const legacyDoc = {
+      version: 1,
+      runs: [{
+        runId: "legacy-run-1",
+        threadId: "thread-legacy",
+        phase: "primary",
+        status: "completed",
+        startedAt: at,
+        finishedAt: at,
+        resultTextPreview: "ok",
+        resultTextTruncated: false,
+        errorPreview: null,
+        tools: [{
+          toolCallId: "t-1",
+          toolName: "shell_exec",
+          status: "completed",
+          requestedAt: at,
+          startedAt: at,
+          finishedAt: at,
+          inputPreview: "{\"command\":\"true\"}",
+          inputTruncated: false,
+          resultPreview: "{\"ok\":true}",
+          resultTruncated: false,
+          errorPreview: null,
+          shell: { exitCode: 0, timedOut: false, cancelled: false },
+        }],
+        steers: [{ id: "st-1", runId: "legacy-run-1", text: "keep going", status: "applied", receivedAt: at, appliedAt: at, messageId: "m-1" }],
+        trace: { version: 1, events: [{ sequence: 1, type: "step.started", occurredAt: at, stepNumber: 1 }], truncated: false, incomplete: false },
+      }],
+      modelUsage: {
+        calls: [{
+          id: "mc-1",
+          threadId: "thread-legacy",
+          purpose: "chat",
+          provider: "test",
+          modelId: "mock",
+          status: "returned",
+          startedAt: at,
+          finishedAt: at,
+          usage: { inputTokens: 12, outputTokens: 4 },
+        }],
+        droppedCount: 3,
+      },
+    };
+    const rawLegacy = JSON.stringify(legacyDoc);
+    await writeFile(legacyPath, rawLegacy);
+
+    const store = createExecutionRecordStore(dir, { now: nowFn });
+    const migratedRun = await store.getRun("thread-legacy", "legacy-run-1");
+    assert.deepEqual(migratedRun, legacyDoc.runs[0]);
+    const usage = await store.listModelUsage("thread-legacy");
+    assert.equal(usage.droppedCount, 3);
+    assert.deepEqual(usage.calls, legacyDoc.modelUsage.calls);
+    assert.equal((await stat(sqlitePath)).mode & 0o777, 0o600);
+    assert.equal(await readFile(bakPath, "utf8"), rawLegacy);
+    await assert.rejects(readFile(legacyPath), { code: "ENOENT" });
+
+    // Add a new run on SQLite, then rollback restores original v1 backup (removing sqlite + bak)
+    await store.startRun({ runId: "new-sqlite-run", threadId: "thread-legacy", phase: "primary" });
+    const rolledBack = await ExecutionRecordStore.rollbackToLegacyJson(dir);
+    assert.equal(rolledBack.restoredRuns, 1);
+    assert.equal(await readFile(legacyPath, "utf8"), rawLegacy);
+    await assert.rejects(stat(sqlitePath), { code: "ENOENT" });
+    await assert.rejects(stat(bakPath), { code: "ENOENT" });
+
+    // Rollback without .v1.bak exports live SQLite back to valid v1 JSON
+    const exportDir = await makeDir();
+    const exportStore = createExecutionRecordStore(exportDir, { now: nowFn });
+    await exportStore.startRun({ runId: "only-sqlite", threadId: "t-exp", phase: "primary" });
+    await exportStore.finishRun("only-sqlite", { ...runResult("completed"), runId: "only-sqlite", threadId: "t-exp" });
+    const exported = await ExecutionRecordStore.rollbackToLegacyJson(exportDir);
+    assert.equal(exported.restoredRuns, 1);
+    const exportedJson = JSON.parse(await readFile(join(exportDir, LEGACY_EXECUTION_RECORD_FILE), "utf8"));
+    assert.equal(exportedJson.version, 1);
+    assert.equal(exportedJson.runs[0].runId, "only-sqlite");
+    await assert.rejects(stat(join(exportDir, EXECUTION_RECORD_FILE)), { code: "ENOENT" });
+  });
+
+  it("fails closed on corrupt legacy JSON, bad SQLite header, corrupt row payload, symlinks, and unknown schema_version", async () => {
+    // 1. Corrupt legacy JSON does not create .sqlite
+    const dLegacy = await makeDir();
+    await writeFile(join(dLegacy, LEGACY_EXECUTION_RECORD_FILE), "{not-json");
+    assert.equal(await recCode(() => createExecutionRecordStore(dLegacy).listRuns("t")), "FILE_INVALID");
+    await assert.rejects(stat(join(dLegacy, EXECUTION_RECORD_FILE)), { code: "ENOENT" });
+
+    // 2. Truncated & non-SQLite header rejected before DatabaseSync
+    const dHdr = await makeDir();
+    const hdrFile = join(dHdr, EXECUTION_RECORD_FILE);
+    await writeFile(hdrFile, "short");
+    assert.equal(await recCode(() => createExecutionRecordStore(dHdr).listRuns("t")), "FILE_INVALID");
+    await writeFile(hdrFile, "not a sqlite file header at all");
+    assert.equal(await recCode(() => createExecutionRecordStore(dHdr).listRuns("t")), "FILE_INVALID");
+
+    // 3. Corrupted row payload JSON inside valid SQLite table
+    const dRow = await makeDir();
+    const sRow = createExecutionRecordStore(dRow, { now: nowFn });
+    await sRow.startRun({ runId: "r-bad", threadId: "t", phase: "primary" });
+    const dbRow = new DatabaseSync(join(dRow, EXECUTION_RECORD_FILE));
+    dbRow.prepare("UPDATE runs SET payload = ? WHERE run_id = ?").run("{bad-json", "r-bad");
+    dbRow.close();
+    assert.equal(await recCode(() => createExecutionRecordStore(dRow).listRuns("t")), "FILE_INVALID");
+
+    // 4. Symlinks on .sqlite, -wal, and .json are rejected
+    const dSym = await makeDir();
+    const tgt = join(dSym, "tgt");
+    await writeFile(tgt, "keep");
+    await symlink(tgt, join(dSym, `${EXECUTION_RECORD_FILE}-wal`));
+    assert.equal(await recCode(() => createExecutionRecordStore(dSym).listRuns("t")), "SYMLINK_NOT_ALLOWED");
+    await rm(join(dSym, `${EXECUTION_RECORD_FILE}-wal`));
+    await symlink(tgt, join(dSym, LEGACY_EXECUTION_RECORD_FILE));
+    assert.equal(await recCode(() => createExecutionRecordStore(dSym).listRuns("t")), "SYMLINK_NOT_ALLOWED");
+
+    // 5. Unsupported schema_version rejected
+    const dVer = await makeDir();
+    const sVer = createExecutionRecordStore(dVer, { now: nowFn });
+    await sVer.startRun({ runId: "r-ver", threadId: "t", phase: "primary" });
+    const dbVer = new DatabaseSync(join(dVer, EXECUTION_RECORD_FILE));
+    dbVer.prepare("UPDATE meta SET value = '99' WHERE key = 'schema_version'").run();
+    dbVer.close();
+    assert.equal(await recCode(() => createExecutionRecordStore(dVer).listRuns("t")), "VERSION_UNSUPPORTED");
+
+    // 6. Corrupt .v1.bak refuses rollback without deleting .sqlite
+    const dBak = await makeDir();
+    const sBak = createExecutionRecordStore(dBak, { now: nowFn });
+    await sBak.startRun({ runId: "r-keep", threadId: "t", phase: "primary" });
+    await writeFile(join(dBak, LEGACY_EXECUTION_RECORD_BACKUP_FILE), "{corrupt-bak");
+    assert.equal(await recCode(() => ExecutionRecordStore.rollbackToLegacyJson(dBak)), "FILE_INVALID");
+    assert.equal((await sBak.getRun("t", "r-keep"))?.runId, "r-keep");
   });
 });
 

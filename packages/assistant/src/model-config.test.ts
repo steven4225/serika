@@ -236,7 +236,7 @@ describe("model call log, usage ledger & no-progress guard", () => {
     await assert.rejects(readTuiModuleConfig(cfg), /schema/);
 
     const records = new ExecutionRecordStore(dir);
-    await writeFile(join(dir, EXECUTION_RECORD_FILE), JSON.stringify({ version: 1, runs: [], modelUsage: { calls: [callRec("p"), ...Array.from({ length: 127 }, (_, i) => ({ ...callRec(`o-${i}`), status: "returned" as const, finishedAt: at.toISOString() }))], droppedCount: 0 } }));
+    await writeFile(join(dir, "execution-records.json"), JSON.stringify({ version: 1, runs: [], modelUsage: { calls: [callRec("p"), ...Array.from({ length: 127 }, (_, i) => ({ ...callRec(`o-${i}`), status: "returned" as const, finishedAt: at.toISOString() }))], droppedCount: 0 } }));
     await records.startModelCall(callRec("new"));
     const page = await records.listModelUsage("thread");
     assert.equal(page.calls.length, 128);
