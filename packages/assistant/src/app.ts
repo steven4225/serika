@@ -26,6 +26,7 @@ import { AUTO_CONSOLIDATION_AGENT_ID } from "./consolidation.js";
 import { loadSkillPackages, skillAgentDefinition } from "./skill-catalog.js";
 import { createRuntimeAutomation, type RuntimeAutomation } from "./automation-execution.js";
 import { createDreamingService, DREAMING_AGENT_ID, type DreamingService, type LearnedSkillReferenceSnapshot } from "./dreaming.js";
+import { createDreamingRunner, type DreamingRunner } from "./dreaming-runner.js";
 import { createMemorySnapshotMessage, readMemorySnapshot, type MemoryReferenceSnapshot } from "./memory-snapshot.js";
 import { memoryReadTools } from "./memory-read-tools.js";
 import { createExecutionRecordAdapter } from "./execution-record-adapter.js";
@@ -181,6 +182,8 @@ export interface RuntimeApp {
   resume: TuiResume | undefined;
   automation?: RuntimeAutomation;
   dreaming?: DreamingService;
+  dreamingEnabled?: boolean;
+  runDreamingOnce?: DreamingRunner["runOnce"];
   getLearnedSkillReferences?: () => LearnedSkillReferenceSnapshot | null;
   activateTaskAutomation?: () => Promise<{ enabled: boolean; message?: string }>;
   memoryStore?: ScopedMemoryStore;
@@ -725,6 +728,19 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
       model: observedModel("memory_consolidation"), budget: moduleConfig.contextCompaction,
       updated: () => { redrawAfterModuleNotification?.(); },
     }) : undefined;
+    const dreamingEnabled = dreaming !== undefined && moduleConfig?.automation?.dreaming?.enabled !== false;
+    const dreamingRunner = dreaming ? createDreamingRunner({
+      service: dreaming,
+      model: observeModelUsage(options.backgroundModel ?? model, {
+        records: executionRecords, threadId, enabled: () => usageEnabled,
+        callLog: modelCallLog, pendingWrites: pendingModelWrites,
+        scope: () => ({ purpose: "skill" }),
+        ...(moduleConfig?.modelPricing ? { prices: moduleConfig.modelPricing } : {}),
+      }),
+      budget: moduleConfig?.contextCompaction ?? DEFAULT_CONTEXT_BUDGET_CONFIG,
+      enabled: dreamingEnabled,
+      updated: () => { redrawAfterModuleNotification?.(); },
+    }) : undefined;
     const models = new InMemoryModelRegistry({ [modelAlias]: observedModel() });
     let memoryReference: MemoryReferenceSnapshot | null = null;
     let learnedSkillReference: LearnedSkillReferenceSnapshot | null = null;
@@ -981,12 +997,12 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
       getMemoryReferences: () => memoryReference === null ? null : structuredClone(memoryReference),
       subscribeMemoryReferences: listener => { memoryReferenceListeners.add(listener); return () => { memoryReferenceListeners.delete(listener); }; },
       resume, automation,
-      ...(dreaming ? { dreaming } : {}),
+      ...(dreaming ? { dreaming, dreamingEnabled, runDreamingOnce: (signal?: AbortSignal) => dreamingRunner!.runOnce(signal) } : {}),
       getLearnedSkillReferences: () => learnedSkillReference === null ? null : structuredClone(learnedSkillReference),
       ...(activateTaskAutomation ? { activateTaskAutomation } : {}),
       ...(memoryStore ? { memoryStore } : {}),
       ...(memoryExtraction ? { memoryExtraction } : {}),
-      background: createThreadBackground(contextCompactor, memoryExtraction),
+      background: createThreadBackground(contextCompactor, memoryExtraction, dreamingRunner),
       projectExecutionRuns: runs => transcript.filterRuns(runs),
       desktopAutonomyEnabled, telegramAutonomyEnabled,
       ...(foregroundHerdr ? { foregroundHerdr } : {}),

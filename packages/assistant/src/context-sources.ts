@@ -49,7 +49,7 @@ export function createLearnedSkillSource(options: {
     slots: ["learned-skills"],
     collect: async ({ signal }) => {
       if (!options.dreaming) return {};
-      const selected = await options.dreaming.index(options.threadId, signal);
+      const selected = await options.dreaming.index(signal);
       if (!selected.ok) throw new Error(`${selected.error.code}: ${selected.error.message}`);
       if (!selected.value.length) return {};
       return { messages: { "learned-skills": { id: "learned-skills", role: "assistant", metadata: { source: "learned-skill-reference", skills: selected.value.map(({ id, revision, title }) => ({ id, revision, title })) },
