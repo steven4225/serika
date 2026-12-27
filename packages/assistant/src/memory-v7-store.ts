@@ -91,6 +91,26 @@ function suppressionKeys(entry: V7Entry, entries: readonly V7Entry[], includeDir
   return keys;
 }
 
+function evictOldestTerminalTombstones(document: V7Document, neededSlots: number): Set<string> {
+  const deficit = document.entries.length + neededSlots - MEMORY_MAX_ENTRIES;
+  if (deficit <= 0) return new Set();
+  const referenced = new Set(document.library.documents.flatMap(item => item.entryIds));
+  const candidates = document.entries
+    .filter(entry => (entry.state === "superseded" || entry.state === "retracted") && !referenced.has(entry.id))
+    .sort((a, b) =>
+      Date.parse(a.updatedAt) - Date.parse(b.updatedAt) ||
+      Date.parse(a.createdAt) - Date.parse(b.createdAt) ||
+      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const evicted = new Set(candidates.slice(0, deficit).map(entry => entry.id));
+  if (!evicted.size) return evicted;
+  document.entries = document.entries.filter(entry => !evicted.has(entry.id));
+  // Clear replaces when any predecessor is evicted so undo fails closed instead of partially resurrecting.
+  for (const entry of document.entries) {
+    if (entry.replaces.some(id => evicted.has(id))) entry.replaces = [];
+  }
+  return evicted;
+}
+
 /** Atomic v7 Memory storage. Older files require the explicit one-time migration. */
 export class V7MemoryStore {
   readonly #file: string;
@@ -224,6 +244,7 @@ export class V7MemoryStore {
           const entry: V7Entry = entrySchema.parse({ id: randomUUID(), revision: 1, text: raw.text, uncertain: raw.uncertain ?? false, category: raw.category, ...(raw.identity ? { identity: raw.identity } : {}),
             scope: raw.scope, pinned: options.initial?.pinned ?? target?.pinned ?? false, state: options.initial?.disabled ? "disabled" : "active", createdAt: stamp, updatedAt: stamp, sources: [source], replaces: target ? [target.id] : [], supersededBy: later?.id ?? null, withdrawal: null });
           if (later) entry.state = "superseded";
+          evictOldestTerminalTombstones(document, options.automatic ? 2 : 1);
           if (document.entries.length >= MEMORY_MAX_ENTRIES) fail("MEMORY_LIMIT_EXCEEDED", "Memory 已满，未保存；请勿声称已记住");
           if (target) { target.state = "superseded"; target.supersededBy = entry.id; target.revision++; target.updatedAt = stamp; }
           if (target?.category === "document") {
@@ -269,12 +290,14 @@ export class V7MemoryStore {
       const originals = new Set(members.flatMap(entry => clauses(entry.text))), merged = new Set(clauses(request.text));
       if (originals.size !== merged.size || [...originals].some(clause => !merged.has(clause))) fail("MEMORY_SOURCE_INVALID", "Merge must preserve every original literal clause without adding facts");
       if (Buffer.byteLength(request.text) >= members.reduce((bytes, entry) => bytes + Buffer.byteLength(entry.text), 0)) fail("INVALID_INPUT", "Merge must reduce the current text");
-      if (document.entries.length >= MEMORY_MAX_ENTRIES) fail("MEMORY_LIMIT_EXCEEDED", "Memory 已满，合并未保存");
       const sources = [...new Map(members.flatMap(entry => entry.sources).map(source => [JSON.stringify(source), source])).values()];
       const entry: V7Entry = { id: randomUUID(), revision: 1, text: request.text, uncertain: members.some(entry => entry.uncertain), category: first.category,
         identity: first.identity, scope: first.scope, pinned: members.some(entry => entry.pinned), state: "active", createdAt: stamp, updatedAt: stamp,
         sources, replaces: members.map(entry => entry.id), supersededBy: null, withdrawal: null };
       for (const member of members) { member.state = "superseded"; member.supersededBy = entry.id; member.revision++; member.updatedAt = stamp; }
+      const evicted = evictOldestTerminalTombstones(document, 1);
+      if (document.entries.length >= MEMORY_MAX_ENTRIES) fail("MEMORY_LIMIT_EXCEEDED", "Memory 已满，合并未保存");
+      if (entry.replaces.some(id => evicted.has(id))) entry.replaces = [];
       document.entries.push(entry);
       return v7Projection(entry);
     }));
@@ -376,9 +399,14 @@ export class V7MemoryStore {
           if (documentScope === null) fail("MEMORY_PROJECT_REQUIRED", "新项目文档需要先选择项目");
           if (action.entries.some(ref => !sameMemoryScope(document.entries.find(entry => entry.id === ref.id)!.scope, documentScope))) fail("MEMORY_SCOPE_INVALID", "Document body belongs to another scope");
           let chunks: string[]; try { chunks = memoryDocumentChunks(action.text); } catch { fail("INVALID_INPUT", "文档包含过长的连续空白，请整理后再保存"); }
-          const ids = chunks.map(text => { const entry: V7Entry = { id: randomUUID(), revision: 1, text, uncertain: false, category: "document", scope: documentScope, pinned: false, state: "active", createdAt: stamp, updatedAt: stamp, sources: [{ kind: "manual" }], replaces: [], supersededBy: null, withdrawal: null }; document.entries.push(entry); return entry.id; });
+          const ids = chunks.map(() => randomUUID());
           for (const ref of action.entries) { const old = document.entries.find(entry => entry.id === ref.id)!; old.state = "superseded"; old.supersededBy = ids[0]!; old.revision++; old.updatedAt = stamp; }
           if (!item) { item = { id: action.id, title: action.title, folderId: action.folderId, entryIds: ids, scope: documentScope }; library.documents.push(item); } else item.entryIds = ids;
+          evictOldestTerminalTombstones(document, chunks.length);
+          if (document.entries.length + chunks.length > MEMORY_MAX_ENTRIES) fail("MEMORY_LIMIT_EXCEEDED", "Memory 已满，文档未保存");
+          for (let i = 0; i < chunks.length; i++) {
+            document.entries.push({ id: ids[i]!, revision: 1, text: chunks[i]!, uncertain: false, category: "document", scope: documentScope, pinned: false, state: "active", createdAt: stamp, updatedAt: stamp, sources: [{ kind: "manual" }], replaces: [], supersededBy: null, withdrawal: null });
+          }
         }
         if (!item) fail("MEMORY_ENTRY_NOT_FOUND", "Document missing");
         item.title = action.title; item.folderId = action.folderId;
@@ -408,6 +436,7 @@ export class V7MemoryStore {
         const category = entry.kind === "preference" ? "preference" : "note";
         const existing = document.entries.find(item => item.state === "active" && sameMemoryScope(item.scope, entry.scope) && item.text === entry.text && item.category === category);
         if (existing) { items.push({ id: existing.id, status: "existing" }); continue; }
+        evictOldestTerminalTombstones(document, 1);
         if (document.entries.length >= MEMORY_MAX_ENTRIES) fail("MEMORY_LIMIT_EXCEEDED", "Memory capacity reached; no import saved");
         const id = randomUUID();
         document.entries.push({ id, revision: 1, text: entry.text, uncertain: false, category, scope: entry.scope, pinned: false, state: "active", createdAt: stamp, updatedAt: stamp, sources: [{ kind: "manual" }], replaces: [], supersededBy: null, withdrawal: null });
