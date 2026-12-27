@@ -445,7 +445,7 @@ export type BriefBody =
   | { kind: "quote"; note: string | null; text: string }
   | { kind: "text"; text: string };
 
-export interface BriefCard { key: string; eyebrow: string; title: string; at: string; body: BriefBody; risk: string | null; actions: BriefAction[] }
+export interface BriefCard { key: string; eyebrow: string; title: string; at: string; body: BriefBody; risk: string | null; actions: BriefAction[]; taskId?: string }
 
 export interface TodayBriefModel {
   mode: "connecting" | "reading" | "empty" | "stream"; message: string | null;
@@ -585,9 +585,11 @@ export function buildTodayBrief(input: {
       const latest = [...input.tasks].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0];
       if (latest) actions.push({ label: "聊聊这个", tone: "primary", target: threadTarget(latest.threadId, `我想接着看「${titleOf(latest.goal, "这件任务")}」。`) });
     }
-    if (input.tasks.length > 0) {
+    const summaryTask = primary ?? directed[0] ?? input.tasks[0];
+    if (summaryTask) {
       push(at, 1, {
-        eyebrow: "当前任务", title: titleOf(primary?.goal ?? directed[0]?.goal ?? input.tasks[0]?.goal, "当前任务"),
+        eyebrow: "当前任务", title: titleOf(summaryTask.goal, "当前任务"),
+        taskId: summaryTask.id,
         body: {
           kind: "kpis", lead: primary ? taskStatusLabels[workTaskPhase(primary)] : null, notes,
           cells: [
@@ -604,6 +606,7 @@ export function buildTodayBrief(input: {
       const review = workTaskPhase(task) === "needs_review";
       push(new Date(task.updatedAt), 0, {
         eyebrow: "待确认", title: titleOf(task.goal, "有一件事等你定方向"),
+        taskId: task.id,
         body: { kind: "quote", note: taskStatusLabels[workTaskPhase(task)], text: review ? "执行效果还不确定。你想先核对，还是先把情况讲清楚？" : "交付在等你定方向。选一条只会打开对话。" },
         risk: review ? "执行效果还没核对，不会自动重做。" : "选一个方向不会自动通过，也不会自动退回。",
         actions: review ? [
@@ -782,6 +785,7 @@ export interface TodayPanelProps {
   feeds?: TodayBriefFeeds; now?: Date; continueDisabled?: boolean;
   onContinue: (target: BriefAction["target"]) => void; onPomodoro: () => void; onAutomation: () => void;
   onBackgroundSettings?: (() => void) | undefined;
+  onOpenTask?: ((taskId: string) => void) | undefined;
 }
 
 export function TodayPanel(props: TodayPanelProps) {
@@ -821,13 +825,13 @@ export function TodayPanel(props: TodayPanelProps) {
         <p className="today-section-stamp">{section.when}</p>
         <h2 id={`brief-${section.key}`}>{section.name}</h2>
         <div className="today-brief-list">
-          {shown.map((card) => <article className="today-card today-brief-card" key={card.key}>
-            <p className="today-eyebrow">{card.eyebrow}</p>
-            <h3>{card.title}</h3>
-            <BriefCardBody body={card.body} />
-            {card.risk ? <p className="today-risk" role="note">{card.risk}</p> : null}
-            <BriefActions actions={card.actions} direction={card.actions.some((a) => a.tone === "direction")} disabled={props.continueDisabled === true} onContinue={props.onContinue} />
-          </article>)}
+          {shown.map((card) => <TodayBriefCard
+            key={card.key}
+            card={card}
+            continueDisabled={props.continueDisabled === true}
+            onContinue={props.onContinue}
+            onOpenTask={props.onOpenTask}
+          />)}
         </div>
         {section.cards.length > shown.length || (open && section.cards.length > 3) ? <button type="button" className="today-expand" aria-expanded={open} onClick={() => setExpanded((current) => ({ ...current, [section.key]: !open }))}>{open ? "收起" : "展开更多"}</button> : null}
       </section>;
@@ -837,6 +841,31 @@ export function TodayPanel(props: TodayPanelProps) {
       <button type="button" className="personal-entry-card" onClick={props.onPomodoro}><EntryCardContent title="打开番茄钟" description="开始专注计时，或查看当前进度。" /></button>
     </div>
   </div>;
+}
+
+export function TodayBriefCard({ card, continueDisabled, onContinue, onOpenTask }: {
+  card: BriefCard;
+  continueDisabled: boolean;
+  onContinue: TodayPanelProps["onContinue"];
+  onOpenTask?: ((taskId: string) => void) | undefined;
+}) {
+  const taskId = card.taskId;
+  const openTask = taskId && onOpenTask ? () => onOpenTask(taskId) : undefined;
+  return <article
+    className={`today-card today-brief-card${openTask ? " today-card-clickable" : ""}`}
+    onClick={openTask ? (event) => {
+      if (typeof Element !== "undefined" && event.target instanceof Element && event.target.closest("button, a")) return;
+      openTask();
+    } : undefined}
+  >
+    <p className="today-eyebrow">{card.eyebrow}</p>
+    <h3>{openTask
+      ? <button type="button" className="today-card-open" onClick={openTask}><span>{card.title}</span><ChevronRight size={16} aria-hidden="true" /></button>
+      : card.title}</h3>
+    <BriefCardBody body={card.body} />
+    {card.risk ? <p className="today-risk" role="note">{card.risk}</p> : null}
+    <BriefActions actions={card.actions} direction={card.actions.some((a) => a.tone === "direction")} disabled={continueDisabled} onContinue={onContinue} />
+  </article>;
 }
 
 function BriefCardBody({ body }: { body: BriefBody }) {

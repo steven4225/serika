@@ -730,15 +730,26 @@ export function MemoryLibraryPanel({ enabled, controllerIdle, refreshToken, onMa
   </div>;
 }
 
+export type MemoryViewTab = "library" | "formal";
+
 export function MemoryPanel(props: {
   libraryAvailable?: boolean; onManage?: () => void; managementOnly?: boolean;
   memory: { enabled: boolean; autoConsolidate: boolean }; threadId?: string; temporaryThread: boolean;
   controllerIdle: boolean; refreshToken: number;
 }) {
+  const [tab, setTab] = useState<MemoryViewTab>("library");
+  const showSwitcher = !props.managementOnly && props.libraryAvailable === true;
   return <div className="personal-memory">
     {!props.managementOnly ? <MemoryExtractionFailureHistory enabled={props.memory.enabled} refreshToken={props.refreshToken} busy={!props.controllerIdle} /> : null}
+    {showSwitcher ? <div className="memory-segments" role="tablist" aria-label="记忆视图">
+      <button type="button" role="tab" aria-selected={tab === "library"} onClick={() => setTab("library")}>文档库</button>
+      <button type="button" role="tab" aria-selected={tab === "formal"} onClick={() => setTab("formal")}>正式记忆</button>
+    </div> : null}
     {props.managementOnly ? <FormalMemories enabled={props.memory.enabled} controllerIdle={props.controllerIdle} refreshToken={props.refreshToken} managementOnly />
-      : props.libraryAvailable ? <MemoryLibraryPanel enabled={props.memory.enabled} controllerIdle={props.controllerIdle} refreshToken={props.refreshToken} onManage={props.onManage} />
-      : <p role="status">需要更新 Serika 后才能使用记忆文件夹。</p>}
+      : props.libraryAvailable
+        ? (tab === "library"
+          ? <MemoryLibraryPanel enabled={props.memory.enabled} controllerIdle={props.controllerIdle} refreshToken={props.refreshToken} onManage={props.onManage} />
+          : <FormalMemories enabled={props.memory.enabled} controllerIdle={props.controllerIdle} refreshToken={props.refreshToken} />)
+        : <p role="status">需要更新 Serika 后才能使用记忆文件夹。</p>}
   </div>;
 }
