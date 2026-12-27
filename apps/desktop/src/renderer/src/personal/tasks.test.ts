@@ -15,10 +15,12 @@ import {
 } from "../app/runtime-store.js";
 import { EMPTY_HOME_VIEW } from "../home-view.js";
 import {
+  PersonalTool,
   clipboardImageFiles,
   mergeChatAttachments,
   readAttachment,
   readAttachmentFiles,
+  summarizeToolCallTarget,
   type ChatAttachment,
 } from "../personal/conversation.js";
 import { presentReminderConfirmation, presentReminderReply } from "../reminder-copy.js";
@@ -584,5 +586,147 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     assert.match(homeHtml, /<strong>连接应用<\/strong><small>Todoist 已开启 · MCP 已启用 1\/1<\/small>/);
     assert.match(homeHtml, /<strong>电脑控制<\/strong><small>已启用 · 允许控制 2 个应用<\/small>/);
     assert.doesNotMatch(homeHtml, /disabled=""/);
+  });
+
+  it("exposes the task module capability switch on the notifications settings route and handles module boundary cases", () => {
+    const taskModules = [
+      { id: "task", enabled: true },
+      { id: "todoist", enabled: false },
+      { id: "memory", enabled: true },
+    ];
+    assert.deepEqual(modulesForSettingsRoute("notifications", taskModules), [{ id: "task", enabled: true }]);
+    assert.deepEqual(modulesForSettingsRoute("notifications", []), []);
+    assert.deepEqual(modulesForSettingsRoute("notifications", undefined), []);
+    assert.deepEqual(modulesForSettingsRoute("notifications", [{ id: "todoist", enabled: true }]), []);
+
+    const offFeeds: TodayBriefFeeds = {
+      reminders: [], remindersState: "ready", inbox: [], inboxState: "ready",
+      worker: { ok: true, registered: false, running: false, rssEnabled: false }, workerState: "ready",
+    };
+    const renderNotifications = (info: AppInfo | null, busy = false) =>
+      renderToStaticMarkup(createElement(DashboardPane, {
+        info, busy, sending: false, switchingThread: false, detailsOpen: true, detailTab: "settings",
+        settingsRoute: "notifications", pageStack: [{ tab: "settings", route: "home" }], initialSettings: false, initialSettingsError: null, searchOpen: false,
+        appearance: "light", onAppearance: noop, output: "", showOutput: false, setShowOutput: noop,
+        memoryRefresh: 0, contextRefresh: 0, automationRefresh: 0,
+        records: { status: "idle" }, recordDetail: { status: "idle" }, traceFocusTool: null,
+        homeView: EMPTY_HOME_VIEW, briefFeeds: offFeeds,
+        workTasks: { tasks: [], task: null, loading: false, error: null, acting: false, select: noop } as never,
+        taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, taskResultFocus: null,
+        threadDrafts: new Map(), pageTitle: "通知与后台", pageDescription: "定时安排与后台提醒。",
+        inspectorKey: "settings:notifications", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
+        runtime: { openRecord: async () => {}, closeRecord: noop, reloadOpenRecords: async () => {}, refreshThreads: noop, refreshAutomation: noop } as never,
+        setDetailsOpen: noop, setMobileDashboard: noop, setSearchOpen: noop, setError: noop,
+        setInput: noop, inputRef: { current: null }, openDetails: noop, openSettings: noop, goBack: noop,
+        openTask: noop, composeTask: noop, applyTaskHandoff: noop, continueBrief: noop,
+        selectConversation: async () => {}, newConversation: async () => {},
+      }));
+
+    const baseInfo = {
+      threadId: "thread_notif_check",
+      directory: "/transcripts",
+      configPath: "/config/serika.json",
+      temporaryThread: false,
+      temporaryDirectory: false,
+      workspaceRoot: "/workspace",
+      projectDirectory: "/workspace",
+      authorizedDirectories: [{ path: "/workspace", access: "readwrite" }],
+      modelAlias: "mock",
+      tuiMode: true,
+      commands: [],
+      hasResume: false,
+      totalTimeoutMs: 120_000,
+      shellTimeoutMs: 30_000,
+      memory: { enabled: true, autoConsolidate: false },
+      workTasks: true,
+      computer: { enabled: false, allowedBundleIds: [] },
+      modules: taskModules,
+    } as AppInfo;
+
+    const prevWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { runloom: { setModuleEnabled: async () => {} } },
+    });
+    try {
+      const idleHtml = renderNotifications(baseInfo, false);
+      assert.match(idleHtml, /aria-label="能力开关"[\s\S]*定时任务/);
+      assert.match(idleHtml, /role="switch"[^>]*aria-checked="true"[^>]*aria-label="关闭定时任务"[^>]*>/);
+      assert.doesNotMatch(idleHtml, /aria-label="关闭定时任务"[^>]*disabled=""/);
+
+      const busyHtml = renderNotifications(baseInfo, true);
+      assert.match(busyHtml, /aria-label="能力开关"[\s\S]*当前正在处理，结束后才能更改能力/);
+      assert.match(busyHtml, /aria-label="关闭定时任务"[^>]*disabled=""/);
+
+      const missingModulesHtml = renderNotifications({ ...baseInfo, modules: undefined }, false);
+      assert.match(missingModulesHtml, /aria-label="能力开关"[\s\S]*这一页没有可开关的能力。/);
+
+      const noInfoHtml = renderNotifications(null, false);
+      assert.doesNotMatch(noInfoHtml, /aria-label="能力开关"/);
+    } finally {
+      if (prevWindow) Object.defineProperty(globalThis, "window", prevWindow);
+      else Reflect.deleteProperty(globalThis, "window");
+    }
+  });
+
+  it("summarizes tool call targets safely for settled headers and rejects malformed or sensitive inputs", () => {
+    assert.equal(summarizeToolCallTarget("read_file", { path: "src/app.ts" }), "src/app.ts");
+    assert.equal(summarizeToolCallTarget("write_file", { path: "docs/note.md" }), "docs/note.md");
+    assert.equal(summarizeToolCallTarget("edit_file", { path: "apps/desktop/src/main.ts" }), "apps/desktop/src/main.ts");
+    assert.equal(summarizeToolCallTarget("list_directory", { path: "." }), ".");
+    assert.equal(summarizeToolCallTarget("search_files", { pattern: "TODO:" }), "TODO:");
+    assert.equal(summarizeToolCallTarget("shell_exec", { command: "pnpm test\necho done" }), "pnpm test");
+    assert.equal(summarizeToolCallTarget("shell_exec", { command: `${"😀".repeat(80)}` }), `${"😀".repeat(72)}…`);
+    assert.equal(summarizeToolCallTarget("web_fetch", { url: "https://example.com/docs/guide?token=secret#top" }), "example.com/docs/guide");
+    assert.equal(summarizeToolCallTarget("web_fetch", { url: "http://example.com" }), "example.com/");
+    assert.equal(summarizeToolCallTarget("web_search", { query: "Serika desktop UX" }), "Serika desktop UX");
+
+    // Malformed / adversarial inputs must fail closed to null
+    assert.equal(summarizeToolCallTarget("read_file", null), null);
+    assert.equal(summarizeToolCallTarget("read_file", undefined), null);
+    assert.equal(summarizeToolCallTarget("read_file", "src/app.ts"), null);
+    assert.equal(summarizeToolCallTarget("read_file", ["src/app.ts"]), null);
+    assert.equal(summarizeToolCallTarget("read_file", { path: { nested: "src/app.ts" } }), null);
+    assert.equal(summarizeToolCallTarget("search_files", { pattern: 42 }), null);
+    assert.equal(summarizeToolCallTarget("shell_exec", { command: ["ls"] }), null);
+    assert.equal(summarizeToolCallTarget("web_search", { query: "   " }), null);
+    assert.equal(summarizeToolCallTarget("read_file", { path: "src/a\u0000b.ts" }), null);
+    assert.equal(summarizeToolCallTarget("read_file", { path: "src/a\nb.ts" }), null);
+    assert.equal(summarizeToolCallTarget("shell_exec", { command: "echo ok\u0000hidden" }), null);
+    assert.equal(summarizeToolCallTarget("shell_exec", { command: "echo ok\rspoof" }), null);
+    assert.equal(summarizeToolCallTarget("shell_exec", { command: "echo \u001b[31mhi" }), null);
+    assert.equal(summarizeToolCallTarget("search_files", { pattern: "a".repeat(4_001) }), null);
+    assert.equal(summarizeToolCallTarget("read_file", { path: "/etc/passwd" }), null);
+    assert.equal(summarizeToolCallTarget("read_file", { path: "C:\\Windows\\win.ini" }), null);
+    assert.equal(summarizeToolCallTarget("read_file", { path: "../../secret.txt" }), null);
+    assert.equal(summarizeToolCallTarget("read_file", { path: "file:///etc/passwd" }), null);
+    assert.equal(summarizeToolCallTarget("web_fetch", { url: "not-a-url" }), null);
+    assert.equal(summarizeToolCallTarget("web_fetch", { url: "javascript:alert(1)" }), null);
+    assert.equal(summarizeToolCallTarget("web_fetch", { url: "file:///etc/passwd" }), null);
+    assert.equal(summarizeToolCallTarget("web_fetch", { url: "https://user:pass@example.com/private" }), null);
+    assert.equal(summarizeToolCallTarget("read_file", { path: "docs/12345678-1234-1234-1234-123456789abc.md" }), null);
+    assert.equal(summarizeToolCallTarget("shell_exec", { command: "cat revision 3" }), null);
+    assert.equal(summarizeToolCallTarget("web_fetch", { url: "https://example.com/items/12345678-1234-1234-1234-123456789abc" }), null);
+    assert.equal(summarizeToolCallTarget("unknown_tool", { path: "src/app.ts" }), null);
+
+    // PersonalTool header renders safe settled target and omits unsafe settled targets
+    const safeShellHtml = renderToStaticMarkup(createElement(PersonalTool, {
+      row: { kind: "tool", key: "k1", toolCallId: "c1", toolName: "shell_exec", status: "ok", exitCode: 0, inputCommand: "pnpm build\necho after" },
+    }));
+    const safeSummary = safeShellHtml.split("</summary>")[0] ?? "";
+    assert.match(safeSummary, /pnpm build/);
+    assert.doesNotMatch(safeSummary, /echo after/);
+
+    const unsafeShellHtml = renderToStaticMarkup(createElement(PersonalTool, {
+      row: { kind: "tool", key: "k2", toolCallId: "c2", toolName: "shell_exec", status: "ok", exitCode: 0, inputCommand: "cat 12345678-1234-1234-1234-123456789abc" },
+    }));
+    const unsafeShellSummary = unsafeShellHtml.split("</summary>")[0] ?? "";
+    assert.doesNotMatch(unsafeShellSummary, /12345678-1234-1234-1234-123456789abc|personal-tool-command/);
+
+    const unsafeReadHtml = renderToStaticMarkup(createElement(PersonalTool, {
+      row: { kind: "tool", key: "k3", toolCallId: "c3", toolName: "read_file", status: "failed", errorCode: "DENIED", inputPath: "/etc/passwd" },
+    }));
+    const unsafeReadSummary = unsafeReadHtml.split("</summary>")[0] ?? "";
+    assert.doesNotMatch(unsafeReadSummary, /\/etc\/passwd|personal-tool-path/);
   });
 });

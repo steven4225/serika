@@ -199,6 +199,66 @@ export function toolPresentation(row: ToolRow): { name: string; status: string; 
   return { name: TOOL_NAMES[row.toolName] ?? row.toolName, status: isMissingFile(row) ? "文件不存在" : TOOL_STATUS_LABELS[row.status], attention: needsAttention(row), icon };
 }
 
+const TOOL_TARGET_MAX_INPUT = 4_000;
+const TOOL_TARGET_MAX_DISPLAY = 72;
+const TARGET_CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
+const SHELL_CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+const TARGET_UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const TARGET_REVISION = /\brevision\b/i;
+
+function safeTargetText(value: unknown, allowNewlines = false): string | null {
+  if (typeof value !== "string" || value.length === 0 || value.length > TOOL_TARGET_MAX_INPUT) return null;
+  if ((allowNewlines ? SHELL_CONTROL_CHARS : TARGET_CONTROL_CHARS).test(value)) return null;
+  const candidate = (allowNewlines ? value.split(/\r?\n/, 1)[0] ?? "" : value).trim();
+  if (!candidate || TARGET_CONTROL_CHARS.test(candidate) || TARGET_UUID.test(candidate) || TARGET_REVISION.test(candidate)) return null;
+  const chars = Array.from(candidate);
+  return chars.length > TOOL_TARGET_MAX_DISPLAY ? `${chars.slice(0, TOOL_TARGET_MAX_DISPLAY).join("")}…` : candidate;
+}
+
+function safeRelativePath(value: unknown): string | null {
+  const path = safeTargetText(value);
+  if (!path) return null;
+  if (path.startsWith("/") || path.startsWith("\\") || /^[A-Za-z]:[\\/]/.test(path) || path.includes("://")) return null;
+  if (path.split(/[\\/]/).some((segment) => segment === "..")) return null;
+  return path;
+}
+
+function safeWebFetchTarget(value: unknown): string | null {
+  if (typeof value !== "string" || value.length === 0 || value.length > TOOL_TARGET_MAX_INPUT) return null;
+  if (TARGET_CONTROL_CHARS.test(value)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(value.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (parsed.username || parsed.password || !parsed.hostname) return null;
+  return safeTargetText(`${parsed.hostname}${parsed.pathname}`);
+}
+
+export function summarizeToolCallTarget(toolName: string, input: unknown): string | null {
+  if (typeof toolName !== "string" || typeof input !== "object" || input === null || Array.isArray(input)) return null;
+  const record = input as Record<string, unknown>;
+  switch (toolName) {
+    case "read_file":
+    case "write_file":
+    case "edit_file":
+    case "list_directory":
+      return safeRelativePath(record.path);
+    case "search_files":
+      return safeTargetText(record.pattern);
+    case "shell_exec":
+      return safeTargetText(record.command, true);
+    case "web_fetch":
+      return safeWebFetchTarget(record.url);
+    case "web_search":
+      return safeTargetText(record.query);
+    default:
+      return null;
+  }
+}
+
 type TraceHandler = ((runId: string, toolCallId: string) => void) | undefined;
 type RestoreSteer = ((text: string) => void) | undefined;
 
@@ -245,6 +305,13 @@ export function PersonalTool({ row, onTrace, workspaceRoot }: { row: ToolRow; on
   const path = row.inputPath ?? row.receipt?.path;
   const missing = isMissingFile(row);
   const shell = row.toolName === "shell_exec" || row.toolName === "recipe_run";
+  const settled = row.status !== "requested";
+  const targetSummary = settled
+    ? summarizeToolCallTarget(
+      row.toolName,
+      row.toolName === "shell_exec" ? { command: row.inputCommand } : { path },
+    )
+    : null;
   const displayOutput = (text: string) => shell && workspaceRoot ? text.replaceAll(`file://${workspaceRoot}/`, "./").replaceAll(`${workspaceRoot}/`, "./") : text;
   const shortenedOutput = [row.stdout, row.stderr, row.output].some((text) => text !== undefined && displayOutput(text) !== text);
   const status = shell && typeof row.exitCode === "number" && (row.status === "ok" || row.status === "failed")
@@ -255,8 +322,10 @@ export function PersonalTool({ row, onTrace, workspaceRoot }: { row: ToolRow; on
     <summary>
       <span className="personal-tool-mark" aria-hidden="true">{mark}</span>
       <span className="personal-tool-name">{spoken ?? (row.toolName === "shell_exec" ? "命令" : view.name)}</span>
-      {shell && row.inputCommand ? <code className="personal-tool-command" title={row.inputCommand}>{row.inputCommand}</code> : null}
-      {path ? <span className="personal-tool-path" title={path}>{path}</span> : null}
+      {row.toolName === "shell_exec"
+        ? (settled ? (targetSummary ? <code className="personal-tool-command" title={targetSummary}>{targetSummary}</code> : null) : row.inputCommand ? <code className="personal-tool-command" title={row.inputCommand}>{row.inputCommand}</code> : null)
+        : shell && row.inputCommand ? <code className="personal-tool-command" title={row.inputCommand}>{row.inputCommand}</code> : null}
+      {!shell && targetSummary ? <span className="personal-tool-path" title={targetSummary}>{targetSummary}</span> : !settled && path ? <span className="personal-tool-path" title={path}>{path}</span> : null}
       <span className={`personal-tool-status${row.status === "ok" && !shell ? " serika-sr-only" : ""}`}>{status}</span>
     </summary>
     <div className="personal-tool-body">
