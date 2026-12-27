@@ -575,7 +575,7 @@ describe("DesktopRuntime, foreground autonomy, project/home isolation, and Runti
         version: 2,
         authorizedDirectories: [{ path: ws, access: "readwrite" }],
         modules: { shell: { enabled: true, timeoutMs: 2_000 }, "read-file": { enabled: true }, pomodoro: { enabled: true } },
-        contextCompaction: { enabled: true, contextWindowTokens: 18_000, maxOutputTokens: 1024, safetyMarginTokens: 512, keepRecentTokens: 256, summaryMaxOutputTokens: 1024 },
+        contextCompaction: { enabled: true, contextWindowTokens: 20_000, maxOutputTokens: 1024, safetyMarginTokens: 512, keepRecentTokens: 256, summaryMaxOutputTokens: 1024 },
       }));
       await writeFile(join(ws, "large.txt"), "bounded content\n".repeat(3000));
 
