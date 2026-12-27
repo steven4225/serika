@@ -917,6 +917,7 @@ button.chip { font-size: 12px; padding: 5px 9px; border-color: var(--line); }
 .personal-theme-dark .settings-row:hover:not(:disabled) { background: #3a3850; }
 .personal-theme-dark .personal-settings select { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23bbb8d1' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2.5 4.5 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E"); }
 .personal-theme-dark .personal-layout .personal-settings .capability-status.mcp-status-failed { color: #f09898; }
+.personal-theme-dark .context-corrupt-warning { color: #f09898; }
 .personal-theme-dark .personal-layout .personal-settings button.capability-switch { background: #ffffff24; border-color: var(--line-strong); }
 .personal-theme-dark .capability-switch.is-on .capability-switch-thumb { background: var(--on-primary); }
 .personal-theme-dark .personal-layout .tok-keyword { color: #e895b0; }

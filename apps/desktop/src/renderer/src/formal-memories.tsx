@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import type {
   FormalMemory, MemoryAction, MemoryLibraryAction, MemoryLibraryDocument,
   MemoryLibraryView, MemoryMaintenance, MemoryPage, MemoryReferenceSnapshot, MemorySource,
@@ -732,24 +732,50 @@ export function MemoryLibraryPanel({ enabled, controllerIdle, refreshToken, onMa
 
 export type MemoryViewTab = "library" | "formal";
 
+export interface MemoryPanelTabState {
+  tab: MemoryViewTab;
+  visitedLibrary: boolean;
+  visitedFormal: boolean;
+}
+
+export function selectMemoryTab(state: MemoryPanelTabState, next: MemoryViewTab): MemoryPanelTabState {
+  return {
+    tab: next,
+    visitedLibrary: state.visitedLibrary || next === "library",
+    visitedFormal: state.visitedFormal || next === "formal",
+  };
+}
+
 export function MemoryPanel(props: {
   libraryAvailable?: boolean; onManage?: () => void; managementOnly?: boolean;
   memory: { enabled: boolean; autoConsolidate: boolean }; threadId?: string; temporaryThread: boolean;
   controllerIdle: boolean; refreshToken: number;
 }) {
-  const [tab, setTab] = useState<MemoryViewTab>("library");
+  const [tabState, setTabState] = useState<MemoryPanelTabState>({ tab: "library", visitedLibrary: true, visitedFormal: false });
+  const { tab, visitedLibrary, visitedFormal } = tabState;
+  const idPrefix = useId();
+  const libraryTabId = `${idPrefix}-library-tab`;
+  const formalTabId = `${idPrefix}-formal-tab`;
+  const libraryPanelId = `${idPrefix}-library-panel`;
+  const formalPanelId = `${idPrefix}-formal-panel`;
   const showSwitcher = !props.managementOnly && props.libraryAvailable === true;
+  const switchTab = (next: MemoryViewTab) => setTabState((current) => selectMemoryTab(current, next));
   return <div className="personal-memory">
     {!props.managementOnly ? <MemoryExtractionFailureHistory enabled={props.memory.enabled} refreshToken={props.refreshToken} busy={!props.controllerIdle} /> : null}
     {showSwitcher ? <div className="memory-segments" role="tablist" aria-label="记忆视图">
-      <button type="button" role="tab" aria-selected={tab === "library"} onClick={() => setTab("library")}>文档库</button>
-      <button type="button" role="tab" aria-selected={tab === "formal"} onClick={() => setTab("formal")}>正式记忆</button>
+      <button id={libraryTabId} type="button" role="tab" aria-selected={tab === "library"} aria-controls={libraryPanelId} onClick={() => switchTab("library")}>文档库</button>
+      <button id={formalTabId} type="button" role="tab" aria-selected={tab === "formal"} aria-controls={formalPanelId} onClick={() => switchTab("formal")}>正式记忆</button>
     </div> : null}
     {props.managementOnly ? <FormalMemories enabled={props.memory.enabled} controllerIdle={props.controllerIdle} refreshToken={props.refreshToken} managementOnly />
       : props.libraryAvailable
-        ? (tab === "library"
-          ? <MemoryLibraryPanel enabled={props.memory.enabled} controllerIdle={props.controllerIdle} refreshToken={props.refreshToken} onManage={props.onManage} />
-          : <FormalMemories enabled={props.memory.enabled} controllerIdle={props.controllerIdle} refreshToken={props.refreshToken} />)
+        ? <>
+          {visitedLibrary ? <div id={libraryPanelId} role="tabpanel" aria-labelledby={libraryTabId} hidden={tab !== "library"}>
+            <MemoryLibraryPanel enabled={props.memory.enabled} controllerIdle={props.controllerIdle} refreshToken={props.refreshToken} onManage={props.onManage} />
+          </div> : null}
+          {visitedFormal ? <div id={formalPanelId} role="tabpanel" aria-labelledby={formalTabId} hidden={tab !== "formal"}>
+            <FormalMemories enabled={props.memory.enabled} controllerIdle={props.controllerIdle} refreshToken={props.refreshToken} />
+          </div> : null}
+        </>
         : <p role="status">需要更新 Serika 后才能使用记忆文件夹。</p>}
   </div>;
 }

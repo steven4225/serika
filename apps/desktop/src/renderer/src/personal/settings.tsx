@@ -247,6 +247,17 @@ export interface GlobalShortcutEvent {
   readonly isComposing?: boolean;
   readonly repeat?: boolean;
   readonly defaultPrevented?: boolean;
+  readonly target?: EventTarget | { readonly tagName?: string; readonly isContentEditable?: boolean } | null;
+}
+
+function isEditableShortcutTarget(target: GlobalShortcutEvent["target"]): boolean {
+  if (!target || typeof target !== "object") return false;
+  if ("isContentEditable" in target && target.isContentEditable === true) return true;
+  if ("tagName" in target && typeof target.tagName === "string") {
+    const tag = target.tagName.toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA";
+  }
+  return false;
 }
 
 export function matchGlobalShortcut(event: GlobalShortcutEvent): GlobalShortcutAction | null {
@@ -254,13 +265,16 @@ export function matchGlobalShortcut(event: GlobalShortcutEvent): GlobalShortcutA
   if (event.altKey || event.shiftKey) return null;
   if (event.metaKey === event.ctrlKey) return null;
   const key = event.key.toLowerCase();
+  if (event.ctrlKey && !event.metaKey && (key === "b" || key === "n") && isEditableShortcutTarget(event.target)) {
+    return null;
+  }
   if (key === "b") return "toggle-sidebar";
   if (key === "n") return "new-chat";
   if (key === ",") return "open-settings";
   return null;
 }
 
-const SHORTCUTS = [["搜索", "⌘K 或 Ctrl+K"], ["发送", "Enter"], ["换行", "Shift + Enter"], ["显示或隐藏窗口", "⌥Space"], ["返回上一级", "Esc"], ["收起侧栏", "未配置快捷键"]] as const;
+const SHORTCUTS = [["搜索", "⌘K 或 Ctrl+K"], ["发送", "Enter"], ["换行", "Shift + Enter"], ["显示或隐藏窗口", "⌥Space"], ["返回上一级", "Esc"], ["收起/展开侧栏", "⌘/Ctrl+B"], ["新建对话（空闲时）", "⌘/Ctrl+N"], ["打开设置", "⌘/Ctrl+,"]] as const;
 
 export function SettingsGeneral({ info = null, appearance, busy, onAppearance }: { info?: AppInfo | null; appearance: "dark" | "light"; busy: boolean; onAppearance: () => void }) {
   return <section className="settings-detail" aria-label="通用">
@@ -590,10 +604,12 @@ function changedSegmentLabel(rawKey: string): string {
   const matched = /^(\d+):([a-zA-Z0-9_-]+)$/.exec(rawKey);
   if (matched) {
     const index = Number(matched[1]);
-    const partLabel = SEGMENT_PART_LABELS[matched[2]!.toLowerCase()] ?? "其他片段";
+    const partKey = matched[2]!.toLowerCase();
+    const partLabel = Object.hasOwn(SEGMENT_PART_LABELS, partKey) ? SEGMENT_PART_LABELS[partKey]! : "其他片段";
     return Number.isFinite(index) ? `${partLabel}（第 ${index + 1} 段）` : partLabel;
   }
-  return SEGMENT_PART_LABELS[rawKey.toLowerCase()] ?? "其他片段";
+  const partKey = rawKey.toLowerCase();
+  return Object.hasOwn(SEGMENT_PART_LABELS, partKey) ? SEGMENT_PART_LABELS[partKey]! : "其他片段";
 }
 
 function formatLatencyMs(ms: number): string {
@@ -643,6 +659,10 @@ export function ModelCallLogSummarySection({ summary }: { summary: ContextDiagno
     : [];
   const corruptLines = nonNegativeInt(summary.corruptLines) ?? 0;
   const corruptFiles = nonNegativeInt(summary.corruptFiles) ?? 0;
+  const corruptParts = [
+    corruptFiles > 0 ? `${corruptFiles} 个异常文件` : null,
+    corruptLines > 0 ? `${corruptLines} 条损坏调用记录` : null,
+  ].filter((part): part is string => part !== null);
   const breakdownParts = [
     completedCalls !== null && completedCalls > 0 ? `完成 ${completedCalls}` : null,
     failedCalls !== null && failedCalls > 0 ? `失败 ${failedCalls}` : null,
@@ -651,8 +671,8 @@ export function ModelCallLogSummarySection({ summary }: { summary: ContextDiagno
 
   return <section className="context-call-summary" aria-label={`近 ${windowDays} 天模型调用统计`}>
     <h3>近 {windowDays} 天模型调用统计</h3>
-    {corruptLines > 0 || corruptFiles > 0 ? <p className="error context-corrupt-warning" role="status">
-      检测到{corruptFiles > 0 ? ` ${corruptFiles} 个异常文件` : ""}{corruptFiles > 0 && corruptLines > 0 ? "、" : ""}{corruptLines > 0 ? ` ${corruptLines} 条损坏调用记录` : ""}，统计可能不完整。
+    {corruptParts.length > 0 ? <p className="error context-corrupt-warning" role="status">
+      检测到 {corruptParts.join("、")}，统计可能不完整。
     </p> : null}
     {totalCalls === 0 ? <p className="hint">近 {windowDays} 天暂无模型调用记录。</p> : <dl className="session-facts context-budget context-call-metrics">
       <dt>调用次数</dt><dd>{totalCalls.toLocaleString()} 次{breakdownParts.length > 0 ? `（${breakdownParts.join(" · ")}）` : ""}</dd>
