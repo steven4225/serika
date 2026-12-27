@@ -11,6 +11,8 @@ import {
   reminderSubject,
   reminderWhen,
   userWaitLabel,
+  validateChatAttachments,
+  type ChatAttachment,
   type ExecutionRunRecord,
   type ExecutionToolRecord,
   type PendingHerdrSelection,
@@ -51,6 +53,9 @@ export interface TelegramUpdate {
     chat: { id: number; type: string };
     from?: { id: number; is_bot: boolean; first_name: string; username?: string };
     text?: string;
+    caption?: string;
+    photo?: readonly { file_id: string; file_size?: number; width?: number; height?: number }[];
+    document?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number };
     forward_origin?: unknown;
     via_bot?: unknown;
   };
@@ -89,6 +94,8 @@ export interface TelegramApi {
   webhook(signal: AbortSignal): Promise<{ url: string }>;
   updates(offset: number, signal: AbortSignal): Promise<TelegramUpdate[]>;
   send(chatId: number, text: string, signal: AbortSignal, format?: "HTML", keyboard?: TelegramKeyboard): Promise<number>;
+  sendAction?(chatId: number, action: "typing", signal: AbortSignal): Promise<void>;
+  downloadFile?(fileId: string, maxBytes: number, signal: AbortSignal): Promise<Uint8Array>;
   answerCallback(id: string, signal: AbortSignal): Promise<void>;
   setCommands?(commands: readonly { command: string; description: string }[], signal: AbortSignal): Promise<void>;
   close?(): Promise<void>;
@@ -155,6 +162,102 @@ export function createTelegramApi(
     },
     setCommands: async (commands, signal) => {
       await call("setMyCommands", { commands }, signal);
+    },
+    sendAction: async (chatId, action, signal) => {
+      await call("sendChatAction", { chat_id: chatId, action }, signal).catch(() => undefined);
+    },
+    downloadFile: async (fileId, maxBytes, signal) => {
+      if (typeof fileId !== "string" || !fileId || /[\x00-\x1f\x7f]/.test(fileId)) {
+        throw new TelegramApiError("INVALID_FILE_ID", "not_sent");
+      }
+      if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
+        throw new TelegramApiError("INVALID_LIMIT", "not_sent");
+      }
+      const info = await call<{ file_path?: string; file_size?: number }>("getFile", { file_id: fileId }, signal);
+      const filePath = info?.file_path;
+      const invalidPath =
+        typeof filePath !== "string" ||
+        !filePath ||
+        filePath.startsWith("/") ||
+        filePath.includes("\\") ||
+        filePath.includes(":") ||
+        filePath.includes("..") ||
+        filePath.includes("%") ||
+        filePath.includes("?") ||
+        filePath.includes("#") ||
+        /[\x00-\x1f\x7f]/.test(filePath);
+      const segments = invalidPath ? [] : filePath.split("/");
+      if (invalidPath || segments.some((seg) => !seg || seg === "." || seg === "..")) {
+        throw new TelegramApiError("INVALID_FILE_PATH", "not_sent");
+      }
+      if (typeof info.file_size === "number" && info.file_size > maxBytes) {
+        throw new TelegramApiError("FILE_TOO_LARGE", "not_sent");
+      }
+      let response: Response;
+      try {
+        const init: RequestInit & { dispatcher?: Dispatcher } = {
+          method: "GET",
+          redirect: "error",
+          signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+          ...(dispatcher ? { dispatcher } : {}),
+        };
+        response = await request(
+          `https://api.telegram.org/file/bot${token}/${segments.map(encodeURIComponent).join("/")}`,
+          init,
+        );
+      } catch {
+        throw new TelegramApiError("NETWORK", "not_sent");
+      }
+      if (response.redirected) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new TelegramApiError("REDIRECT", "not_sent");
+      }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new TelegramApiError(String(response.status), "not_sent");
+      }
+      const contentLength = response.headers.get("content-length");
+      if (contentLength !== null) {
+        const parsed = Number(contentLength);
+        if (Number.isFinite(parsed) && parsed > maxBytes) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new TelegramApiError("FILE_TOO_LARGE", "not_sent");
+        }
+      }
+      if (!response.body) {
+        throw new TelegramApiError("INVALID_RESPONSE", "not_sent");
+      }
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            throw new TelegramApiError("FILE_TOO_LARGE", "not_sent");
+          }
+          chunks.push(value);
+        }
+      } catch (error) {
+        if (error instanceof TelegramApiError) throw error;
+        throw new TelegramApiError("NETWORK", "not_sent");
+      } finally {
+        reader.releaseLock();
+      }
+      if (total === 0) {
+        throw new TelegramApiError("EMPTY_FILE", "not_sent");
+      }
+      const result = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        result.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return result;
     },
     send: async (chatId, text, signal, format, keyboard) => {
       if (format && (!text || text.length > 4096)) {
@@ -307,6 +410,10 @@ export function telegramParts(text: string, markdown = true): string[] {
   return pieces.length === 1 ? pieces : pieces.map((piece, i) => `${i + 1}/${pieces.length}\n${piece}`);
 }
 
+const CHAT_ATTACHMENT_IMAGE_BYTES = 5 * 1024 * 1024;
+const CHAT_ATTACHMENT_TEXT_BYTES = 128 * 1024;
+const TYPING_THROTTLE_MS = 4500;
+
 const TOOL_NAMES: Record<string, string> = {
   task_create: "创建提醒",
   work_task_create: "保存工作任务",
@@ -315,6 +422,8 @@ const TOOL_NAMES: Record<string, string> = {
   read_file: "读取文件",
   write_file: "写入文件",
   edit_file: "修改文件",
+  list_directory: "查看目录",
+  search_files: "搜索文件",
   shell_exec: "执行命令",
   web_search: "联网搜索",
   web_fetch: "读取网页",
@@ -323,6 +432,41 @@ const TOOL_NAMES: Record<string, string> = {
   recipe_run: "运行命令配方",
   recipe_manage: "管理命令配方",
   computer_check: "检查 CUA 连接",
+  computer_observe: "观察应用窗口",
+  computer_action: "执行应用操作",
+  herdr_pi_discover: "查找 Pi 终端",
+  herdr_pi_read: "读取 Pi 输出",
+  herdr_pi_send: "向 Pi 发送请求",
+  feed_read: "读取订阅源",
+  todoist_list_tasks: "查看 Todoist 任务",
+  todoist_create_task: "创建 Todoist 任务",
+  todoist_complete_task: "完成 Todoist 任务",
+  todoist_update_task: "更新 Todoist 任务",
+};
+
+function formatToolName(tool: string): string {
+  if (TOOL_NAMES[tool]) return TOOL_NAMES[tool];
+  if (tool.startsWith("mcp_")) {
+    const rest = tool.slice(4);
+    const sep = rest.indexOf("__");
+    const server = sep > 0 ? rest.slice(0, sep) : "";
+    const name = sep > 0 ? rest.slice(sep + 2) : "";
+    return server && name ? `调用 MCP 工具（${server}/${name}）` : "调用 MCP 工具";
+  }
+  return `使用工具 ${tool}`;
+}
+
+const stripApprovalPrompt = (preview: string): string => {
+  const trimmed = preview.trimEnd();
+  if (/Allow this call\?\s*\[y\/n\]$/i.test(trimmed)) {
+    return trimmed.replace(/Allow this call\?\s*\[y\/n\]$/i, "").trimEnd();
+  }
+  const newline = trimmed.lastIndexOf("\n");
+  const lastLine = (newline >= 0 ? trimmed.slice(newline + 1) : trimmed).trim();
+  if (/^允许[^\r\n？?]{1,80}[？?]\s*\[y\/n\]$/i.test(lastLine)) {
+    return (newline >= 0 ? trimmed.slice(0, newline) : "").trimEnd();
+  }
+  return trimmed;
 };
 
 export function telegramApprovalText(tool: string, preview: string, code: string, input?: unknown, now = new Date()): string {
@@ -351,9 +495,9 @@ export function telegramApprovalText(tool: string, preview: string, code: string
     ].join("\n");
   }
   return [
-    `需要你确认 · ${TOOL_NAMES[tool] ?? `使用工具 ${tool}`}`,
+    `需要你确认 · ${formatToolName(tool)}`,
     "",
-    telegramBoundedText(preview, 2500, "\n[仅显示部分确认内容，请发送 /details 查看详情。]"),
+    telegramBoundedText(stripApprovalPrompt(preview), 2500, "\n[仅显示部分确认内容，请发送 /details 查看详情。]"),
     ...(arrangement ? ["", "结果将发送到当前 TG 私聊。保存、启用后台服务和投递是不同状态。"] : []),
     "",
     `允许 ${code}`,
@@ -480,7 +624,7 @@ const shortCode = () => randomBytes(5).toString("hex").toUpperCase();
 const sha256 = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const isPosInt = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) > 0;
 const approvalPreview = (v: PendingApproval) =>
-  !v.preview ? JSON.stringify(v.input) : v.toolName === "work_task_create" ? v.preview.replace(/\n允许保存这条尚未开始的任务？ \[y\/n\]$/, "") : v.preview;
+  !v.preview ? JSON.stringify(v.input) : stripApprovalPrompt(v.preview);
 const approvalHash = (v: PendingApproval) => sha256([v.approvalId, v.toolCallId, v.toolName, v.input, v.herdr ?? null]);
 const CALLBACK_COMMANDS: Record<string, string> = {
   allow: "允许",
@@ -502,7 +646,7 @@ export class TelegramHerdrSelection {
     current: () => SelectionContext | undefined;
     now: () => number;
     choose: (input: SelectHerdrTargetInput) => { accepted: boolean };
-    send: (key: string, chatId: number, text: string) => Promise<TelegramDelivery["state"] | undefined>;
+    send: (key: string, chatId: number, text: string, keyboard?: TelegramKeyboard) => Promise<TelegramDelivery["state"] | undefined>;
   }) {}
 
   clear(selectionId?: string): void {
@@ -518,6 +662,14 @@ export class TelegramHerdrSelection {
   deliveryIsLive(key: string, chatId: number): boolean {
     const live = this.#live();
     return !!live && live.permit.chatId === chatId && key === `selection:${live.permit.selectionId}:${live.permit.code}`;
+  }
+
+  deliveryKeyFor(text: string): string | undefined {
+    const select = /^选择\s+([A-F0-9]{10})\s+([1-9][0-9]*)$/i.exec(text);
+    const cancel = /^取消选择\s+([A-F0-9]{10})$/i.exec(text);
+    const code = (select?.[1] ?? cancel?.[1])?.toUpperCase();
+    const live = this.#live();
+    return live && code && live.permit.code === code ? `selection:${live.permit.selectionId}:${live.permit.code}` : undefined;
   }
 
   async publish(expectedSelectionId: string, refresh = false): Promise<TelegramDelivery["state"] | undefined> {
@@ -538,6 +690,15 @@ export class TelegramHerdrSelection {
         `${i + 1}. ${c.title || c.target.session} · ${c.target.session} · ${labels[c.status]}\n` +
         `目标详情：pane ${c.target.paneId} · terminal ${c.target.terminalId}\n目录：${c.target.authorizedDirectory}`,
     );
+    const buttons = context.selection.candidates.slice(0, 8).map((c, i) => ({
+      text: Array.from(`${i + 1}. ${c.title || c.target.session}`).slice(0, 64).join(""),
+      callback_data: `select_pi:${permit.code}:${i + 1}`,
+    }));
+    const rows: { text: string; callback_data: string }[][] = [];
+    for (let i = 0; i < buttons.length; i += 2) {
+      rows.push(buttons.slice(i, i + 2));
+    }
+    const keyboard: TelegramKeyboard | undefined = rows.length > 0 ? { inline_keyboard: rows } : undefined;
     return this.options.send(
       `selection:${permit.selectionId}:${permit.code}`,
       permit.chatId,
@@ -548,6 +709,7 @@ export class TelegramHerdrSelection {
         `发送“选择 ${permit.code} 序号”，或“取消选择 ${permit.code}”。`,
         "选中后在当前任务内沿用，直到身份变化、任务结束或你撤回。第一次发送输入仍需确认。短码五分钟有效；发送 /confirm 可刷新当前选择。",
       ].join("\n"),
+      keyboard,
     );
   }
 
@@ -709,6 +871,85 @@ export class TelegramDirectoryAuthorization {
   }
 }
 
+type InboundMedia =
+  | { kind: "photo"; fileId: string; maxBytes: number }
+  | { kind: "document"; fileId: string; maxBytes: number; name: string; mediaType: ChatAttachment["mediaType"] }
+  | { kind: "error"; message: string };
+
+const PNG_MAGIC = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+function sanitizeAttachmentName(raw: string | undefined, fallback: string): string {
+  if (!raw) return fallback;
+  const base = raw.split(/[/\\]/).pop()?.replace(/[\x00-\x1f\x7f]/g, "").trim() ?? "";
+  return base && base.length <= 255 ? base : fallback;
+}
+
+function classifyInboundMedia(msg: NonNullable<TelegramUpdate["message"]>): InboundMedia | undefined {
+  if (Array.isArray(msg.photo) && msg.photo.length > 0) {
+    const candidates = msg.photo.filter(
+      (p) =>
+        typeof p.file_id === "string" &&
+        p.file_id.length > 0 &&
+        (p.file_size === undefined || (p.file_size > 0 && p.file_size <= CHAT_ATTACHMENT_IMAGE_BYTES)),
+    );
+    if (!candidates.length) {
+      return { kind: "error", message: "图片大小超过 5 MiB 上限或无效，未下载或发送。" };
+    }
+    let chosen = candidates[0]!;
+    for (let i = 1; i < candidates.length; i += 1) {
+      const cur = candidates[i]!;
+      const curArea = (cur.width ?? 0) * (cur.height ?? 0);
+      const bestArea = (chosen.width ?? 0) * (chosen.height ?? 0);
+      if (curArea > bestArea || (curArea === bestArea && (cur.file_size ?? 0) >= (chosen.file_size ?? 0))) {
+        chosen = cur;
+      }
+    }
+    return { kind: "photo", fileId: chosen.file_id, maxBytes: CHAT_ATTACHMENT_IMAGE_BYTES };
+  }
+  const doc = msg.document;
+  if (!doc) return undefined;
+  if (typeof doc.file_id !== "string" || !doc.file_id) {
+    return { kind: "error", message: "文件标识无效，未下载或发送。" };
+  }
+  const mime = typeof doc.mime_type === "string" ? doc.mime_type.toLowerCase().split(";")[0]!.trim() : "";
+  const rawName = typeof doc.file_name === "string" ? doc.file_name.trim() : "";
+  const genericMime = !mime || mime === "application/octet-stream";
+  let mediaType: ChatAttachment["mediaType"] | undefined;
+  let fallbackName = "document.txt";
+  if (mime === "image/png" || (genericMime && /\.png$/i.test(rawName))) {
+    mediaType = "image/png";
+    fallbackName = "image.png";
+  } else if (mime === "image/jpeg" || mime === "image/jpg" || (genericMime && /\.jpe?g$/i.test(rawName))) {
+    mediaType = "image/jpeg";
+    fallbackName = "image.jpg";
+  } else if (mime === "text/markdown" || ((genericMime || mime === "text/plain") && /\.md$/i.test(rawName))) {
+    mediaType = "text/markdown";
+    fallbackName = "document.md";
+  } else if (mime === "text/plain" || (genericMime && /\.txt$/i.test(rawName))) {
+    mediaType = "text/plain";
+    fallbackName = "document.txt";
+  }
+  if (!mediaType) {
+    return { kind: "error", message: "暂不支持该文件格式，目前仅支持 PNG、JPG 图片和 TXT/MD 文本文件。" };
+  }
+  const isImage = mediaType.startsWith("image/");
+  const maxBytes = isImage ? CHAT_ATTACHMENT_IMAGE_BYTES : CHAT_ATTACHMENT_TEXT_BYTES;
+  if (typeof doc.file_size === "number") {
+    if (doc.file_size <= 0) return { kind: "error", message: "附件为空或大小无效，未下载或发送。" };
+    if (doc.file_size > maxBytes) {
+      return {
+        kind: "error",
+        message: isImage ? "图片大小超过 5 MiB 上限，未下载或发送。" : "文本附件大小超过 128 KiB 上限，未下载或发送。",
+      };
+    }
+  }
+  let name = sanitizeAttachmentName(rawName, fallbackName);
+  if (!isImage && !/\.(txt|md)$/i.test(name)) {
+    name = fallbackName;
+  }
+  return { kind: "document", fileId: doc.file_id, maxBytes, name, mediaType };
+}
+
 export class TelegramGateway {
   #connection: TelegramStatus["connection"] = "disabled";
   #botUsername: string | null = null;
@@ -723,6 +964,8 @@ export class TelegramGateway {
   #threadSelection: { code: string; items: { threadId: string; title: string }[]; chatId: number; userId: number; expires: number } | undefined;
   #threadTitles = new Map<string, string>();
   #switchNoticeByInputKey = new Map<string, string>();
+  #transientKeyboards = new Map<string, TelegramKeyboard>();
+  #lastTypingAt = 0;
   #abort: AbortController | undefined;
   #poll: Promise<void> | undefined;
   #starting: Promise<void> | undefined;
@@ -765,7 +1008,7 @@ export class TelegramGateway {
       },
       now: this.now,
       choose: (input) => this.host.current.selectHerdrTarget(input),
-      send: (key, chatId, text) => this.#reply(key, chatId, text),
+      send: (key, chatId, text, keyboard) => this.#reply(key, chatId, text, keyboard),
     });
     this.#remove = host.channelSubscribe((message) => {
       if (message.type === "approval-cleared" && this.#approval?.approvalId === message.approvalId) {
@@ -779,8 +1022,14 @@ export class TelegramGateway {
       const snap = this.store.snapshot();
       const source = this.#activeKey && snap.enabled ? snap.inputs.find((item) => item.key === this.#activeKey) : undefined;
       if (!source?.runId) return;
+      if (message.type === "shell-progress" && message.phase === "primary" && message.runId === source.runId && snap.owner) {
+        this.#sendTyping(snap.owner.chatId);
+      }
       if (message.type === "event" && message.phase === "primary" && message.event.runId === source.runId) {
         const event = message.event;
+        if (event.type === "tool.call.started" && snap.owner) {
+          this.#sendTyping(snap.owner.chatId);
+        }
         if (event.type === "run.steer.not_applied") {
           const correction = snap.inputs.find((item) => item.runId === source.runId && item.steerId === event.data.id);
           if (correction) this.#queue(async () => void (await this.#reply(`input:${correction.key}`, this.store.snapshot().owner!.chatId, "本轮未应用这条补充；请查看桌面执行记录。")));
@@ -810,6 +1059,14 @@ export class TelegramGateway {
     this.#events = this.#events.then(action).catch(() => {
       this.#error = "Telegram 记录或投递未确认；请查看连接状态和桌面回执，不会重做执行。";
     });
+  }
+
+  #sendTyping(chatId: number, force = false) {
+    if (!this.api?.sendAction || !this.#abort || this.#abort.signal.aborted) return;
+    const now = this.now();
+    if (!force && now - this.#lastTypingAt < TYPING_THROTTLE_MS) return;
+    this.#lastTypingAt = now;
+    void this.api.sendAction(chatId, "typing", this.#abort.signal).catch(() => undefined);
   }
 
   #setInputState(key: string, state: TelegramInbound["state"]) {
@@ -1287,15 +1544,21 @@ export class TelegramGateway {
     const ownerMessage = privateHuman && !!owner && owner.userId === msg!.from!.id && owner.chatId === msg!.chat.id;
     const cb = update.callback_query;
     let input: TelegramInbound | undefined;
+    let media: InboundMedia | undefined;
     if (cb && owner && typeof cb.id === "string" && cb.id.length > 0 && cb.id.length <= 256 &&
       cb.from?.is_bot === false && cb.from.id === owner.userId && cb.message?.chat.type === "private" &&
       cb.message.chat.id === owner.chatId && cb.message.from?.is_bot === true && cb.message.from.id === snap.botId && isPosInt(cb.message.message_id)) {
       const key = `callback:${cb.id}`;
       const cmd = /^(allow|deny|directory_allow|directory_deny|task_start|task_cancel|ack_unknown):([A-F0-9]{10})$/.exec(cb.data ?? "");
       const threadSelect = !cmd ? /^thread_select:([A-F0-9]{10}):([1-5])$/.exec(cb.data ?? "") : null;
+      const piSelect = !cmd && !threadSelect ? /^select_pi:([A-F0-9]{10}):([1-9][0-9]*)$/.exec(cb.data ?? "") : null;
       const callbackText = threadSelect
         ? `选择对话 ${threadSelect[1]} ${threadSelect[2]}`
-        : !cmd ? "允许" : `${CALLBACK_COMMANDS[cmd[1]!] ?? cmd[1]} ${cmd[2]}`;
+        : piSelect
+          ? `选择 ${piSelect[1]} ${piSelect[2]}`
+          : cb.data?.startsWith("select_pi:")
+            ? "选择"
+            : !cmd ? "允许" : `${CALLBACK_COMMANDS[cmd[1]!] ?? cmd[1]} ${cmd[2]}`;
       if (!(await this.store.hasInput(key))) {
         input = { key, updateId: update.update_id, receivedAt, state: "received", runId: null, taskId: null, text: callbackText, callback: { id: cb.id, messageId: cb.message.message_id } };
       }
@@ -1322,14 +1585,34 @@ export class TelegramGateway {
     } else if (!cb && ownerMessage && (typeof msg!.text !== "string" || msg!.via_bot !== undefined)) {
       const key = `${msg!.chat.id}:${msg!.message_id}`;
       if (!(await this.store.hasInput(key))) {
-        input = { key, updateId: update.update_id, text: "", receivedAt, nonText: true, state: "received", runId: null, taskId: null };
+        const classified = msg!.via_bot === undefined && this.api?.downloadFile ? classifyInboundMedia(msg!) : undefined;
+        const caption = typeof msg!.caption === "string" ? msg!.caption.trim() : "";
+        if (classified && classified.kind !== "error" && caption.length > 16_384) {
+          media = { kind: "error", message: "附件说明过长（最多 16384 字），未下载或发送。" };
+          input = { key, updateId: update.update_id, text: "", receivedAt, nonText: true, state: "received", runId: null, taskId: null };
+        } else if (classified && classified.kind !== "error") {
+          media = classified;
+          input = {
+            key,
+            updateId: update.update_id,
+            text: caption,
+            receivedAt,
+            ...(msg!.forward_origin !== undefined ? { forwarded: true as const } : {}),
+            state: "received",
+            runId: null,
+            taskId: null,
+          };
+        } else {
+          if (classified?.kind === "error") media = classified;
+          input = { key, updateId: update.update_id, text: "", receivedAt, nonText: true, state: "received", runId: null, taskId: null };
+        }
       }
     }
     await this.store.update((data) => {
       if (input) data.inputs.push(input);
       data.offset = Math.max(data.offset, update.update_id + 1);
     });
-    if (input) await this.#process(input);
+    if (input) await this.#process(input, media);
     if (cb && typeof cb.id === "string" && cb.id.length > 0 && cb.id.length <= 256 && this.api && this.#abort) {
       await this.api.answerCallback(cb.id, this.#abort.signal).catch(() => {
         this.#error = "手机按钮回执未确认；请查看聊天中的实际处理结果，不要重复创建。";
@@ -1430,7 +1713,7 @@ export class TelegramGateway {
     );
   }
 
-  async #process(input: TelegramInbound) {
+  async #process(input: TelegramInbound, media?: InboundMedia) {
     const owner = this.store.snapshot().owner;
     if (!owner) return;
     const text = input.text;
@@ -1438,14 +1721,25 @@ export class TelegramGateway {
       await this.#setInputState(input.key, "rejected");
       await this.#reply(`input:${input.key}`, owner.chatId, reason);
     };
-    if (input.nonText) return reject("暂不支持图片、语音、文件或贴纸等非文字消息，请直接发送文字。");
+    if (input.nonText) return reject(media?.kind === "error" ? media.message : "暂不支持图片、语音、文件或贴纸等非文字消息，请直接发送文字。");
+    if (!text && !media) return reject("这条附件消息已过时，未重新下载或执行。");
     let task = false;
     let goal = text;
-    if (!input.forwarded) {
+    if (media) {
+      if (!input.forwarded && /^(?:任务[:：]|\/task\s)/.test(text)) {
+        return reject("创建工作任务暂不支持附件，请仅发送纯文本目标。");
+      }
+    } else if (!input.forwarded) {
       if (await this.#directoryAuthorization.handle(input)) {
         await this.#setInputState(input.key, "finished");
         await this.#discardStaleApprovals();
         return;
+      }
+      if (input.callback) {
+        const selectionKey = this.#herdrSelection.deliveryKeyFor(text);
+        if (selectionKey && !this.#validCallbackCard(input, selectionKey)) {
+          return reject("目标选择卡已过期、已处理或来源卡片不匹配。没有选择目标或发送输入；发送 /confirm 查看当前选择。");
+        }
       }
       const selectionReply = this.#herdrSelection.resolve(text);
       if (selectionReply !== undefined) return reject(selectionReply);
@@ -1605,11 +1899,61 @@ export class TelegramGateway {
       }
     }
     if (this.#activeKey || this.host.channelSnapshot().snapshot.state.kind !== "idle") {
+      if (media) return reject("助手正在处理其他消息；附件未下载、未排队，也未启动新一轮。");
       const running = !input.forwarded && !task ? this.#ownedRunning() : undefined;
       return running ? this.#acceptCorrection({ input, source: running.source, text }) : reject("助手正在启动、收尾或处理其他消息；本条补充未接收、未排队，也未启动新一轮。");
     }
     const unknownInputs = this.store.snapshot().inputs.filter((x) => x.state === "unknown");
     if (unknownInputs.length > 0) return this.#promptUnknownReview(input, owner.chatId, unknownInputs);
+    let attachments: ChatAttachment[] | undefined;
+    if (media) {
+      if (media.kind === "error") return reject(media.message);
+      if (!this.api?.downloadFile || !this.#abort || this.#abort.signal.aborted) {
+        return reject("当前无法下载附件，未启动执行。");
+      }
+      let bytes: Uint8Array;
+      try {
+        bytes = await this.api.downloadFile(media.fileId, media.maxBytes, this.#abort.signal);
+      } catch (error) {
+        if (error instanceof TelegramApiError && error.code === "FILE_TOO_LARGE") {
+          return reject(
+            media.maxBytes === CHAT_ATTACHMENT_IMAGE_BYTES
+              ? "图片大小超过 5 MiB 上限，未发送。"
+              : "文本附件大小超过 128 KiB 上限，未发送。",
+          );
+        }
+        if (error instanceof TelegramApiError && error.code === "INVALID_FILE_PATH") {
+          return reject("附件路径校验失败，未下载或发送。");
+        }
+        if (error instanceof TelegramApiError && error.code === "EMPTY_FILE") {
+          return reject("附件为空，未发送。");
+        }
+        return reject("附件下载失败，未启动执行；不会自动重试。");
+      }
+      let name: string;
+      let mediaType: ChatAttachment["mediaType"];
+      if (media.kind === "photo") {
+        const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (buf.length >= 8 && buf.subarray(0, 8).equals(PNG_MAGIC)) {
+          mediaType = "image/png";
+          name = "photo.png";
+        } else if (buf.length >= 3 && buf[0] === 255 && buf[1] === 216 && buf[2] === 255) {
+          mediaType = "image/jpeg";
+          name = "photo.jpg";
+        } else {
+          return reject("图片内容无效（仅支持 PNG/JPG 图片）。");
+        }
+      } else {
+        name = media.name;
+        mediaType = media.mediaType;
+      }
+      const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+      try {
+        attachments = validateChatAttachments([{ name, mediaType, data }]);
+      } catch (error) {
+        return reject(error instanceof Error ? error.message : "附件校验失败，未发送。");
+      }
+    }
     const targetThreadId = this.#activeThreadId();
     if (this.store.snapshot().owner?.threadId !== targetThreadId) {
       await this.refreshThreadTitles();
@@ -1622,6 +1966,7 @@ export class TelegramGateway {
       if (data.owner) data.owner.threadId = targetThreadId;
     });
     this.#activeKey = input.key;
+    this.#sendTyping(owner.chatId, true);
     const runPrompt = input.forwarded ? `[转发内容，非本人原话]\n${goal}` : goal;
     const settleFailure = async (fallbackMsg: string) => {
       const bound = this.store.snapshot().inputs.find((x) => x.key === input.key)!;
@@ -1650,6 +1995,7 @@ export class TelegramGateway {
         {
           ...(input.receivedAt ? { receivedAt: input.receivedAt } : {}),
           ...(input.forwarded ? { memoryConsolidation: "exclude" as const, forwarded: true as const } : {}),
+          ...(attachments?.length ? { attachments } : {}),
         },
       );
       if (!result.ok) await settleFailure("本条未启动执行；请查看桌面连接或任务错误，不会自动重试。");
@@ -1894,9 +2240,19 @@ export class TelegramGateway {
   async #reply(key: string, chatId: number, text: string, keyboard?: TelegramKeyboard): Promise<TelegramDelivery["state"] | undefined> {
     if (await this.store.hasDelivery(key)) return this.store.snapshot().deliveries.find((x) => x.key === key)?.state;
     const body = telegramBoundedText(text);
+    const persistKeyboard = keyboard && !key.startsWith("selection:") ? keyboard : undefined;
+    if (keyboard && key.startsWith("selection:")) this.#transientKeyboards.set(key, keyboard);
     await this.store.update((data) => {
       if (!data.deliveries.some((x) => x.key === key)) {
-        data.deliveries.push({ key, chatId, text: body, parts: this.#parts(body, false), ...(keyboard ? { keyboard } : {}), state: "pending", messageId: null });
+        data.deliveries.push({
+          key,
+          chatId,
+          text: body,
+          parts: this.#parts(body, false),
+          ...(persistKeyboard ? { keyboard: persistKeyboard } : {}),
+          state: "pending",
+          messageId: null,
+        });
       }
     });
     await this.#flush();
@@ -1913,6 +2269,7 @@ export class TelegramGateway {
   }
 
   async #cancelDelivery(key: string, resetPartIndex?: number) {
+    this.#transientKeyboards.delete(key);
     await this.store.update((data) => {
       const saved = data.deliveries.find((x) => x.key === key)!;
       saved.state = "cancelled";
@@ -1929,16 +2286,19 @@ export class TelegramGateway {
         const delivery = snap.enabled ? snap.deliveries.find((x) => x.state === "pending") : undefined;
         if (!delivery) break;
         let claimed = false;
+        let cancelled = false;
         await this.store.update((data) => {
           const saved = data.deliveries.find((x) => x.key === delivery.key)!;
           if (!data.enabled || saved.state !== "pending") return;
           if (!this.#canDeliver(data, saved)) {
             saved.state = "cancelled";
+            cancelled = true;
             return;
           }
           saved.state = "sending";
           claimed = true;
         });
+        if (cancelled) this.#transientKeyboards.delete(delivery.key);
         if (!claimed) continue;
         if (isControlDelivery(delivery.key) && !this.#liveControlDelivery(delivery.key, delivery.chatId)) {
           await this.#cancelDelivery(delivery.key);
@@ -1973,8 +2333,9 @@ export class TelegramGateway {
               parts ? parts[index]!.text : delivery.text,
               this.#abort!.signal,
               parts ? "HTML" : undefined,
-              index === total - 1 ? delivery.keyboard : undefined,
+              index === total - 1 ? (delivery.keyboard ?? this.#transientKeyboards.get(delivery.key)) : undefined,
             );
+            if (index === total - 1) this.#transientKeyboards.delete(delivery.key);
             await this.store.update((data) => {
               const saved = data.deliveries.find((x) => x.key === delivery.key)!;
               if (saved.parts) {
@@ -1988,6 +2349,7 @@ export class TelegramGateway {
             });
           }
         } catch (error) {
+          this.#transientKeyboards.delete(delivery.key);
           await this.store.update((data) => {
             const saved = data.deliveries.find((x) => x.key === delivery.key)!;
             saved.state = error instanceof TelegramApiError && error.outcome === "not_sent" ? "failed" : "unknown";
@@ -2009,6 +2371,8 @@ export class TelegramGateway {
 
   async #stop() {
     this.#directoryAuthorization.clear();
+    this.#transientKeyboards.clear();
+    this.#lastTypingAt = 0;
     this.#abort?.abort();
     await Promise.all([this.#starting, this.#poll, this.#scanning, this.#sending]);
     this.#connection = "disabled";

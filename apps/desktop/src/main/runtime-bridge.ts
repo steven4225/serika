@@ -3,7 +3,7 @@ import { Writable } from "node:stream";
 import {
   BUILTIN_MODULE_IDS, ExecutionRecordStore, validateChatAttachments,
   type AssistantController, type AssistantEvent, type AssistantRunOptions,
-  type AutomationDiagnostics, type AutomationScheduleAction, type DreamingChangeInput,
+  type AutomationDiagnostics, type AutomationScheduleAction, type ChatAttachment, type DreamingChangeInput,
   type ExecutionRunRecord, type HomeSnapshot, type MemoryAction, type MemoryEditInput,
   type MemoryLibraryAction, type MemoryListInput, type MemoryResult, type ModuleNotification,
   type RecipeChange, type RssAction, type RuntimeApp, type ScheduleSkillInput,
@@ -239,15 +239,20 @@ export class RuntimeBridge {
   telegramAutonomyEnabled() { return this.#app.telegramAutonomyEnabled?.() === true; }
   telegramAutonomyThreadBound() { return this.#app.moduleConfig?.telegramAutonomy?.threadId !== undefined; }
 
-  async runFromChannel(text: string, options?: { receivedAt?: string; memoryConsolidation?: "exclude" }): Promise<RunResponse> {
+  async runFromChannel(
+    text: string,
+    options?: { receivedAt?: string; memoryConsolidation?: "exclude"; attachments?: readonly ChatAttachment[] },
+  ): Promise<RunResponse> {
     const receivedAt = options?.receivedAt;
     if (receivedAt !== undefined && (!/\+08:00$/.test(receivedAt) || !Number.isFinite(Date.parse(receivedAt)))) {
       throw new Error("消息接收时间无效，未启动执行");
     }
+    const attachments = validateChatAttachments(options?.attachments);
     return this.#runWithOptions(text, {
       source: "telegram",
       ...(receivedAt ? { receivedAt } : {}),
       ...(options?.memoryConsolidation === "exclude" ? { memoryConsolidation: "exclude" } : {}),
+      ...(attachments.length ? { attachments } : {}),
     });
   }
 
