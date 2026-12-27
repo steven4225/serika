@@ -917,7 +917,8 @@ button.chip { font-size: 12px; padding: 5px 9px; border-color: var(--line); }
 .personal-theme-dark .personal-layout .tok-property { color: #90bdf0; }
 
 /* Markdown callouts, diff line tokens, and refined GFM typography. */
-.message-content .md-quote { margin: 1em 0; padding: 6px 14px; border-left: 3px solid var(--line-strong); color: var(--muted); background: var(--sunken); border-radius: 0 8px 8px 0; }
+.message-content .md-quote,
+.personal-layout .personal-message .message-content .md-quote { margin: 1em 0; padding: 6px 14px; border-left: 3px solid var(--line-strong); color: var(--muted); background: var(--sunken); border-radius: 0 8px 8px 0; }
 .message-content .md-callout {
   --callout-accent: var(--blue);
   --callout-bg: #365c8a10;
