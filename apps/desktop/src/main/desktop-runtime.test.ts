@@ -354,7 +354,7 @@ describe("RuntimeBridge, IPC forwards, flows, steer, background preemption, and 
         const r = await shellDesk.bridge.getRun(shRun.runId);
         return r.ok && r.run?.tools[0]?.status === "started";
       });
-      const crashSnap = await readFile(join(transcripts, EXECUTION_RECORD_FILE), "utf8");
+      const crashSnap = await readFile(join(transcripts, EXECUTION_RECORD_FILE));
       await shellDesk.bridge.shutdown();
       active = undefined;
       await writeFile(join(transcripts, EXECUTION_RECORD_FILE), crashSnap);
@@ -371,7 +371,7 @@ describe("RuntimeBridge, IPC forwards, flows, steer, background preemption, and 
       assert.equal((await corrupt.bridge.listRuns()).ok, false);
       await corrupt.bridge.shutdown();
       active = undefined;
-      await writeFile(join(transcripts, EXECUTION_RECORD_FILE), JSON.stringify({ version: 1, runs: [] }));
+      await rm(join(transcripts, EXECUTION_RECORD_FILE), { force: true });
 
       let bgCalls = 0;
       let bgAborted = false;

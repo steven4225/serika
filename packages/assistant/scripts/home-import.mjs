@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { manifest } from './cm-step7-migrate.mjs';
 import { readThreadTranscript } from '../../core/dist/index.js';
 import { validateTaskDocument, restoreTaskDocument, validateWorkTaskDocument,
-  validateCheckpointDocument, validateDreamingDocument, validateRssDocument, validateExecutionRunRecord } from '../dist/api.js';
+  validateCheckpointDocument, validateDreamingDocument, validateRssDocument, validateExecutionRunRecord, ExecutionRecordStore } from '../dist/api.js';
 import { RecipeStore } from '../dist/recipe-store.js';
 import { resolveTuiModuleConfig } from '../dist/tui-module-config.js';
 
@@ -54,6 +54,7 @@ async function inspect(root) {
   const files = await manifest(root), counts = { stores: {}, threads: 0, messages: 0, transcriptFiles: 0, executionRuns: 0 };
   const messages = new Map();
   assert.ok(files.some(item => item.path === 'workspace/.runloom/memory.json' && item.type === 'file'), 'Current v6 memory must be a regular file');
+  const sqliteDirs = new Set(files.filter(item => item.type === 'file' && basename(item.path) === 'execution-records.sqlite').map(item => dirname(item.path)));
   for (const item of files.filter(item => item.type === 'file')) {
     const name = basename(item.path);
     if (item.path.startsWith('workspace/.runloom/') && name in validators) {
@@ -69,7 +70,11 @@ async function inspect(root) {
       assert.ok(!messages.has(first.threadId), 'Duplicate Thread transcript requires explicit reconciliation');
       messages.set(first.threadId, transcript.messages); counts.transcriptFiles++; counts.messages += transcript.messages.length;
     }
-    if (name === 'execution-records.json') {
+    if (name === 'execution-records.sqlite') {
+      const runs = await ExecutionRecordStore.readAllRuns(dirname(join(root, item.path)));
+      counts.executionRuns += runs.length;
+    }
+    if (name === 'execution-records.json' && !sqliteDirs.has(dirname(item.path))) {
       const record = await json(join(root, item.path)); assert.equal(record.version, 1);
       record.runs.forEach(validateExecutionRunRecord); counts.executionRuns += record.runs.length;
     }

@@ -6,6 +6,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile, symlink, realpath } from 'node
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { JsonlAgentStore } from '../../core/dist/index.js';
+import { ExecutionRecordStore } from '../dist/api.js';
 import { validateLegacyV6MemoryDocument } from './memory-upgrade.mjs';
 import { manifest } from './cm-step7-migrate.mjs';
 import { convertImportConfig, importHome } from './home-import.mjs';
@@ -140,5 +141,22 @@ test('cutover CLI admits only absent or empty default home under explicit flag; 
       assert.equal(sourceDenied.status, 1);
     }
     assert.deepEqual(await manifest(f.source), f.specification.manifest);
+  } finally { await rm(f.root, { recursive: true, force: true }); }
+});
+
+test('home-import inspects execution-records.sqlite without mutating source directory', async () => {
+  const f = await fixture();
+  try {
+    const sqDir = join(f.source, 'transcripts/no-commit');
+    await rm(join(sqDir, 'execution-records.json'));
+    const store = new ExecutionRecordStore(sqDir);
+    await store.startRun({ runId: 'sq-import-run', threadId: 'no-commit', phase: 'primary', startedAt: stamp });
+    await store.finishRun('sq-import-run', { runId: 'sq-import-run', threadId: 'no-commit', status: 'completed', text: 'ok', steps: 1, usage: {} });
+    await rm(join(sqDir, 'execution-records.sqlite.lock'), { force: true });
+    const entries = await manifest(f.source);
+    const specification = { ...f.specification, manifest: entries, manifestSha256: sha(encoded(entries)) };
+    const preview = await importHome({ ...f, specification });
+    assert.equal(preview.counts.executionRuns, 1);
+    assert.deepEqual(await manifest(f.source), entries);
   } finally { await rm(f.root, { recursive: true, force: true }); }
 });

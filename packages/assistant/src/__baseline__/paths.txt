@@ -7,7 +7,7 @@ workTasks = H/data/work-tasks.json
 recipes = H/data/recipes.json
 rss = H/data/rss.json
 dreaming = H/data/dreaming.json
-EXECUTION_RECORD_FILE = execution-records.json
+EXECUTION_RECORD_FILE = execution-records.sqlite
 DESKTOP_FRONTMOST_FILE = desktop-frontmost.json
 TASK_WORKER_HEALTH_FILE = task-worker-health.json
 

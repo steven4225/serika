@@ -134,6 +134,7 @@ describe("assistant backup export, preview, and offline recovery", () => {
           shell: { exitCode: 0, timedOut: false, cancelled: false },
         })),
       }));
+      await rm(join(f.transcripts, "execution-records.sqlite"), { force: true });
       await writeFile(join(f.transcripts, "execution-records.json"), JSON.stringify({ version: 1, runs: largeRuns }));
       await exportBackup(f);
       await assert.rejects(exportBackup(f), /已存在/);
@@ -204,6 +205,26 @@ describe("assistant backup export, preview, and offline recovery", () => {
       const baseJson = JSON.stringify({ version: 1, runs: [] });
       await writeFile(join(f.transcripts, "execution-records.json"), baseJson + " ".repeat(EXECUTION_RECORD_MAX_BYTES - Buffer.byteLength(baseJson) + 1));
       await assert.rejects(exportBackup({ ...f, destination: join(f.root, "over.backup") }), /超过限额/);
+
+      // SQLite export -> restore -> reopen round-trip (no legacy JSON dual-write) and corrupt SQLite rejection
+      const sqDir = join(f.root, "sq-transcripts");
+      await mkdir(sqDir, { recursive: true });
+      const sqTranscript = join(sqDir, `${digest("daily")}.jsonl`);
+      await writeFile(sqTranscript, validTranscript);
+      const sqRec = createExecutionRecordStore(sqDir);
+      await sqRec.startRun({ runId: "sq-run-1", threadId: "daily", phase: "primary", startedAt: "2026-10-10T00:00:00.000Z" });
+      await sqRec.finishRun("sq-run-1", { runId: "sq-run-1", threadId: "daily", status: "completed", text: "done", steps: 1, usage: {} });
+      const sqDest = join(f.root, "sq.serika-backup");
+      await exportBackup({ ...f, destination: sqDest, threads: [{ threadId: "daily", transcriptDirectory: sqDir }] });
+      const sqRestored = await restoreBackup(sqDest, f.root);
+      const restoredFiles = await readdir(sqRestored.transcriptDirectory);
+      assert.equal(restoredFiles.includes("execution-records.sqlite"), true);
+      assert.equal(restoredFiles.includes("execution-records.json"), false);
+      assert.equal((await createExecutionRecordStore(sqRestored.transcriptDirectory).getRun("daily", "sq-run-1"))?.status, "completed");
+
+      await writeFile(join(sqDir, "execution-records.sqlite"), "not a valid sqlite database header");
+      await assert.rejects(exportBackup({ ...f, destination: join(f.root, "sq-bad.serika-backup"), threads: [{ threadId: "daily", transcriptDirectory: sqDir }] }), /invalid SQLite data/);
+
       await rm(join(f.workspace, "data/memory.json"));
       await symlink(join(f.workspace, ".env"), join(f.workspace, "data/memory.json"));
       await assert.rejects(exportBackup({ ...f, destination: join(f.root, "sym.backup") }));
