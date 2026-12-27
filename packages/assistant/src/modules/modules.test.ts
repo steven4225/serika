@@ -14,7 +14,7 @@ import { CHECKPOINT_LIMITS, createCheckpointStore } from "../checkpoint-store.js
 import { createDemoModel } from "../demo-model.js";
 import { DirectoryAccess } from "../directory-access.js";
 import { ForegroundHerdrTargets } from "../foreground-herdr.js";
-import { MCP_MAX_TOOL_OUTPUT_BYTES } from "../mcp-client.js";
+import { MCP_MAX_TOOL_OUTPUT_BYTES, McpClientError, type McpDiscoveredTool, type McpStdioClient, type McpToolCallResult } from "../mcp-client.js";
 import { createMemoryStore } from "../memory-v7-store.js";
 import { bindMemoryWrite, memoryWriteSchema, MemoryWriteValidationError } from "../memory-write.js";
 import { inspectCliModelConfig, resolveAssistantModel } from "../model-config.js";
@@ -25,7 +25,7 @@ import { todoistPlanSaveInstructions } from "../todoist-plan-save-instructions.j
 import { createCheckpointModule } from "./checkpoint-module.js";
 import { computerConfigSchema, createComputerModule, createDriverCall, type DriverCall } from "./computer-module.js";
 import { assertDockerShellSandboxAvailable, buildDockerRunArguments, executeDockerShellCommand, type DockerShellSandboxConfig } from "./docker-shell-runner.js";
-import { createMcpModule } from "./mcp-module.js";
+import { assembleMcp, createMcpModule } from "./mcp-module.js";
 import { createMemoryModule } from "./memory-module.js";
 import { createPomodoroModule, createPomodoroService, type PomodoroResult } from "./pomodoro-module.js";
 import { createReadFileModule, RUN_AUTHORIZED_FILE_TOOLS } from "./read-file-module.js";
@@ -400,6 +400,180 @@ rl.on("line", (line) => {
     const worker = createTaskWorkerAgent({ modelAlias: "w", model: new MockLanguageModelV3({ doStream: async (o) => { wTools = (o.tools ?? []).map((t) => t.name); return textStream("ok"); } }), store: new JsonlAgentStore({ directory: join(root, "wt") }) });
     try { assert.equal((await (await worker.runtime.run({ agentId: "scheduled-responder", threadId: "w", messages: [{ id: "m", role: "user", parts: [{ type: "text", text: "hi" }] }] })).result).status, "completed"); assert.deepEqual(wTools, []); }
     finally { worker.dispose(); }
+  });
+
+  it("lazy pre-dispatch MCP reconnect serializes concurrent calls, validates tools/schemas, fails closed, and never retries post-dispatch", async () => {
+    const config = { id: "srv", enabled: true, command: "node", args: [], envKeys: [], timeoutMs: 2_000 };
+    const expectedTools: readonly McpDiscoveredTool[] = [
+      { name: "ping", description: "p", inputSchema: { type: "object", properties: { n: { type: "number" } }, required: ["n"] } },
+    ];
+    const okResult = (text: string): McpToolCallResult => ({
+      ok: true, content: [{ type: "text", text }], text, truncated: false, untrusted: true, note: "untrusted",
+    });
+    const makeFakeClient = (opts: {
+      closed?: boolean;
+      tools?: readonly McpDiscoveredTool[];
+      onCall?: (name: string, args: unknown) => Promise<McpToolCallResult>;
+    }) => {
+      let closed = opts.closed ?? false;
+      let disposeCalls = 0;
+      let callCalls = 0;
+      const client: McpStdioClient = {
+        serverId: "srv",
+        isClosed: () => closed,
+        listTools: async () => opts.tools ?? expectedTools,
+        callTool: async (name, args) => {
+          callCalls += 1;
+          return opts.onCall ? opts.onCall(name, args) : okResult("pong");
+        },
+        dispose: () => {
+          closed = true;
+          disposeCalls += 1;
+        },
+      };
+      return { client, disposeCalls: () => disposeCalls, callCalls: () => callCalls, close: () => { closed = true; } };
+    };
+
+    // 1. Concurrent calls on closed client serialize to a single reconnect and dispose old closed client
+    const oldClosed = makeFakeClient({ closed: true });
+    const replacement = makeFakeClient({ closed: false });
+    let reconnectCalls = 0;
+    const serializedHost = createModuleHost([createMcpModule([{
+      config,
+      client: oldClosed.client,
+      tools: expectedTools,
+      reconnect: async () => {
+        reconnectCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return replacement.client;
+      },
+    }])], { notify() {} });
+    try {
+      const pingTool = serializedHost.tools[0]!;
+      assert.equal(pingTool.metadata.risk, "external_side_effect");
+      assert.equal(pingTool.metadata.idempotent, false);
+      assert.equal(serializedHost.toolPermissions.get(pingTool.metadata.name)?.defaults?.remember, "never");
+      const [r1, r2] = await Promise.all([
+        execTool(pingTool.tool, { n: 1 }),
+        execTool(pingTool.tool, { n: 2 }),
+      ]);
+      assert.equal(reconnectCalls, 1);
+      assert.equal(oldClosed.disposeCalls(), 1);
+      assert.equal(replacement.callCalls(), 2);
+      assert.equal((r1 as McpToolCallResult).ok, true);
+      assert.equal((r2 as McpToolCallResult).ok, true);
+    } finally {
+      serializedHost.dispose();
+    }
+    assert.equal(replacement.disposeCalls(), 1);
+
+    // 2. Reconnect failure returns MCP_SERVER_UNAVAILABLE with dispatched: false
+    const failOld = makeFakeClient({ closed: true });
+    let failAttempts = 0;
+    const failHost = createModuleHost([createMcpModule([{
+      config,
+      client: failOld.client,
+      tools: expectedTools,
+      reconnect: async () => {
+        failAttempts += 1;
+        throw new Error("spawn EACCES");
+      },
+    }])], { notify() {} });
+    try {
+      const res = await execTool(failHost.tools[0]!.tool, { n: 1 }) as { ok: false; dispatched: false; error: { code: string } };
+      assert.equal(failAttempts, 1);
+      assert.equal(res.ok, false);
+      assert.equal(res.dispatched, false);
+      assert.equal(res.error.code, "MCP_SERVER_UNAVAILABLE");
+      assert.equal(failOld.callCalls(), 0);
+    } finally { failHost.dispose(); }
+
+    // 3. Missing tool or schema drift on reconnected server fails closed and disposes candidate
+    for (const badTools of [
+      [],
+      [{ name: "ping", description: "p", inputSchema: { type: "object", properties: { n: { type: "string" } }, required: ["n"] } }],
+    ] as const) {
+      const driftOld = makeFakeClient({ closed: true });
+      const driftCandidate = makeFakeClient({ closed: false, tools: badTools });
+      const driftHost = createModuleHost([createMcpModule([{
+        config,
+        client: driftOld.client,
+        tools: expectedTools,
+        reconnect: async () => driftCandidate.client,
+      }])], { notify() {} });
+      try {
+        const res = await execTool(driftHost.tools[0]!.tool, { n: 1 }) as { ok: false; dispatched: false; error: { code: string } };
+        assert.equal(res.ok, false);
+        assert.equal(res.dispatched, false);
+        assert.equal(res.error.code, "MCP_SERVER_UNAVAILABLE");
+        assert.equal(driftCandidate.disposeCalls(), 1);
+        assert.equal(driftCandidate.callCalls(), 0);
+      } finally { driftHost.dispose(); }
+    }
+
+    // 4. Disposed module does NOT reconnect
+    const dispOld = makeFakeClient({ closed: true });
+    let dispReconnects = 0;
+    const dispHost = createModuleHost([createMcpModule([{
+      config,
+      client: dispOld.client,
+      tools: expectedTools,
+      reconnect: async () => { dispReconnects += 1; return makeFakeClient({ closed: false }).client; },
+    }])], { notify() {} });
+    dispHost.dispose();
+    const afterDispose = await execTool(dispHost.tools[0]!.tool, { n: 1 }) as { ok: false; dispatched: false; error: { code: string } };
+    assert.equal(dispReconnects, 0);
+    assert.equal(afterDispose.ok, false);
+    assert.equal(afterDispose.dispatched, false);
+    assert.equal(afterDispose.error.code, "MCP_SERVER_UNAVAILABLE");
+
+    // 5. Post-dispatch failure NEVER reconnects or retries (even if connection closes during call)
+    let postReconnects = 0;
+    const postClient = makeFakeClient({
+      closed: false,
+      onCall: async () => {
+        postClient.close();
+        throw new McpClientError("TOOL_OUTCOME_UNKNOWN", "socket reset mid-call", true);
+      },
+    });
+    const postHost = createModuleHost([createMcpModule([{
+      config,
+      client: postClient.client,
+      tools: expectedTools,
+      reconnect: async () => { postReconnects += 1; return makeFakeClient({ closed: false }).client; },
+    }])], { notify() {} });
+    try {
+      await assert.rejects(
+        () => execTool(postHost.tools[0]!.tool, { n: 1 }),
+        (err: unknown) => err instanceof McpClientError && err.code === "TOOL_OUTCOME_UNKNOWN" && err.dispatched === true,
+      );
+      assert.equal(postClient.callCalls(), 1);
+      assert.equal(postReconnects, 0);
+    } finally { postHost.dispose(); }
+
+    // 6. assembleMcp wires lazy reconnect and cleans up replaced client on dispose
+    const first = makeFakeClient({ closed: false });
+    const second = makeFakeClient({ closed: false });
+    let connects = 0;
+    const assembled = await assembleMcp({
+      servers: [config],
+      env: {},
+      connect: async () => (++connects === 1 ? first.client : second.client),
+    });
+    const aHost = createModuleHost([assembled.module!], { notify() {} });
+    try {
+      first.close();
+      const res = await execTool(aHost.tools[0]!.tool, { n: 7 }) as McpToolCallResult;
+      assert.equal(connects, 2);
+      assert.equal(res.ok, true);
+      assert.equal(second.callCalls(), 1);
+      assert.equal(first.disposeCalls(), 1);
+    } finally {
+      aHost.dispose();
+      assembled.dispose();
+    }
+    assert.equal(second.client.isClosed(), true);
+    assert.equal(first.client.isClosed(), true);
   });
 });
 
