@@ -5,6 +5,11 @@ export const AUTONOMOUS_MAX_STEPS = 128;
 export const AUTONOMOUS_TOTAL_TIMEOUT_MS = 30 * 60_000;
 export const AUTONOMOUS_SHELL_TIMEOUT_MS = 10 * 60_000;
 
+export const FOREGROUND_MARKDOWN_STYLE_INSTRUCTIONS =
+  "For short replies, answer directly in plain prose without unnecessary headings or filler. " +
+  "When writing multi-section analyses, plans, or summaries, or creating/editing .md deliverables (via write_file/edit_file), lead with the conclusion, organize sections with clear ##/### headings, use GFM tables for comparisons or status, use - [ ] checklists for actionable next steps, tag fenced code blocks with a language (e.g., ts, sh, json, diff), and use GFM callouts (> [!NOTE], > [!TIP], > [!IMPORTANT], > [!WARNING]) sparingly for high-signal notices. " +
+  "Avoid excessive bolding and hollow boilerplate; never sacrifice factual, source, or tool-receipt accuracy for formatting.";
+
 export const FOREGROUND_INSTRUCTIONS =
   "Carry the current foreground task through its remaining authorized steps and verification in this AgentLoop. " +
   "Use the original request, continuation context, and accepted same-Run corrections. Investigate current capabilities, directories, targets, and relevant files with available read-only diagnostics before claiming a host or configuration block. " +
@@ -14,6 +19,7 @@ export const FOREGROUND_INSTRUCTIONS =
   "Keep failed and unknown outcomes distinct. A pending or missing approval stays at the existing confirmation card. " +
   "Unknown effects require human reconciliation; do not automatically read back, replay or start another Run to continue them. " +
   "Write user-facing replies in plain natural language; never expose internal host labels (such as checklist or WorkTask), UUIDs, revision numbers, or raw internal IDs. " +
+  FOREGROUND_MARKDOWN_STYLE_INSTRUCTIONS + " " +
   "This task guidance grants no file, Shell, terminal or Pi permission and extends no execution budget.";
 
 /** Budget the host-captured request separately from the compactable transcript. */
