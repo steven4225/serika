@@ -527,3 +527,457 @@ describe("TelegramGateway runtime integration", () => {
     }
   });
 });
+
+describe("Telegram mobile UX & inbound attachments", () => {
+  const PNG_BYTES = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]);
+  const JPG_BYTES = Uint8Array.from([255, 216, 255, 224, 0, 16, 74, 70, 73, 70]);
+
+  it("maps tool names, formats mcp_* identifiers, and strips terminal [y/n] prompts cleanly", () => {
+    const mcpCard = telegramApprovalText(
+      "mcp_github__search_issues",
+      "Tool: mcp_github__search_issues\nInput: {\"q\":\"bug\"}\nAllow this call? [y/n] ",
+      "ABCDEF1234",
+    );
+    assert.match(mcpCard, /需要你确认 · 调用 MCP 工具（github\/search_issues）/);
+    assert.equal(mcpCard.includes("[y/n]"), false);
+
+    const mcpFallback = telegramApprovalText("mcp_broken", "Tool: mcp_broken\nAllow this call? [y/n]", "ABCDEF1234");
+    assert.match(mcpFallback, /需要你确认 · 调用 MCP 工具\n/);
+    assert.equal(mcpFallback.includes("调用 MCP 工具（"), false);
+
+    const mcpEmptyPart = telegramApprovalText("mcp___tool", "x\nAllow this call? [y/n]", "ABCDEF1234");
+    assert.match(mcpEmptyPart, /需要你确认 · 调用 MCP 工具\n/);
+
+    const recipeCard = telegramApprovalText(
+      "recipe_run",
+      "运行配方：deploy\n不会授权新权限。Allow this call? [y/n] ",
+      "ABCDEF1234",
+    );
+    assert.match(recipeCard, /需要你确认 · 运行命令配方/);
+    assert.match(recipeCard, /不会授权新权限。/);
+    assert.equal(recipeCard.includes("[y/n]"), false);
+
+    const workTaskCard = telegramApprovalText(
+      "work_task_create",
+      "目标：整理说明 [y/n]\n允许保存这条尚未开始的任务？ [y/n]",
+      "ABCDEF1234",
+    );
+    assert.match(workTaskCard, /需要你确认 · 保存工作任务/);
+    assert.match(workTaskCard, /目标：整理说明 \[y\/n\]/);
+    assert.equal(workTaskCard.includes("允许保存这条尚未开始的任务"), false);
+
+    const mappedTools: [string, string][] = [
+      ["list_directory", "查看目录"],
+      ["search_files", "搜索文件"],
+      ["computer_observe", "观察应用窗口"],
+      ["computer_action", "执行应用操作"],
+      ["herdr_pi_discover", "查找 Pi 终端"],
+      ["herdr_pi_read", "读取 Pi 输出"],
+      ["herdr_pi_send", "向 Pi 发送请求"],
+      ["feed_read", "读取订阅源"],
+      ["todoist_list_tasks", "查看 Todoist 任务"],
+      ["todoist_create_task", "创建 Todoist 任务"],
+      ["todoist_complete_task", "完成 Todoist 任务"],
+      ["todoist_update_task", "更新 Todoist 任务"],
+    ];
+    for (const [tool, label] of mappedTools) {
+      assert.match(telegramApprovalText(tool, "预览\n允许这次操作？ [y/n]", "ABCDEF1234"), new RegExp(`需要你确认 · ${label}`));
+    }
+  });
+
+  it("renders inline select_pi buttons (max 8, 1-2 per row) and rejects non-owner, expired, out-of-range, forged, and duplicate clicks", async () => {
+    const candidates = Array.from({ length: 10 }, (_, i) => ({
+      candidateId: `cand-${i + 1}`,
+      title: `Pi-${i + 1}`,
+      status: "idle" as const,
+      target: { authorizedDirectory: "/w", session: `s-${i + 1}`, paneId: `p-${i + 1}`, terminalId: `t-${i + 1}` },
+    }));
+    const selection: PendingHerdrSelection = { selectionId: "sel-1", toolCallId: "c-1", candidates };
+    let time = 1_000;
+    let activeSel: PendingHerdrSelection | null = selection;
+    const chosen: SelectHerdrTargetInput[] = [];
+    const root = await realpath(await mkdtemp(join(tmpdir(), "serika-tg-pi-")));
+    try {
+      const store2 = new TelegramStore(join(root, "telegram2.json"), root);
+      await store2.load();
+      let isRunning = false;
+      const runState = { kind: "running" as const, phase: "primary" as const, runId: "run-pi" };
+      const keyboards2: { messageId: number; markup: { inline_keyboard: { text: string; callback_data: string }[][] } }[] = [];
+      const sent2: string[] = [];
+      let count2 = 0;
+      let emit: ((msg: unknown) => void) | undefined;
+      const fakeHost2 = {
+        channelTelegramAutonomyEnabled: () => false,
+        channelTelegramAutonomyThreadBound: () => false,
+        channelSubscribe: (listener: (msg: unknown) => void) => { emit = listener; return () => {}; },
+        channelSnapshot: () => ({
+          info: { threadId: "th-1", projectDirectory: root, authorizedDirectories: [], configPath: null },
+          snapshot: {
+            state: isRunning ? runState : { kind: "idle" as const },
+            pendingApproval: null,
+            pendingHerdrSelection: isRunning ? activeSel : null,
+          },
+        }),
+        channelListThreads: async () => [],
+        channelSelectThread: async () => {},
+        channelCreateAndSelectThread: async () => "th-1",
+        channelCreateThread: async () => { throw new Error("unused"); },
+        channelRun: async (_threadId: string, _text: string, _task: boolean, bind: (r: { id: string; threadId: string }, t: string | null) => Promise<void>) => {
+          await bind({ id: "run-pi", threadId: "th-1" }, null);
+          isRunning = true;
+          return { ok: true as const };
+        },
+        channelReceipt: async () => null,
+        channelScheduledTask: async () => ({ ok: true as const, value: null }),
+        channelRecurringTask: async () => ({ ok: true as const, value: null }),
+        channelScheduledTasks: async () => ({ ok: true as const, value: { tasks: [], nextCursor: null, truncated: false } }),
+        current: {
+          selectHerdrTarget: (input: SelectHerdrTargetInput) => { chosen.push(input); return { accepted: true }; },
+        },
+        setAuthorizedDirectories: async () => {},
+      };
+      const api2: TelegramApi = {
+        identity: async () => ({ id: 100, username: "serika_test" }),
+        webhook: async () => ({ url: "" }),
+        updates: async (_o, signal) => new Promise((r) => signal.addEventListener("abort", () => r([]), { once: true })),
+        send: async (_chat, text, _signal, _format, markup) => {
+          count2 += 1;
+          sent2.push(text);
+          if (markup) keyboards2.push({ messageId: count2, markup });
+          return count2;
+        },
+        answerCallback: async () => {},
+      };
+      const gw2 = new TelegramGateway(fakeHost2 as unknown as DesktopRuntime, store2, api2, () => time);
+      await store2.update((d) => {
+        d.enabled = true;
+        d.botId = 100;
+        d.owner = { userId: 42, chatId: 42, name: "Owner", threadId: "th-1" };
+      });
+      await gw2.start();
+      await gw2.receive(update(2, "帮我看 Pi"));
+      emit?.({ type: "herdr-selection", selection });
+      await until(() => keyboards2.length > 0);
+      const card = keyboards2[0]!;
+      const flat = card.markup.inline_keyboard.flat();
+      assert.equal(flat.length, 8);
+      assert.equal(card.markup.inline_keyboard.every((row) => row.length >= 1 && row.length <= 2), true);
+      const codeMatch = /^select_pi:([A-F0-9]{10}):1$/.exec(flat[0]!.callback_data);
+      assert.ok(codeMatch);
+      const code = codeMatch![1]!;
+      // Ensure ephemeral selection keyboard was NOT persisted to TelegramStore.
+      assert.equal(store2.snapshot().deliveries.find((d) => d.key.startsWith("selection:"))?.keyboard, undefined);
+
+      // Non-owner click -> ignored, no dispatch.
+      await gw2.receive(callback(3, `select_pi:${code}:1`, card.messageId, 999));
+      assert.equal(chosen.length, 0);
+
+      // Spoofed card messageId -> rejected, no dispatch.
+      await gw2.receive(callback(4, `select_pi:${code}:1`, card.messageId + 55));
+      assert.equal(chosen.length, 0);
+
+      // Forged code -> rejected, no dispatch.
+      await gw2.receive(callback(5, "select_pi:0000000000:1", card.messageId));
+      assert.equal(chosen.length, 0);
+
+      // Out-of-range index -> rejected, no dispatch.
+      await gw2.receive(callback(6, `select_pi:${code}:99`, card.messageId));
+      assert.equal(chosen.length, 0);
+      assert.match(sent2.at(-1)!, /不在当前候选中/);
+
+      // Valid click -> dispatches once!
+      await gw2.receive(callback(7, `select_pi:${code}:2`, card.messageId));
+      assert.deepEqual(chosen, [{ selectionId: "sel-1", candidateId: "cand-2" }]);
+
+      // Duplicate click with new callback id -> rejected, no second dispatch.
+      await gw2.receive(callback(8, `select_pi:${code}:1`, card.messageId));
+      assert.equal(chosen.length, 1);
+
+      // Expired permit -> rejected, no dispatch.
+      await gw2.receive(update(9, "/confirm"));
+      await until(() => keyboards2.length >= 2);
+      const renewedCard = keyboards2[1]!;
+      const renewedCode = /^select_pi:([A-F0-9]{10}):1$/.exec(renewedCard.markup.inline_keyboard[0]![0]!.callback_data)![1]!;
+      time += 6 * 60_000;
+      await gw2.receive(callback(10, `select_pi:${renewedCode}:1`, renewedCard.messageId));
+      assert.equal(chosen.length, 1);
+      assert.match(sent2.at(-1)!, /已过期|已处理/);
+      await gw2.close();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("throttles typing sendAction (>=4500ms) and swallows sendAction errors without failing runs or deliveries", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "serika-tg-typing-")));
+    try {
+      const store = new TelegramStore(join(root, "telegram.json"), root);
+      await store.load();
+      let time = 10_000;
+      const typingTimes: number[] = [];
+      let emit: ((msg: unknown) => void) | undefined;
+      let finishRun: (() => void) | undefined;
+      const sent: string[] = [];
+      const fakeHost = {
+        channelTelegramAutonomyEnabled: () => false,
+        channelTelegramAutonomyThreadBound: () => false,
+        channelSubscribe: (listener: (msg: unknown) => void) => { emit = listener; return () => {}; },
+        channelSnapshot: () => ({
+          info: { threadId: "th-1", projectDirectory: root, authorizedDirectories: [], configPath: null },
+          snapshot: { state: { kind: "idle" as const }, pendingApproval: null, pendingHerdrSelection: null },
+        }),
+        channelListThreads: async () => [],
+        channelSelectThread: async () => {},
+        channelCreateAndSelectThread: async () => "th-1",
+        channelCreateThread: async () => { throw new Error("unused"); },
+        channelRun: async (_t: string, _text: string, _task: boolean, bind: (r: { id: string; threadId: string }, t: string | null) => Promise<void>) => {
+          await bind({ id: "run-t", threadId: "th-1" }, null);
+          await new Promise<void>((resolve) => { finishRun = resolve; });
+          return { ok: true as const };
+        },
+        channelReceipt: async () => ({
+          runId: "run-t", threadId: "th-1", phase: "primary", status: "completed",
+          startedAt: "2026-12-27T00:00:00.000Z", finishedAt: "2026-12-27T00:00:05.000Z",
+          resultTextPreview: "好了", resultTextTruncated: false, errorPreview: null, tools: [],
+        }),
+        channelScheduledTask: async () => ({ ok: true as const, value: null }),
+        channelRecurringTask: async () => ({ ok: true as const, value: null }),
+        channelScheduledTasks: async () => ({ ok: true as const, value: { tasks: [], nextCursor: null, truncated: false } }),
+        current: {},
+        setAuthorizedDirectories: async () => {},
+      };
+      const api: TelegramApi = {
+        identity: async () => ({ id: 100, username: "serika_test" }),
+        webhook: async () => ({ url: "" }),
+        updates: async (_o, signal) => new Promise((r) => signal.addEventListener("abort", () => r([]), { once: true })),
+        send: async (_chat, text) => { sent.push(text); return sent.length; },
+        sendAction: async (_chat, action) => {
+          assert.equal(action, "typing");
+          typingTimes.push(time);
+          throw new Error("typing endpoint down");
+        },
+        answerCallback: async () => {},
+      };
+      const gw = new TelegramGateway(fakeHost as unknown as DesktopRuntime, store, api, () => time);
+      await store.update((d) => {
+        d.enabled = true;
+        d.botId = 100;
+        d.owner = { userId: 42, chatId: 42, name: "Owner", threadId: "th-1" };
+      });
+      await gw.start();
+      const pending = gw.receive(update(2, "跑个长任务"));
+      await until(() => finishRun !== undefined);
+      assert.deepEqual(typingTimes, [10_000]);
+
+      // Within 4500ms -> throttled
+      time = 12_000;
+      emit?.({ type: "shell-progress", phase: "primary", runId: "run-t", progress: {} });
+      emit?.({ type: "event", phase: "primary", event: { type: "tool.call.started", runId: "run-t", data: { toolCallId: "tc1", toolName: "read_file" } } });
+      assert.deepEqual(typingTimes, [10_000]);
+
+      // At +4500ms -> allowed again
+      time = 14_500;
+      emit?.({ type: "event", phase: "primary", event: { type: "tool.call.started", runId: "run-t", data: { toolCallId: "tc2", toolName: "read_file" } } });
+      assert.deepEqual(typingTimes, [10_000, 14_500]);
+
+      // Complete run -> delivery succeeds and gateway.lastError stays null
+      emit?.({ type: "result", phase: "primary", result: { runId: "run-t", text: "执行完毕" } });
+      finishRun!();
+      await pending;
+      await until(() => store.snapshot().deliveries.find((d) => d.key === "result:42:2")?.state === "submitted");
+      assert.equal(gw.status().lastError, null);
+      assert.equal(store.snapshot().inputs.find((i) => i.key === "42:2")?.state, "finished");
+      await gw.close();
+
+      // createTelegramApi sendAction swallows HTTP 500 cleanly and returns undefined
+      const realApi = createTelegramApi("123456:PRIVATE_TEST_TOKEN_ABCDEF", async () => new Response("boom", { status: 500 }));
+      assert.equal(await realApi.sendAction!(42, "typing", new AbortController().signal), undefined);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces downloadFile path traversal, scheme, control-char, and streaming maxBytes limits", async () => {
+    const token = "123456:PRIVATE_TEST_TOKEN_ABCDEF";
+    for (const badId of ["", "bad\nid", "bad\x00id"]) {
+      let called = 0;
+      const api = createTelegramApi(token, async () => {
+        called += 1;
+        return new Response(JSON.stringify({ ok: true, result: { file_path: "photos/a.png" } }), { status: 200 });
+      });
+      await assert.rejects(
+        api.downloadFile!(badId, 1024, new AbortController().signal),
+        (err) => err instanceof TelegramApiError && err.code === "INVALID_FILE_ID" && !err.message.includes(token),
+      );
+      assert.equal(called, 0);
+    }
+    for (const badPath of ["../secret", "photos/../secret", "/etc/passwd", "http://evil/file", "photos/a\n.jpg", "photos/a\x00.jpg", "photos\\win.jpg"]) {
+      let fetchCalled = 0;
+      const api = createTelegramApi(token, async (url) => {
+        if (String(url).endsWith("/getFile")) {
+          return new Response(JSON.stringify({ ok: true, result: { file_path: badPath } }), { status: 200 });
+        }
+        fetchCalled += 1;
+        return new Response(PNG_BYTES, { status: 200 });
+      });
+      await assert.rejects(
+        api.downloadFile!("file-1", 1024, new AbortController().signal),
+        (err) => err instanceof TelegramApiError && err.code === "INVALID_FILE_PATH" && !err.message.includes(token),
+      );
+      assert.equal(fetchCalled, 0);
+    }
+
+    // Streaming overflow without Content-Length header
+    const overflowApi = createTelegramApi(token, async (url) => {
+      if (String(url).endsWith("/getFile")) {
+        return new Response(JSON.stringify({ ok: true, result: { file_path: "photos/big.png" } }), { status: 200 });
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(64));
+          controller.enqueue(new Uint8Array(64));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200 });
+    });
+    await assert.rejects(
+      overflowApi.downloadFile!("big-1", 100, new AbortController().signal),
+      (err) => err instanceof TelegramApiError && err.code === "FILE_TOO_LARGE",
+    );
+
+    // Valid download returns exact bytes
+    const okApi = createTelegramApi(token, async (url) => {
+      if (String(url).endsWith("/getFile")) {
+        return new Response(JSON.stringify({ ok: true, result: { file_path: "documents/notes.md", file_size: 5 } }), { status: 200 });
+      }
+      return new Response(new Uint8Array([35, 32, 104, 105, 10]), { status: 200 });
+    });
+    const downloaded = await okApi.downloadFile!("ok-1", 1024, new AbortController().signal);
+    assert.deepEqual(Array.from(downloaded), [35, 32, 104, 105, 10]);
+  });
+
+  it("forwards valid PNG/JPG/TXT/MD + caption, isolates forwarded media, and rejects bad magic, >5MiB, NUL text, path traversal, and 任务： with media", async () => {
+    const f = await fixture(async (_n, prompt) => response(undefined, `收到：${prompt?.includes("image/png") ? "png" : prompt?.includes("image/jpeg") ? "jpg" : "doc"}`));
+    try {
+      const files = new Map<string, Uint8Array | TelegramApiError>([
+        ["photo-png", PNG_BYTES],
+        ["photo-jpg", JPG_BYTES],
+        ["doc-txt", Buffer.from("hello txt\n", "utf8")],
+        ["doc-md", Buffer.from("# heading\n", "utf8")],
+        ["bad-png", Buffer.from("not a real png", "utf8")],
+        ["bad-jpg", Buffer.from([1, 2, 3, 4])],
+        ["nul-txt", Buffer.from([104, 105, 0, 33])],
+        ["traversal", new TelegramApiError("INVALID_FILE_PATH", "not_sent")],
+        ["too-big-stream", new TelegramApiError("FILE_TOO_LARGE", "not_sent")],
+      ]);
+      const downloadedIds: string[] = [];
+      f.api.downloadFile = async (fileId) => {
+        downloadedIds.push(fileId);
+        const entry = files.get(fileId);
+        if (!entry) throw new TelegramApiError("NOT_FOUND", "not_sent");
+        if (entry instanceof TelegramApiError) throw entry;
+        return entry;
+      };
+      const origChannelRun = f.host.channelRun.bind(f.host);
+      const seenCalls: { text: string; options?: Parameters<DesktopRuntime["channelRun"]>[4] }[] = [];
+      f.host.channelRun = async (threadId, text, task, bind, options) => {
+        seenCalls.push({ text, options });
+        return origChannelRun(threadId, text, task, bind, options);
+      };
+
+      await f.bind();
+      const base = { date: 1, chat: { id: 42, type: "private" as const }, from: { id: 42, is_bot: false, first_name: "Owner" } };
+
+      // 1. Photo picks largest size <= 5 MiB (skips oversized entry) + caption
+      await f.gateway.receive({
+        update_id: 2,
+        message: {
+          ...base, message_id: 2, caption: "看看这张图",
+          photo: [
+            { file_id: "small-thumb", width: 100, height: 100, file_size: 100 },
+            { file_id: "photo-png", width: 800, height: 600, file_size: PNG_BYTES.byteLength },
+            { file_id: "huge-raw", width: 4000, height: 3000, file_size: 6 * 1024 * 1024 },
+          ],
+        },
+      });
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:42:2")?.state === "submitted");
+      assert.equal(downloadedIds.at(-1), "photo-png");
+      assert.equal(seenCalls.at(-1)?.text, "看看这张图");
+      assert.equal(seenCalls.at(-1)?.options?.attachments?.[0]?.mediaType, "image/png");
+      // Ensure base64 bytes are NOT persisted in TelegramStore.
+      assert.equal(JSON.stringify(f.store.snapshot()).includes(Buffer.from(PNG_BYTES).toString("base64")), false);
+
+      // 2. JPG, TXT, MD documents
+      await f.gateway.receive({ update_id: 3, message: { ...base, message_id: 3, document: { file_id: "photo-jpg", file_name: "pic.jpg", mime_type: "image/jpeg", file_size: JPG_BYTES.byteLength } } });
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:42:3")?.state === "submitted");
+      assert.equal(seenCalls.at(-1)?.options?.attachments?.[0]?.mediaType, "image/jpeg");
+
+      await f.gateway.receive({ update_id: 4, message: { ...base, message_id: 4, caption: "总结文本", document: { file_id: "doc-txt", file_name: "note.txt", mime_type: "text/plain" } } });
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:42:4")?.state === "submitted");
+      assert.equal(seenCalls.at(-1)?.options?.attachments?.[0]?.mediaType, "text/plain");
+      assert.equal(seenCalls.at(-1)?.text, "总结文本");
+
+      await f.gateway.receive({ update_id: 5, message: { ...base, message_id: 5, document: { file_id: "doc-md", file_name: "readme.md", mime_type: "text/markdown" } } });
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:42:5")?.state === "submitted");
+      assert.equal(seenCalls.at(-1)?.options?.attachments?.[0]?.mediaType, "text/markdown");
+
+      // 3. Forwarded media keeps forwarded: true and memoryConsolidation: "exclude"
+      await f.gateway.receive({
+        update_id: 6,
+        message: {
+          ...base, message_id: 6, caption: "任务：转发的图", forward_origin: { type: "user" },
+          photo: [{ file_id: "photo-png", width: 200, height: 200, file_size: PNG_BYTES.byteLength }],
+        },
+      });
+      await until(() => f.store.snapshot().deliveries.find((d) => d.key === "result:42:6")?.state === "submitted");
+      assert.equal(seenCalls.at(-1)?.options?.forwarded, true);
+      assert.equal(seenCalls.at(-1)?.options?.memoryConsolidation, "exclude");
+      assert.match(seenCalls.at(-1)?.text ?? "", /\[转发内容，非本人原话\]/);
+
+      // 4. Negative cases: 任务： with image, PDF, >5MiB photo, bad PNG/JPEG magic, NUL txt, path traversal
+      const callsBeforeNeg = seenCalls.length;
+      const downloadsBeforeTask = downloadedIds.length;
+      await f.gateway.receive({ update_id: 7, message: { ...base, message_id: 7, caption: "任务：看图做事", photo: [{ file_id: "photo-png", width: 100, height: 100 }] } });
+      assert.match(f.sent.at(-1)!, /不支持附件/);
+      assert.equal(downloadedIds.length, downloadsBeforeTask);
+
+      await f.gateway.receive({ update_id: 8, message: { ...base, message_id: 8, document: { file_id: "doc-pdf", file_name: "x.pdf", mime_type: "application/pdf" } } });
+      assert.match(f.sent.at(-1)!, /暂不支持该文件格式/);
+
+      await f.gateway.receive({ update_id: 9, message: { ...base, message_id: 9, photo: [{ file_id: "huge", width: 5000, height: 5000, file_size: 5 * 1024 * 1024 + 1 }] } });
+      assert.match(f.sent.at(-1)!, /5 MiB/);
+
+      await f.gateway.receive({ update_id: 10, message: { ...base, message_id: 10, document: { file_id: "bad-png", file_name: "fake.png", mime_type: "image/png" } } });
+      assert.match(f.sent.at(-1)!, /PNG 图片内容无效/);
+
+      await f.gateway.receive({ update_id: 11, message: { ...base, message_id: 11, document: { file_id: "bad-jpg", file_name: "fake.jpg", mime_type: "image/jpeg" } } });
+      assert.match(f.sent.at(-1)!, /JPG 图片内容无效/);
+
+      await f.gateway.receive({ update_id: 12, message: { ...base, message_id: 12, document: { file_id: "nul-txt", file_name: "bad.txt", mime_type: "text/plain" } } });
+      assert.match(f.sent.at(-1)!, /二进制内容/);
+
+      await f.gateway.receive({ update_id: 13, message: { ...base, message_id: 13, document: { file_id: "traversal", file_name: "a.txt", mime_type: "text/plain" } } });
+      assert.match(f.sent.at(-1)!, /路径校验失败/);
+
+      await f.gateway.receive({ update_id: 14, message: { ...base, message_id: 14, photo: [{ file_id: "too-big-stream", width: 100, height: 100 }] } });
+      assert.match(f.sent.at(-1)!, /5 MiB/);
+
+      assert.equal(seenCalls.length, callsBeforeNeg);
+
+      // Direct DesktopRuntime.channelRun guard: task mode rejects attachments even if called past gateway.
+      await assert.rejects(
+        origChannelRun(
+          f.host.info().threadId,
+          "任务目标",
+          true,
+          async () => {},
+          { attachments: [{ name: "a.png", mediaType: "image/png", data: Buffer.from(PNG_BYTES).toString("base64") }] },
+        ),
+        /不支持附件/,
+      );
+    } finally {
+      await f.cleanup();
+    }
+  });
+});

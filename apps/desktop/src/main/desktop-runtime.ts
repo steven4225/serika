@@ -3,8 +3,8 @@ import { join } from "node:path";
 import {
   ExecutionRecordStore, MAX_THREAD_SEARCH_QUERY_CHARS, assertExperimentalDataPaths, assistantDataPaths,
   createAssistantController, createPomodoroService, createRuntimeApp, createTaskStore, inspectModelPresets,
-  resolveAssistantModel, resolveTuiModuleConfig, selectProject,
-  type PomodoroService, type TaskAutomationHost, type TaskListInput,
+  resolveAssistantModel, resolveTuiModuleConfig, selectProject, validateChatAttachments,
+  type ChatAttachment, type PomodoroService, type TaskAutomationHost, type TaskListInput,
 } from "@serika/assistant";
 import type { RunRecord } from "@serika/core";
 import type { LanguageModel } from "ai";
@@ -216,7 +216,7 @@ export class DesktopRuntime {
   async channelRun(
     threadId: string, text: string, task: boolean,
     bind: (record: RunRecord, taskId: string | null) => Promise<void>,
-    options?: { receivedAt?: string; memoryConsolidation?: "exclude"; forwarded?: true },
+    options?: { receivedAt?: string; memoryConsolidation?: "exclude"; forwarded?: true; attachments?: readonly ChatAttachment[] },
   ) {
     let response: Awaited<ReturnType<RuntimeBridge["run"]>> = { ok: false, reason: "starting" };
     await this.#replace(() => selectDesktopThread(this.#scope(), threadId), true, undefined, async () => {
@@ -225,6 +225,7 @@ export class DesktopRuntime {
         this.#sourceBarrier = (record) => bind(record, taskId);
         try {
           if (task) {
+            if (options?.attachments?.length) throw new Error("创建工作任务暂不支持附件，请仅发送纯文本目标");
             const created = await this.#bridge.createWorkTask({
               goal: text,
               acceptance: [{ id: "user-quality", description: "用户确认任务结果符合需求", required: true, method: "human", verification: { kind: "human" } }],
@@ -233,9 +234,11 @@ export class DesktopRuntime {
             taskId = created.value.id;
             response = await this.#bridge.runWorkTaskFromChannel({ id: taskId, expectedRevision: created.value.revision });
           } else {
+            const attachments = validateChatAttachments(options?.attachments);
             const runOptions = {
               ...(options?.receivedAt ? { receivedAt: options.receivedAt } : {}),
               ...(options?.memoryConsolidation ? { memoryConsolidation: options.memoryConsolidation } : {}),
+              ...(attachments.length ? { attachments } : {}),
             };
             response = await this.#bridge.runFromChannel(text, runOptions);
           }
