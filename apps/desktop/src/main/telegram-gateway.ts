@@ -294,8 +294,20 @@ interface MarkdownNode {
   alt?: string | null | undefined;
   ordered?: boolean | null | undefined;
   start?: number | null | undefined;
+  lang?: string | null | undefined;
+  checked?: boolean | null | undefined;
   children?: MarkdownNode[] | undefined;
 }
+
+const CALLOUT_LABELS: Record<string, string> = {
+  NOTE: "说明",
+  TIP: "提示",
+  IMPORTANT: "重要",
+  WARNING: "注意",
+  CAUTION: "警示",
+};
+
+const SAFE_CODE_LANG = /^[a-z0-9_+-]{1,24}$/i;
 
 const escapeHtml = (text: string) =>
   text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -312,22 +324,116 @@ export function telegramBoundedText(
 }
 
 export function telegramParts(text: string, markdown = true): string[] {
-  const spans: Array<{ text: string; open: string; close: string }> = [];
+  interface Span {
+    text: string;
+    open: string;
+    close: string;
+    blockquote?: boolean;
+  }
+  let spans: Span[] = [];
+  const trimTrailingBreaks = (list: Span[]) => {
+    while (list.at(-1)?.text === "\n\n" || list.at(-1)?.text === "\n") {
+      list.pop();
+    }
+  };
   const append = (value: string, open = "", close = "") => {
     if (value) spans.push({ text: value, open, close });
   };
+  const collect = (fn: () => void): Span[] => {
+    const outer = spans;
+    const inner: Span[] = [];
+    spans = inner;
+    try {
+      fn();
+    } finally {
+      spans = outer;
+    }
+    trimTrailingBreaks(inner);
+    return inner;
+  };
   const plain = (node: MarkdownNode): string => node.value ?? node.alt ?? (node.children ?? []).map(plain).join("");
-  const visit = (node: MarkdownNode, open = "", close = "") => {
+  const visit = (node: MarkdownNode, open = "", close = "", inBlockquote = false) => {
     const children = (nextOpen = open, nextClose = close) => {
       for (const child of node.children ?? []) {
-        visit(child, nextOpen, nextClose);
+        visit(child, nextOpen, nextClose, inBlockquote);
       }
     };
     if (node.type === "root") return children();
     if (node.type === "text" || node.type === "html") return append(node.value ?? "", open, close);
     if (node.type === "inlineCode") return append(node.value ?? "", "<code>", "</code>");
     if (node.type === "code") {
-      append(node.value ?? "", "<pre>", "</pre>");
+      if (inBlockquote) {
+        // Telegram Bot API rejects <pre> inside <blockquote>.
+        append(node.value ?? "", "<code>", "</code>");
+      } else {
+        const lang = typeof node.lang === "string" && SAFE_CODE_LANG.test(node.lang)
+          ? node.lang.toLowerCase()
+          : undefined;
+        append(
+          node.value ?? "",
+          lang ? `<pre><code class="language-${lang}">` : "<pre>",
+          lang ? "</code></pre>" : "</pre>",
+        );
+      }
+      return append("\n\n");
+    }
+    if (node.type === "blockquote") {
+      const inner = collect(() => {
+        for (const child of node.children ?? []) {
+          visit(child, "", "", true);
+        }
+      });
+      if (!inner.length) return;
+      if (!inBlockquote) {
+        const first = inner[0]!;
+        if (!first.open && !first.close) {
+          const match = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\r?\n|$)/.exec(first.text);
+          const label = match ? CALLOUT_LABELS[match[1]!] : undefined;
+          if (match && label) {
+            const rest = first.text.slice(match[0].length);
+            if (rest) {
+              inner[0] = { ...first, text: rest };
+            } else {
+              inner.shift();
+              while (inner[0] && !inner[0].open && !inner[0].close && (inner[0].text === "\n" || inner[0].text === "\n\n")) {
+                inner.shift();
+              }
+            }
+            if (inner.length) {
+              inner.unshift({ text: label, open: "<b>", close: "</b>" }, { text: "\n", open: "", close: "" });
+            } else {
+              inner.push({ text: label, open: "<b>", close: "</b>" });
+            }
+          }
+        }
+        for (const span of inner) {
+          spans.push({ ...span, blockquote: true });
+        }
+        return append("\n\n");
+      }
+      // Telegram Bot API rejects nested <blockquote>; flatten nested quotes with a visual prefix.
+      let atLineStart = true;
+      for (const span of inner) {
+        if (span.open === "<code>") {
+          if (atLineStart) append("› ");
+          append(span.text, span.open, span.close);
+          atLineStart = span.text.endsWith("\n");
+          continue;
+        }
+        const lines = span.text.split("\n");
+        for (let i = 0; i < lines.length; i += 1) {
+          const part = lines[i]!;
+          if (part) {
+            if (atLineStart) append("› ");
+            append(part, span.open, span.close);
+            atLineStart = false;
+          }
+          if (i < lines.length - 1) {
+            append("\n");
+            atLineStart = true;
+          }
+        }
+      }
       return append("\n\n");
     }
     if (node.type === "strong" || node.type === "heading") {
@@ -355,8 +461,16 @@ export function telegramParts(text: string, markdown = true): string[] {
     if (node.type === "thematicBreak") return append("——\n\n");
     if (node.type === "list") {
       (node.children ?? []).forEach((item, i) => {
-        append(node.ordered ? `${(node.start ?? 1) + i}. ` : "• ");
-        visit(item);
+        const prefix =
+          typeof item.checked === "boolean"
+            ? item.checked
+              ? "☑ "
+              : "☐ "
+            : node.ordered
+              ? `${(node.start ?? 1) + i}. `
+              : "• ";
+        append(prefix);
+        visit(item, "", "", inBlockquote);
       });
       return;
     }
@@ -374,37 +488,60 @@ export function telegramParts(text: string, markdown = true): string[] {
   };
   if (markdown) visit(parser.parse(text));
   else append(text);
-  while (spans.at(-1)?.text === "\n\n" || spans.at(-1)?.text === "\n") {
-    spans.pop();
-  }
+  trimTrailingBreaks(spans);
   const pieces: string[] = [];
   let current = "";
+  let inQuote = false;
+  const closeQuote = () => {
+    if (!inQuote) return;
+    current += "</blockquote>";
+    inQuote = false;
+  };
   for (const span of spans) {
     if (span.text === "\n\n" && current.length >= 2000) {
-      pieces.push(`${current}\n\n`);
+      if (inQuote) {
+        closeQuote();
+        pieces.push(current);
+      } else {
+        pieces.push(`${current}\n\n`);
+      }
       current = "";
       continue;
     }
+    const wantQuote = Boolean(span.blockquote);
+    if (inQuote && !wantQuote) closeQuote();
     const open = span.open.length + span.close.length < 1600 ? span.open : "";
     const close = open ? span.close : "";
+    const quoteCloseLen = wantQuote ? "</blockquote>".length : 0;
     let buffer = "";
     const flushBuffer = () => {
       if (!buffer) return;
+      if (wantQuote && !inQuote) {
+        current += "<blockquote>";
+        inQuote = true;
+      }
       current += open + buffer + close;
       buffer = "";
     };
     for (const point of span.text) {
       const encoded = escapeHtml(point);
-      if (current.length + open.length + buffer.length + encoded.length + close.length > 3800) {
+      const quoteOpenLen = wantQuote && !inQuote ? "<blockquote>".length : 0;
+      if (current.length + quoteOpenLen + open.length + buffer.length + encoded.length + close.length + quoteCloseLen > 3800) {
         flushBuffer();
-        if (current) pieces.push(current);
+        if (current) {
+          closeQuote();
+          pieces.push(current);
+        }
         current = "";
       }
       buffer += encoded;
     }
     flushBuffer();
   }
-  if (current) pieces.push(current);
+  if (current) {
+    closeQuote();
+    pieces.push(current);
+  }
   if (markdown && pieces.length > 128) return telegramParts(text, false);
   if (!pieces.length) pieces.push("这次没有可显示的回复，请查看桌面执行记录。");
   return pieces.length === 1 ? pieces : pieces.map((piece, i) => `${i + 1}/${pieces.length}\n${piece}`);
