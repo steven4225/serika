@@ -345,4 +345,90 @@ describe("readModelCallLogSummary & ModelCallLog.summarize", () => {
     assert.equal(summary.cacheHitRatio, null);
     assert.equal(summary.byPurpose.chat?.cacheHitRatio, null);
   });
+
+  it("keeps strict transitive sort order when valid ISO timestamps mix with malformed NaN timestamps", async () => {
+    const dir = await makeTempDir();
+    const log = new ModelCallLog(dir, () => NOW);
+    const tools = [{ name: "read" }];
+    const sysA = { role: "system", content: "sys-a" };
+    const sysB = { role: "system", content: "sys-b" };
+    const user1 = { role: "user", content: "u1" };
+
+    // Deliberately interleave a later valid timestamp, malformed timestamp, and earlier valid timestamp.
+    // Valid timestamps must sort chronologically ahead of invalid timestamps (preserving insertion order for invalid ones).
+    await log.start(
+      callRecord({ id: "later", threadId: "t1", purpose: "chat", startedAt: "2026-10-21T02:00:00.000Z" }),
+      segs(tools, [sysA, user1]),
+    );
+    await log.start(
+      callRecord({ id: "bad-1", threadId: "t1", purpose: "chat", startedAt: "not-a-timestamp" }),
+      segs(tools, [sysB]),
+    );
+    await log.start(
+      callRecord({ id: "earlier", threadId: "t1", purpose: "chat", startedAt: "2026-10-21T01:00:00.000Z" }),
+      segs(tools, [sysA]),
+    );
+    await log.start(
+      callRecord({ id: "bad-2", threadId: "t1", purpose: "chat", startedAt: "also-invalid" }),
+      segs(tools, [sysB]),
+    );
+
+    // Expected order: earlier ([tools, sysA]) -> later ([tools, sysA, user1]) -> bad-1 ([tools, sysB]) -> bad-2 ([tools, sysB])
+    // Pair 1: earlier -> later = full match
+    // Pair 2: later -> bad-1 = changed at 1:system
+    // Pair 3: bad-1 -> bad-2 = full match
+    const summary = await log.summarize({ threadId: "t1" });
+    assert.equal(summary.totalCalls, 4);
+    assert.equal(summary.prefixComparisons, 3);
+    assert.equal(summary.fullPrefixMatches, 2);
+    assert.deepEqual(summary.firstChangedSegmentCounts, { "1:system": 1 });
+  });
+
+  it("counts not_dispatched and unknown finished statuses without dropping them or conflating with failed/cancelled", async () => {
+    const dir = await makeTempDir();
+    const log = new ModelCallLog(dir, () => NOW);
+    await log.start(callRecord({ id: "nd-1", threadId: "t1", purpose: "chat", startedAt: "2026-10-21T01:00:00.000Z" }), []);
+    await log.finish({ id: "nd-1", status: "not_dispatched", usage: {}, durationMs: 0 });
+    await log.start(callRecord({ id: "unk-1", threadId: "t1", purpose: "chat", startedAt: "2026-10-21T01:01:00.000Z" }), []);
+    await log.finish({ id: "unk-1", status: "unknown", usage: { inputTokens: 12 }, durationMs: 100 });
+    await log.start(callRecord({ id: "ok-1", threadId: "t1", purpose: "chat", startedAt: "2026-10-21T01:02:00.000Z" }), []);
+    await log.finish({ id: "ok-1", status: "returned", usage: { inputTokens: 20, outputTokens: 5 }, durationMs: 50 });
+
+    const summary = await log.summarize({ threadId: "t1" });
+    assert.equal(summary.totalCalls, 3);
+    assert.equal(summary.completedCalls, 1);
+    assert.equal(summary.failedCalls, 0);
+    assert.equal(summary.cancelledCalls, 0);
+    assert.equal(summary.inFlightCalls, 0);
+    assert.equal(summary.notDispatchedCalls, 1);
+    assert.equal(summary.unknownCalls, 1);
+    assert.equal(summary.inputTokens, 32);
+    assert.equal(summary.outputTokens, 5);
+  });
+
+  it("rejects unrecognized finished status strings as corrupt lines without affecting valid accounting", async () => {
+    const dir = await makeTempDir();
+    await writeFile(
+      join(dir, "model-calls-2026-10-21.jsonl"),
+      [
+        JSON.stringify({
+          version: 1, event: "started", id: "s-1", threadId: "t1", purpose: "chat",
+          provider: "p", modelId: "m", startedAt: "2026-10-21T01:00:00.000Z", segments: [],
+        }),
+        JSON.stringify({
+          version: 1, event: "finished", id: "s-1", status: "bogus_status",
+          usage: { inputTokens: 999 }, durationMs: 1, finishedAt: NOW.toISOString(),
+        }),
+      ].join("\n") + "\n",
+    );
+    const summary = await readModelCallLogSummary(dir, { now: NOW });
+    assert.equal(summary.corruptLines, 1);
+    assert.equal(summary.totalCalls, 1);
+    assert.equal(summary.inFlightCalls, 1);
+    assert.equal(summary.completedCalls, 0);
+    assert.equal(summary.failedCalls, 0);
+    assert.equal(summary.notDispatchedCalls, undefined);
+    assert.equal(summary.unknownCalls, undefined);
+    assert.equal(summary.inputTokens, 0);
+  });
 });

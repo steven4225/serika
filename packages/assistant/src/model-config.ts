@@ -225,10 +225,11 @@ export function inspectCliModelConfig(
 export function resolveAssistantModel(
   createMockModel: () => LanguageModel,
   env: NodeJS.ProcessEnv = process.env,
-  options?: { fetch?: typeof fetch; models?: ModelsConfig; disableThinking?: boolean; useMock?: boolean },
+  options?: { fetch?: typeof fetch; models?: ModelsConfig; disableThinking?: boolean; useMock?: boolean; includeBackground?: boolean },
 ): ResolvedAssistantModel {
+  const includeBackground = options?.includeBackground ?? true;
   const preset = findActiveModelPreset(options?.models);
-  const bgPreset = findBackgroundModelPreset(options?.models);
+  const bgPreset = includeBackground ? findBackgroundModelPreset(options?.models) : undefined;
   if (shouldUseMockModel(env, preset, options?.useMock)) {
     const mock = createMockModel();
     if (typeof mock === "string") throw new Error("Mock model factory must return a LanguageModel object");
@@ -250,6 +251,12 @@ export function resolveAssistantModel(
   const baseURL = env[`${defaults.prefix}_BASE_URL`] ?? defaults.baseURL;
   const fetchOpts = options?.fetch ? { fetch: options.fetch } : undefined;
   const thinking: ModelThinkingMode = options?.disableThinking ? "off" : (preset?.thinking ?? "off");
+  if (!includeBackground) {
+    const model = createConfiguredModel({
+      adapter: "openai-compatible", baseURL, modelId, apiKey, ...buildThinkingConnection(provider, modelId, thinking),
+    }, fetchOpts);
+    return { modelAlias: presetAlias(provider, preset?.id), modelId, model, backgroundModel: model, thinking, activePreset: preset ?? null };
+  }
   const backgroundModel = bgPreset
     ? (() => {
         const bgDefaults = PROVIDER_DEFAULTS[bgPreset.provider];

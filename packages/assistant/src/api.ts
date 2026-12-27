@@ -43,6 +43,7 @@ export {
   MODEL_THINKING_MODES,
   configureCliModel,
   findActiveModelPreset,
+  findBackgroundModelPreset,
   inspectCliModelConfig,
   inspectModelPresets,
   resolveAssistantModel,
