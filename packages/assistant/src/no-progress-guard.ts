@@ -10,6 +10,28 @@ const guardedTools = new Set(["read_file", "list_directory", "search_files", "we
 // Six read observations cover three repetitions of a one/two-call cycle.
 const window = 6;
 
+const nonLoopableErrorPattern = /(?:^|[^a-z0-9])(?:denied|not approved|cancelled|canceled|aborted|AbortError)(?=$|[^a-z0-9])/i;
+
+function isNonLoopableError(errorText: string): boolean {
+  return nonLoopableErrorPattern.test(errorText) || errorText.includes("拒绝") || errorText.includes("已取消");
+}
+
+function canonicalJson(value: unknown): string | undefined {
+  try {
+    return JSON.stringify(value, (_key, item: unknown) => {
+      if (item === undefined || typeof item === "function" || typeof item === "symbol" ||
+        typeof item === "number" && !Number.isFinite(item)) throw new Error("Not a JSON tool observation");
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        return Object.fromEntries(Object.entries(item).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
+      }
+      return item;
+    });
+  } catch {
+    // Unsupported/circular outputs are not a false observation of unchanged state.
+    return undefined;
+  }
+}
+
 function fingerprint(toolName: string, input: unknown, output: unknown, info: NoProgressToolInfo | undefined): string | undefined {
   if (!guardedTools.has(toolName) || info?.risk !== "read" || !info.idempotent) return undefined;
   // web_fetch owns this transport sampling timestamp. Do not strip arbitrary
@@ -20,26 +42,22 @@ function fingerprint(toolName: string, input: unknown, output: unknown, info: No
     const { fetchedAt: _fetchedAt, ...value } = output.value as Record<string, unknown>;
     businessOutput = { ...output, value };
   }
-  try {
-    const canonical = JSON.stringify([toolName, input, businessOutput], (_key, value: unknown) => {
-      if (value === undefined || typeof value === "function" || typeof value === "symbol" ||
-        typeof value === "number" && !Number.isFinite(value)) throw new Error("Not a JSON tool observation");
-      if (value && typeof value === "object" && !Array.isArray(value)) {
-        return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
-      }
-      return value;
-    });
-    return createHash("sha256").update(canonical).digest("hex");
-  } catch {
-    // Unsupported/circular outputs are not a false observation of unchanged state.
-    return undefined;
-  }
+  const canonical = canonicalJson([toolName, input, businessOutput]);
+  return canonical === undefined ? undefined : createHash("sha256").update(canonical).digest("hex");
+}
+
+function errorFingerprint(toolName: string, input: unknown, errorText: unknown, info: NoProgressToolInfo | undefined): string | undefined {
+  if (!guardedTools.has(toolName) || info?.risk !== "read" || !info.idempotent) return undefined;
+  if (typeof errorText !== "string" || isNonLoopableError(errorText)) return undefined;
+  const canonicalInput = canonicalJson(input);
+  if (canonicalInput === undefined) return undefined;
+  return createHash("sha256").update(JSON.stringify(["error", toolName, canonicalInput, errorText])).digest("hex");
 }
 
 /**
  * The newest consecutive guarded read observations of this Run, oldest first.
- * A steer (user message), a denied/invalid/failed/superseded call, polling or a
- * write breaks continuity.
+ * A steer (user message), a denied/cancelled/aborted/superseded call, polling or
+ * a write breaks continuity.
  */
 function trailingObservations(runMessages: UIMessage[], toolInfo: (name: string) => NoProgressToolInfo | undefined): string[] {
   const observations: string[] = [];
@@ -49,7 +67,12 @@ function trailingObservations(runMessages: UIMessage[], toolInfo: (name: string)
     for (let p = message.parts.length - 1; p >= 0; p -= 1) {
       const part = message.parts[p]!;
       if (part.type !== "dynamic-tool") continue;
-      const value = part.state === "output-available" ? fingerprint(part.toolName, part.input, part.output, toolInfo(part.toolName)) : undefined;
+      const info = toolInfo(part.toolName);
+      const value = part.state === "output-available"
+        ? fingerprint(part.toolName, part.input, part.output, info)
+        : part.state === "output-error"
+          ? errorFingerprint(part.toolName, part.input, part.errorText, info)
+          : undefined;
       if (value === undefined) return observations.reverse();
       observations.push(value);
       if (observations.length === window) return observations.reverse();
