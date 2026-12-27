@@ -47,7 +47,7 @@ pnpm desktop:rollback # 确认完全退出且空闲后，切回上一版有效 b
 ```sh
 pnpm --filter @serika/desktop smoke
 SERIKA_TEST_HOME="$(mktemp -d)" pnpm desktop:test
-pnpm test:file apps/desktop/src/main/conversation-draft-store.test.ts
+pnpm test:file apps/desktop/src/main/desktop-runtime.test.ts
 ```
 
 常用恢复机制与排查路径（所有恢复操作均为只读核对或显式确认，不自动重放副作用）：
@@ -56,10 +56,11 @@ pnpm test:file apps/desktop/src/main/conversation-draft-store.test.ts
 - **模块能力切换失败回滚**：模块开关、经验、记忆与预算配置共用配置 `flock` 事务；发现外部修改时拒绝覆盖。保存失败会尝试重建原会话，重建仍失败时进入停止连接状态并禁用发送，修正配置后点「重新连接」恢复（不调用模型、不重放工具）。
 - **加载版本核对**：「模块能力 → 当前版本」展示主进程、页面构建与后端启动产物标识；窗口未重启时重新构建，点「核对磁盘构建」会提示差异，刷新页面不会更新主进程。
 - **数据备份与恢复**：「模块能力 → 数据备份与恢复」可持锁导出对话、记忆、checkpoint、任务与执行回执（不含项目文件、`.env` 与 Telegram 凭据），预览后恢复至独立新目录，并可显式切换/返回恢复工作区。
-- **Targeted 恢复测试**：
+- **定向恢复与备份测试**：
 
 ```sh
-pnpm --filter @serika/desktop exec tsx --test src/main/module-settings.test.ts src/main/desktop-config.test.ts src/main/desktop-runtime.test.ts src/main/conversation-draft-store.test.ts src/main/conversation-draft-session.test.ts src/main/build-identity.test.ts
+pnpm test:file apps/desktop/src/main/desktop-runtime.test.ts
+pnpm test:file apps/desktop/src/main/backup.test.ts
 ```
 
 > [!NOTE]
