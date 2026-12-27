@@ -46,7 +46,8 @@ const migration = (file: string): never => {
   const nodeExecutable = process.versions.electron
     ? z.object({ nodeExecutable: z.string() }).parse(JSON.parse(readFileSync(new URL("./node-runtime.json", import.meta.url), "utf8"))).nodeExecutable : process.execPath;
   const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
-  const command = [nodeExecutable, fileURLToPath(new URL("../scripts/memory-upgrade.mjs", import.meta.url)), "--memory", file, "--project", "/Users/a1-6/Code/agents/serika-v2"].map(quote).join(" ");
+  const repoRoot = fileURLToPath(new URL("../../..", import.meta.url)).replace(/\/$/, "");
+  const command = [nodeExecutable, fileURLToPath(new URL("../scripts/memory-upgrade.mjs", import.meta.url)), "--memory", file, "--project", repoRoot].map(quote).join(" ");
   return fail("MEMORY_MIGRATION_REQUIRED", `Memory 需要显式升级到 v7。先预览：${command} --dry-run；确认后升级：${command} --upgrade`);
 };
 const importSnapshot = (document: V7Document) => createHash("sha256").update(JSON.stringify(document)).digest("hex");
