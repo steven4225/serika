@@ -1,4 +1,4 @@
-import type { AutomationOverview, CapabilityStatus } from "@serika/assistant";
+import type { AutomationOverview, CapabilityStatus, ContextDiagnostics } from "@serika/assistant";
 import { contextBudgetThresholds } from "@serika/assistant/browser";
 import { ChevronRight } from "lucide-react";
 import React, { Fragment, useCallback, useEffect, useReducer, useRef, useState, type ReactNode } from "react";
@@ -236,7 +236,45 @@ export function ModelPresetSetting({ info, busy }: { info: AppInfo; busy: boolea
   </>;
 }
 
-const SHORTCUTS = [["搜索", "⌘K 或 Ctrl+K"], ["发送", "Enter"], ["换行", "Shift + Enter"], ["显示或隐藏窗口", "⌥Space"], ["返回上一级", "Esc"], ["收起侧栏", "未配置快捷键"]] as const;
+export type GlobalShortcutAction = "toggle-sidebar" | "new-chat" | "open-settings";
+
+export interface GlobalShortcutEvent {
+  readonly key: string;
+  readonly metaKey: boolean;
+  readonly ctrlKey: boolean;
+  readonly altKey: boolean;
+  readonly shiftKey: boolean;
+  readonly isComposing?: boolean;
+  readonly repeat?: boolean;
+  readonly defaultPrevented?: boolean;
+  readonly target?: EventTarget | { readonly tagName?: string; readonly isContentEditable?: boolean } | null;
+}
+
+function isEditableShortcutTarget(target: GlobalShortcutEvent["target"]): boolean {
+  if (!target || typeof target !== "object") return false;
+  if ("isContentEditable" in target && target.isContentEditable === true) return true;
+  if ("tagName" in target && typeof target.tagName === "string") {
+    const tag = target.tagName.toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA";
+  }
+  return false;
+}
+
+export function matchGlobalShortcut(event: GlobalShortcutEvent): GlobalShortcutAction | null {
+  if (event.defaultPrevented || event.isComposing || event.repeat) return null;
+  if (event.altKey || event.shiftKey) return null;
+  if (event.metaKey === event.ctrlKey) return null;
+  const key = event.key.toLowerCase();
+  if (event.ctrlKey && !event.metaKey && (key === "b" || key === "n") && isEditableShortcutTarget(event.target)) {
+    return null;
+  }
+  if (key === "b") return "toggle-sidebar";
+  if (key === "n") return "new-chat";
+  if (key === ",") return "open-settings";
+  return null;
+}
+
+const SHORTCUTS = [["搜索", "⌘K 或 Ctrl+K"], ["发送", "Enter"], ["换行", "Shift + Enter"], ["显示或隐藏窗口", "⌥Space"], ["返回上一级", "Esc"], ["收起/展开侧栏", "⌘/Ctrl+B"], ["新建对话（空闲时）", "⌘/Ctrl+N"], ["打开设置", "⌘/Ctrl+,"]] as const;
 
 export function SettingsGeneral({ info = null, appearance, busy, onAppearance }: { info?: AppInfo | null; appearance: "dark" | "light"; busy: boolean; onAppearance: () => void }) {
   return <section className="settings-detail" aria-label="通用">
@@ -545,6 +583,108 @@ export function ProjectSelection({ info, busy }: { info: AppInfo; busy: boolean 
   </section>;
 }
 
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+const finiteNonNegative = (value: unknown): number | null =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+const nonNegativeInt = (value: unknown): number | null => {
+  const n = finiteNonNegative(value);
+  return n !== null ? Math.floor(n) : null;
+};
+
+const SEGMENT_PART_LABELS: Record<string, string> = {
+  tools: "工具定义",
+  system: "系统提示",
+  user: "用户消息",
+  assistant: "助手消息",
+  tool: "工具结果",
+};
+
+function changedSegmentLabel(rawKey: string): string {
+  const matched = /^(\d+):([a-zA-Z0-9_-]+)$/.exec(rawKey);
+  if (matched) {
+    const index = Number(matched[1]);
+    const partKey = matched[2]!.toLowerCase();
+    const partLabel = Object.hasOwn(SEGMENT_PART_LABELS, partKey) ? SEGMENT_PART_LABELS[partKey]! : "其他片段";
+    return Number.isFinite(index) ? `${partLabel}（第 ${index + 1} 段）` : partLabel;
+  }
+  const partKey = rawKey.toLowerCase();
+  return Object.hasOwn(SEGMENT_PART_LABELS, partKey) ? SEGMENT_PART_LABELS[partKey]! : "其他片段";
+}
+
+function formatLatencyMs(ms: number): string {
+  return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`;
+}
+
+function formatLatencyPair(raw: unknown): string {
+  if (!isPlainObject(raw)) return "暂无数据";
+  const p50 = finiteNonNegative(raw.p50);
+  const p95 = finiteNonNegative(raw.p95);
+  if (p50 === null && p95 === null) return "暂无数据";
+  return `P50 ${p50 !== null ? formatLatencyMs(p50) : "—"} / P95 ${p95 !== null ? formatLatencyMs(p95) : "—"}`;
+}
+
+export function ModelCallLogSummarySection({ summary }: { summary: ContextDiagnostics["modelCallLogSummary"] | null | undefined }) {
+  if (!isPlainObject(summary)) {
+    return <section className="context-call-summary" aria-label="近 30 天模型调用统计">
+      <h3>近 30 天模型调用统计</h3>
+      <p className="hint">暂无近 30 天调用记录。</p>
+    </section>;
+  }
+  const rawDays = nonNegativeInt(summary.windowDays);
+  const windowDays = rawDays !== null && rawDays > 0 ? rawDays : 30;
+  const totalCalls = nonNegativeInt(summary.totalCalls);
+  if (totalCalls === null) {
+    return <section className="context-call-summary" aria-label={`近 ${windowDays} 天模型调用统计`}>
+      <h3>近 {windowDays} 天模型调用统计</h3>
+      <p className="hint">调用统计格式异常，暂无法展示。</p>
+    </section>;
+  }
+  const completedCalls = nonNegativeInt(summary.completedCalls);
+  const failedCalls = nonNegativeInt(summary.failedCalls);
+  const cancelledCalls = nonNegativeInt(summary.cancelledCalls);
+  const ratio = finiteNonNegative(summary.cacheHitRatio);
+  const cacheLabel = ratio !== null && ratio <= 1 ? `${(ratio * 100).toFixed(1)}%` : "暂无供应商缓存计数";
+  const comparisons = nonNegativeInt(summary.prefixComparisons);
+  const matches = nonNegativeInt(summary.fullPrefixMatches);
+  const prefixLabel = comparisons !== null && comparisons > 0 && matches !== null
+    ? `${Math.min(matches, comparisons)} / ${comparisons} 次完全一致（${((Math.min(matches, comparisons) / comparisons) * 100).toFixed(1)}%）`
+    : "暂无前缀对比记录";
+  const topSegments = isPlainObject(summary.firstChangedSegmentCounts)
+    ? Object.entries(summary.firstChangedSegmentCounts)
+      .map(([key, count]) => ({ label: changedSegmentLabel(key), count: nonNegativeInt(count) }))
+      .filter((item): item is { label: string; count: number } => item.count !== null && item.count > 0)
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 3)
+    : [];
+  const corruptLines = nonNegativeInt(summary.corruptLines) ?? 0;
+  const corruptFiles = nonNegativeInt(summary.corruptFiles) ?? 0;
+  const corruptParts = [
+    corruptFiles > 0 ? `${corruptFiles} 个异常文件` : null,
+    corruptLines > 0 ? `${corruptLines} 条损坏调用记录` : null,
+  ].filter((part): part is string => part !== null);
+  const breakdownParts = [
+    completedCalls !== null && completedCalls > 0 ? `完成 ${completedCalls}` : null,
+    failedCalls !== null && failedCalls > 0 ? `失败 ${failedCalls}` : null,
+    cancelledCalls !== null && cancelledCalls > 0 ? `取消 ${cancelledCalls}` : null,
+  ].filter((part): part is string => part !== null);
+
+  return <section className="context-call-summary" aria-label={`近 ${windowDays} 天模型调用统计`}>
+    <h3>近 {windowDays} 天模型调用统计</h3>
+    {corruptParts.length > 0 ? <p className="error context-corrupt-warning" role="status">
+      检测到 {corruptParts.join("、")}，统计可能不完整。
+    </p> : null}
+    {totalCalls === 0 ? <p className="hint">近 {windowDays} 天暂无模型调用记录。</p> : <dl className="session-facts context-budget context-call-metrics">
+      <dt>调用次数</dt><dd>{totalCalls.toLocaleString()} 次{breakdownParts.length > 0 ? `（${breakdownParts.join(" · ")}）` : ""}</dd>
+      <dt>缓存命中率</dt><dd>{cacheLabel}</dd>
+      <dt>前缀稳定性</dt><dd>{prefixLabel}</dd>
+      {topSegments.length > 0 ? <><dt>常见变动段</dt><dd>{topSegments.map((item) => `${item.label} ${item.count} 次`).join("、")}</dd></> : null}
+      <dt>首输出延迟</dt><dd>{formatLatencyPair(summary.firstOutputMs)}</dd>
+      <dt>首可见文本</dt><dd>{formatLatencyPair(summary.firstVisibleTextMs)}</dd>
+    </dl>}
+  </section>;
+}
+
 export function ContextPanel({ refreshToken, initialError = null }: { controllerIdle: boolean; refreshToken: number; initialError?: string | null }) {
   const [state, dispatch] = useReducer(contextPanelReducer, initialContextPanel);
   const [commandError] = useState<string | null>(initialError ? contextErrorText({ message: initialError }) : null);
@@ -587,6 +727,7 @@ export function ContextPanel({ refreshToken, initialError = null }: { controller
         <dt>估算方式</dt><dd>{value.estimatorVersion}</dd>
       </dl>
       {!value.enabled ? <p className="hint">完整原文保留；本配置未启用摘要压缩。</p> : null}
+      <ModelCallLogSummarySection summary={value.modelCallLogSummary} />
       <details><summary>压缩记录与本次准备</summary>
         <div className="home-body">
           {latest ? <>

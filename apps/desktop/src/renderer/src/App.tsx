@@ -28,7 +28,8 @@ import {
   PersonalBackToBottom, PersonalConversation, PersonalPromptEditor, PersonalPromptOptions,
   readAttachmentFiles, useChatAttachments,
 } from "./personal/conversation.js";
-import { HerdrSelectionCard, ModelPresetBadge, settingsRouteForInitial, type SettingsRoute } from "./personal/settings.js";
+import { HerdrSelectionCard, matchGlobalShortcut, ModelPresetBadge, settingsRouteForInitial, type GlobalShortcutAction, type SettingsRoute } from "./personal/settings.js";
+export { matchGlobalShortcut } from "./personal/settings.js";
 import { nextComposerText, nextTaskInstruction, type TaskComposerHandoff } from "./personal/tasks-page.js";
 import {
   clampChatFraction, ConversationSwitcher,
@@ -226,12 +227,19 @@ function AssistantPage({
     return () => observer.disconnect();
   }, []);
 
+  const onShortcut = useRef<(action: GlobalShortcutAction) => void>(() => {});
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
       if (event.isComposing) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         setSearchOpen((open) => !open);
+        return;
+      }
+      const shortcut = matchGlobalShortcut(event);
+      if (shortcut) {
+        event.preventDefault();
+        onShortcut.current(shortcut);
         return;
       }
       if (searchOpen || event.key !== "Escape" || event.defaultPrevented) return;
@@ -516,6 +524,12 @@ function AssistantPage({
       setSwitchingThread(false);
     }
   };
+  onShortcut.current = (action) => {
+    if (action === "toggle-sidebar") toggleSidebar();
+    else if (action === "open-settings") openSettings("home", true);
+    else if (!busy && !sending && !switchingThread && info) void newConversation();
+  };
+
   const continueBrief = (target: BriefContinueTarget) => {
     if (!info || sending || switchingThread) return;
     if (target.threadId !== info.threadId && (busy || threadSwitchInFlight.current)) return;

@@ -36,6 +36,7 @@ import {
   toolPresentation,
   workSummary,
 } from "./personal/conversation.js";
+import { matchGlobalShortcut } from "./personal/settings.js";
 
 const approval = (id: string): PendingApproval => ({
   approvalId: id, toolCallId: `call-${id}`, toolName: "write_file", input: { path: "a.txt" }, preview: "写入 a.txt",
@@ -524,5 +525,41 @@ describe("Markdown GFM callouts and diff/patch tokenization", () => {
     assert.equal(elapsedMs < 150, true, `expected <150ms, got ${elapsedMs.toFixed(1)}ms`);
     assert.equal(largeTokens.length, 20_000);
     assert.equal(largeTokens.map((t) => t.text).join(""), largeDiff);
+  });
+});
+
+describe("matchGlobalShortcut", () => {
+  const key = (overrides: Partial<Parameters<typeof matchGlobalShortcut>[0]> = {}) => ({
+    key: "",
+    metaKey: false,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    isComposing: false,
+    repeat: false,
+    defaultPrevented: false,
+    ...overrides,
+  });
+
+  it("matches Cmd/Ctrl + B, N, and comma case-insensitively", () => {
+    assert.equal(matchGlobalShortcut(key({ metaKey: true, key: "b" })), "toggle-sidebar");
+    assert.equal(matchGlobalShortcut(key({ ctrlKey: true, key: "B" })), "toggle-sidebar");
+    assert.equal(matchGlobalShortcut(key({ metaKey: true, key: "n" })), "new-chat");
+    assert.equal(matchGlobalShortcut(key({ ctrlKey: true, key: "N" })), "new-chat");
+    assert.equal(matchGlobalShortcut(key({ metaKey: true, key: "," })), "open-settings");
+    assert.equal(matchGlobalShortcut(key({ ctrlKey: true, key: "," })), "open-settings");
+  });
+
+  it("ignores altKey, shiftKey, isComposing, repeat, defaultPrevented, both modifiers, and unrelated keys", () => {
+    assert.equal(matchGlobalShortcut(key({ metaKey: true, altKey: true, key: "b" })), null);
+    assert.equal(matchGlobalShortcut(key({ ctrlKey: true, shiftKey: true, key: "n" })), null);
+    assert.equal(matchGlobalShortcut(key({ metaKey: true, isComposing: true, key: "," })), null);
+    assert.equal(matchGlobalShortcut(key({ metaKey: true, repeat: true, key: "b" })), null);
+    assert.equal(matchGlobalShortcut(key({ metaKey: true, defaultPrevented: true, key: "n" })), null);
+    assert.equal(matchGlobalShortcut(key({ metaKey: true, ctrlKey: true, key: "b" })), null);
+    assert.equal(matchGlobalShortcut(key({ key: "b" })), null);
+    assert.equal(matchGlobalShortcut(key({ metaKey: true, key: "k" })), null);
+    assert.equal(matchGlobalShortcut(key({ ctrlKey: true, key: "Enter" })), null);
+    assert.equal(matchGlobalShortcut(key({ metaKey: true, key: "" })), null);
   });
 });

@@ -546,6 +546,11 @@ button.chip { font-size: 12px; padding: 5px 9px; border-color: var(--line); }
 .today-brief-list, .today-empty, .today-status { margin-bottom: 14px; }
 .today-brief-list { display: grid; gap: 14px; }
 .today-brief-card h3, .today-status h3 { margin: 2px 0 10px; font-size: 20px; font-weight: 650; letter-spacing: -.03em; line-height: 1.35; }
+.today-card-clickable { cursor: pointer; }
+.personal-layout .today-card-open { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 0; border: 0; border-radius: 10px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.personal-layout .today-card-open:hover { color: var(--accent); }
+.personal-layout .today-card-open:focus-visible { outline: 2px solid var(--text); outline-offset: 4px; }
+.today-card-open svg { flex: none; color: var(--today-muted); }
 .today-eyebrow { margin: 0 0 6px; color: var(--today-muted); font-size: 12px; font-weight: 650; letter-spacing: .04em; }
 .today-lead { margin: 0 0 8px; color: var(--muted); font-size: 13px; }
 .today-quote { margin: 8px 0 0; padding: 12px 14px; border: 0; border-radius: 14px; background: var(--accent-soft); color: var(--text); font-size: 14px; }
@@ -569,9 +574,9 @@ button.chip { font-size: 12px; padding: 5px 9px; border-color: var(--line); }
 .task-topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .task-topbar h1 { font-size: 22px; font-weight: 650; letter-spacing: -.03em; }
 .task-create { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 14px; border: 0; background: var(--surface-raised); color: var(--text); font-size: 13px; font-weight: 600; box-shadow: var(--shadow-selected); }
-.task-segments { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px; border-radius: var(--radius-pill); background: #ffffff73; }
-.task-segments button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 40px; border: 0; background: transparent; color: var(--muted); font-size: 14px; font-weight: 550; }
-.task-segments button[aria-selected="true"] { background: var(--surface-raised); color: var(--text); font-weight: 700; box-shadow: var(--shadow-selected); }
+.task-segments, .memory-segments { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px; border-radius: var(--radius-pill); background: #ffffff73; }
+.task-segments button, .memory-segments button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 40px; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--muted); font-size: 14px; font-weight: 550; }
+.task-segments button[aria-selected="true"], .memory-segments button[aria-selected="true"] { background: var(--surface-raised); color: var(--text); font-weight: 700; box-shadow: var(--shadow-selected); }
 .task-group { display: flex; flex-direction: column; gap: 8px; }
 .task-group h2 { margin-top: 6px; color: var(--muted); font-size: 13px; font-weight: 600; }
 .personal-layout .task-row { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; padding: 16px 18px; border: 0; border-radius: 18px; background: var(--surface); text-align: left; box-shadow: var(--shadow-card); }
@@ -753,6 +758,10 @@ button.chip { font-size: 12px; padding: 5px 9px; border-color: var(--line); }
 .personal-settings .context-status-head h2 { margin: 0; font-size: 16px; font-weight: 600; }
 .personal-settings .context-explanation { max-width: none; font-size: 13px; line-height: 1.65; }
 .personal-settings .context-usage, .personal-settings .context-history-note, .personal-settings .context-budget { margin: 4px 0; }
+.context-call-summary { display: grid; gap: 8px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.context-call-summary h3 { margin: 0; font-size: 14px; font-weight: 600; color: var(--text); }
+.context-call-metrics dd { overflow-wrap: anywhere; }
+.context-corrupt-warning { margin: 0; font-size: 13px; }
 .personal-settings .context-page details { padding: 12px 0 0; border-top: 1px solid var(--line); }
 .personal-settings .serika-command-list { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
 .personal-layout .personal-settings button.memory-row { display: flex; width: 100%; justify-content: flex-start; text-align: left; border-radius: 12px; border: 1px solid var(--line); background: var(--sunken); padding: 10px 12px; }
@@ -901,13 +910,14 @@ button.chip { font-size: 12px; padding: 5px 9px; border-color: var(--line); }
 .personal-theme-dark .personal-layout :is(.personal-message .message-content pre, .personal-message .message-content code, .personal-message .code-block-head, .personal-tool-output, .today-task-counts > div, .today-quote, .today-group li, .today-direction-chip, .conversation-list-open) { background: #ffffff0d; color: var(--text); }
 .personal-theme-dark .personal-search-dialog { background: #2a2838f2; }
 .personal-theme-dark .personal-layout button.page-back, .personal-theme-dark .entry-card-arrow { background: #ffffff14; color: var(--text); }
-.personal-theme-dark .task-segments, .personal-theme-dark .task-examples button, .personal-theme-dark .task-return-chip, .personal-theme-dark .task-template-add, .personal-theme-dark .task-thread-compose { background: #ffffff14; color: var(--text); }
+.personal-theme-dark .task-segments, .personal-theme-dark .memory-segments, .personal-theme-dark .task-examples button, .personal-theme-dark .task-return-chip, .personal-theme-dark .task-template-add, .personal-theme-dark .task-thread-compose { background: #ffffff14; color: var(--text); }
 .personal-theme-dark :is(button.memory-folder-tile, button.memory-document-tile, .memory-document-body, .memory-document-editor) { background: #ffffff0c; border-color: #ffffff12; }
 .personal-theme-dark :is(button.memory-folder-tile, button.memory-document-tile):hover { background: #ffffff16; }
 .personal-theme-dark :is(.settings-group, .settings-shortcuts), .personal-theme-dark .personal-layout .personal-settings :is(.card, .setting-block, .capability-list, .context-page, .memory-setup), .personal-theme-dark .personal-settings .capability-page > .capability-confirm { background: #24233be6; color: var(--text); }
 .personal-theme-dark .settings-row:hover:not(:disabled) { background: #3a3850; }
 .personal-theme-dark .personal-settings select { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23bbb8d1' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2.5 4.5 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E"); }
 .personal-theme-dark .personal-layout .personal-settings .capability-status.mcp-status-failed { color: #f09898; }
+.personal-theme-dark .context-corrupt-warning { color: #f09898; }
 .personal-theme-dark .personal-layout .personal-settings button.capability-switch { background: #ffffff24; border-color: var(--line-strong); }
 .personal-theme-dark .capability-switch.is-on .capability-switch-thumb { background: var(--on-primary); }
 .personal-theme-dark .personal-layout .tok-keyword { color: #e895b0; }
@@ -986,11 +996,11 @@ button.chip { font-size: 12px; padding: 5px 9px; border-color: var(--line); }
 .personal-theme-dark .personal-layout button.btn-danger:hover:not(:disabled) { background: #e07a7a1f; border-color: #e07a7a66; color: #f09898; }
 
 /* Selected tabs and segments preserve their raised surface on :hover instead of falling back to base button:hover. */
-.personal-layout :is(.personal-segments button[aria-current="page"], .task-segments button[aria-selected="true"], .personal-search-filters button[aria-pressed="true"]),
-.personal-layout :is(.personal-segments button[aria-current="page"], .task-segments button[aria-selected="true"], .personal-search-filters button[aria-pressed="true"]):hover {
+.personal-layout :is(.personal-segments button[aria-current="page"], .task-segments button[aria-selected="true"], .memory-segments button[aria-selected="true"], .personal-search-filters button[aria-pressed="true"]),
+.personal-layout :is(.personal-segments button[aria-current="page"], .task-segments button[aria-selected="true"], .memory-segments button[aria-selected="true"], .personal-search-filters button[aria-pressed="true"]):hover {
   background: var(--surface-raised); color: var(--text); font-weight: 700; box-shadow: var(--shadow-selected);
 }
-.personal-layout :is(.personal-segments, .task-segments, .personal-search-filters) button:not([aria-current="page"], [aria-selected="true"], [aria-pressed="true"]):hover:not(:disabled) {
+.personal-layout :is(.personal-segments, .task-segments, .memory-segments, .personal-search-filters) button:not([aria-current="page"], [aria-selected="true"], [aria-pressed="true"]):hover:not(:disabled) {
   background: var(--surface-soft); color: var(--text);
 }
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { AutomationOverview, CapabilityStatus, TaskListV3 } from "@serika/assistant";
-import { createElement } from "react";
+import type { AutomationOverview, CapabilityStatus, ContextDiagnostics, TaskListV3 } from "@serika/assistant";
+import { createElement, isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { AppInfo, ThreadSummary } from "../../../shared/ui-contract.js";
 import { workTaskPhase, type WorkTask, type WorkTaskPhase } from "../../../shared/work-tasks.js";
@@ -13,6 +13,7 @@ import {
   readBriefContinue,
   writeBriefContinue,
 } from "../app/runtime-store.js";
+import { MemoryPanel, selectMemoryTab } from "../formal-memories.js";
 import { EMPTY_HOME_VIEW } from "../home-view.js";
 import {
   PersonalTool,
@@ -25,12 +26,14 @@ import {
 } from "../personal/conversation.js";
 import { presentReminderConfirmation, presentReminderReply } from "../reminder-copy.js";
 import {
+  ModelCallLogSummarySection,
   SETTINGS_CONNECTION_ROWS,
   SETTINGS_OTHER_ROWS,
   SETTINGS_ROUTES,
   SettingsFrame,
   SettingsGeneral,
   SettingsHome,
+  matchGlobalShortcut,
   modulesForSettingsRoute,
   settingsConnectionRows,
   settingsCopy,
@@ -62,6 +65,7 @@ import {
   SEARCH_PARTIAL_FAILURE,
   SearchOverlay,
   SearchResults,
+  TodayBriefCard,
   TodayPanel,
   WorkspaceContextStrip,
   backLabel,
@@ -375,9 +379,10 @@ describe("personal Today brief, settings routes, spotlight search, header contro
       createElement(SettingsGeneral, { info: null, appearance: "light", busy: false, onAppearance: noop }),
     );
     assert.match(generalHtml, /<h2 class="settings-section">快捷键<\/h2>[\s\S]*aria-label="快捷键"/);
-    for (const item of ["⌘K 或 Ctrl+K", "Shift + Enter", "⌥Space", "返回上一级", "未配置快捷键"]) {
+    for (const item of ["⌘K 或 Ctrl+K", "Shift + Enter", "⌥Space", "返回上一级", "收起/展开侧栏", "⌘/Ctrl+B", "新建对话（空闲时）", "⌘/Ctrl+N", "打开设置", "⌘/Ctrl+,"]) {
       assert.equal(generalHtml.includes(item), true);
     }
+    assert.equal(generalHtml.includes("未配置快捷键"), false);
 
     const baseInfo: AppInfo = {
       threadId: "thread_settings_check",
@@ -728,5 +733,249 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     }));
     const unsafeReadSummary = unsafeReadHtml.split("</summary>")[0] ?? "";
     assert.doesNotMatch(unsafeReadSummary, /\/etc\/passwd|personal-tool-path/);
+  });
+
+  it("renders 30-day model call log summary safely across normal, missing-cache, and malformed inputs", () => {
+    const populated: NonNullable<ContextDiagnostics["modelCallLogSummary"]> = {
+      windowDays: 30,
+      corruptFiles: 1,
+      corruptLines: 2,
+      totalCalls: 12,
+      completedCalls: 10,
+      failedCalls: 1,
+      cancelledCalls: 1,
+      inFlightCalls: 0,
+      inputTokens: 10_000,
+      outputTokens: 2_000,
+      cacheReadTokens: 6_250,
+      cacheWriteTokens: 500,
+      cacheHitRatio: 0.625,
+      byPurpose: {},
+      prefixComparisons: 5,
+      fullPrefixMatches: 3,
+      firstChangedSegmentCounts: { "0:tools": 4, "1:system": 2, "2:user": 1, "3:assistant": 1 },
+      firstOutputMs: { count: 10, p50: 420, p95: 1250 },
+      firstVisibleTextMs: { count: 10, p50: 680, p95: 2100 },
+    };
+    const html = renderToStaticMarkup(createElement(ModelCallLogSummarySection, { summary: populated }));
+    assert.match(html, /12 次/);
+    assert.match(html, /完成 10 · 失败 1 · 取消 1/);
+    assert.match(html, /62\.5%/);
+    assert.match(html, /3 \/ 5 次完全一致（60\.0%）/);
+    assert.match(html, /工具定义（第 1 段） 4 次/);
+    assert.match(html, /系统提示（第 2 段） 2 次/);
+    assert.match(html, /用户消息（第 3 段） 1 次/);
+    assert.doesNotMatch(html, /0:tools|1:system|2:user|3:assistant/);
+    assert.match(html, /P50 420 ms \/ P95 1\.25 s/);
+    assert.match(html, /P50 680 ms \/ P95 2\.10 s/);
+    assert.match(html, /检测到 1 个异常文件、2 条损坏调用记录，统计可能不完整。/);
+
+    const noCacheHtml = renderToStaticMarkup(createElement(ModelCallLogSummarySection, {
+      summary: { ...populated, corruptFiles: 0, corruptLines: 0, cacheHitRatio: null },
+    }));
+    assert.match(noCacheHtml, /暂无供应商缓存计数/);
+    assert.doesNotMatch(noCacheHtml, /62\.5%|损坏调用记录|异常文件/);
+
+    // Missing / null / malformed / NaN inputs must never crash or leak NaN
+    for (const bad of [
+      undefined,
+      null,
+      "corrupt",
+      [],
+      { totalCalls: Number.NaN },
+      { totalCalls: Number.POSITIVE_INFINITY },
+      { totalCalls: -3 },
+    ]) {
+      const badHtml = renderToStaticMarkup(createElement(ModelCallLogSummarySection, {
+        summary: bad as ContextDiagnostics["modelCallLogSummary"],
+      }));
+      assert.doesNotMatch(badHtml, /NaN|Infinity|undefined|损坏调用记录/);
+      assert.match(badHtml, /暂无近 30 天调用记录|调用统计格式异常/);
+    }
+
+    const nanFieldsHtml = renderToStaticMarkup(createElement(ModelCallLogSummarySection, {
+      summary: {
+        windowDays: Number.POSITIVE_INFINITY,
+        corruptFiles: -1,
+        corruptLines: Number.POSITIVE_INFINITY,
+        totalCalls: 4,
+        completedCalls: Number.NaN,
+        failedCalls: -2,
+        cancelledCalls: 0,
+        inFlightCalls: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        cacheHitRatio: 1.5,
+        byPurpose: {},
+        prefixComparisons: -1,
+        fullPrefixMatches: Number.NaN,
+        firstChangedSegmentCounts: { "0:tools": Number.NaN, "1:weird_key": -5 },
+        firstOutputMs: { count: 1, p50: Number.POSITIVE_INFINITY, p95: -1 },
+        firstVisibleTextMs: null,
+      } as unknown as ContextDiagnostics["modelCallLogSummary"],
+    }));
+    assert.match(nanFieldsHtml, /4 次/);
+    assert.match(nanFieldsHtml, /暂无供应商缓存计数/);
+    assert.match(nanFieldsHtml, /暂无前缀对比记录/);
+    assert.match(nanFieldsHtml, /暂无数据/);
+    assert.doesNotMatch(nanFieldsHtml, /NaN|Infinity|损坏调用记录|常见变动段/);
+
+    const protoKeysHtml = renderToStaticMarkup(createElement(ModelCallLogSummarySection, {
+      summary: {
+        ...populated,
+        corruptFiles: 0,
+        corruptLines: 0,
+        cacheHitRatio: Number.POSITIVE_INFINITY,
+        firstChangedSegmentCounts: { "0:constructor": 3, toString: 2 },
+      },
+    }));
+    assert.match(protoKeysHtml, /暂无供应商缓存计数/);
+    assert.match(protoKeysHtml, /其他片段（第 1 段） 3 次/);
+    assert.match(protoKeysHtml, /其他片段 2 次/);
+    assert.doesNotMatch(protoKeysHtml, /function|native code|constructor|toString|Infinity/);
+  });
+
+  it("shows the 文档库 / 正式记忆 switcher only when !managementOnly && libraryAvailable and preserves visited tab panels", () => {
+    const baseProps = {
+      memory: { enabled: true, autoConsolidate: true },
+      temporaryThread: false,
+      controllerIdle: true,
+      refreshToken: 0,
+    };
+    const bothHtml = renderToStaticMarkup(createElement(MemoryPanel, { ...baseProps, libraryAvailable: true }));
+    assert.match(bothHtml, /role="tablist"[^>]*aria-label="记忆视图"/);
+    assert.match(bothHtml, /role="tab"[^>]*aria-selected="true"[^>]*aria-controls="[^"]*-library-panel"[^>]*>文档库<\/button>/);
+    assert.match(bothHtml, /role="tab"[^>]*aria-selected="false"[^>]*aria-controls="[^"]*-formal-panel"[^>]*>正式记忆<\/button>/);
+    assert.match(bothHtml, /role="tabpanel"[^>]*aria-labelledby="[^"]*-library-tab"[^>]*><div class="memory-library"/);
+    assert.doesNotMatch(bothHtml, /hidden=""[^>]*><div class="memory-library"/);
+    assert.doesNotMatch(bothHtml, /aria-labelledby="[^"]*-formal-tab"|class="formal-memories"/);
+
+    const initialTabState = { tab: "library" as const, visitedLibrary: true, visitedFormal: false };
+    const openedFormal = selectMemoryTab(initialTabState, "formal");
+    assert.deepEqual(openedFormal, { tab: "formal", visitedLibrary: true, visitedFormal: true });
+    const backToLibrary = selectMemoryTab(openedFormal, "library");
+    assert.deepEqual(backToLibrary, { tab: "library", visitedLibrary: true, visitedFormal: true });
+
+    const mgmtHtml = renderToStaticMarkup(createElement(MemoryPanel, { ...baseProps, libraryAvailable: true, managementOnly: true }));
+    assert.doesNotMatch(mgmtHtml, /role="tablist"|记忆视图|文档库/);
+
+    const unavailableHtml = renderToStaticMarkup(createElement(MemoryPanel, { ...baseProps, libraryAvailable: false }));
+    assert.doesNotMatch(unavailableHtml, /role="tablist"|记忆视图|文档库/);
+    assert.match(unavailableHtml, /需要更新 Serika 后才能使用记忆文件夹/);
+  });
+
+  it("ignores Ctrl+B and Ctrl+N inside editable fields while keeping Cmd shortcuts active", () => {
+    const base = { altKey: false, shiftKey: false, metaKey: false, ctrlKey: false };
+    for (const target of [
+      { tagName: "INPUT" },
+      { tagName: "textarea" },
+      { tagName: "DIV", isContentEditable: true },
+    ]) {
+      assert.equal(matchGlobalShortcut({ ...base, ctrlKey: true, key: "b", target }), null);
+      assert.equal(matchGlobalShortcut({ ...base, ctrlKey: true, key: "N", target }), null);
+      assert.equal(matchGlobalShortcut({ ...base, metaKey: true, key: "b", target }), "toggle-sidebar");
+      assert.equal(matchGlobalShortcut({ ...base, metaKey: true, key: "n", target }), "new-chat");
+      assert.equal(matchGlobalShortcut({ ...base, metaKey: true, key: ",", target }), "open-settings");
+      assert.equal(matchGlobalShortcut({ ...base, ctrlKey: true, key: ",", target }), "open-settings");
+    }
+    const nonEditable = { tagName: "DIV", isContentEditable: false };
+    assert.equal(matchGlobalShortcut({ ...base, ctrlKey: true, key: "b", target: nonEditable }), "toggle-sidebar");
+    assert.equal(matchGlobalShortcut({ ...base, ctrlKey: true, key: "n", target: nonEditable }), "new-chat");
+    assert.equal(matchGlobalShortcut({ ...base, ctrlKey: true, key: "b", target: null }), "toggle-sidebar");
+  });
+
+  it("opens a WorkTask card via onOpenTask without exposing raw UUIDs", () => {
+    const uuid = "9f1c2a90-7b34-41d2-9abc-0d11e22f3344";
+    const info = {
+      threadId: "thread_hidden_today",
+      workTasks: true,
+      workspaceRoot: "/workspace",
+      memory: { enabled: true, autoConsolidate: true },
+      computer: { enabled: false, allowedBundleIds: [] },
+      modules: [],
+    } as unknown as AppInfo;
+    const offFeeds: TodayBriefFeeds = {
+      reminders: [], remindersState: "ready", inbox: [], inboxState: "ready",
+      worker: { ok: true, registered: true, running: true, rssEnabled: false }, workerState: "ready",
+    };
+    const task = mkTask(uuid, "验收报告", 8, "awaiting_acceptance");
+    const brief = buildTodayBrief({ now: new Date("2026-10-08T01:00:00Z"), info, tasks: [task], tasksLoading: false, tasksError: null, feeds: offFeeds });
+    const summaryCard = brief.sections[0]?.cards.find((item) => item.eyebrow === "当前任务");
+    const directedCard = brief.sections[0]?.cards.find((item) => item.eyebrow === "待确认");
+    assert.equal(summaryCard?.taskId, uuid);
+    assert.equal(directedCard?.taskId, uuid);
+    const card = directedCard;
+
+    const selectedTaskIds: string[] = [];
+    let openedDetail = 0;
+    const paneTree = DashboardPane({
+      info, busy: false, sending: false, switchingThread: false, detailsOpen: false, detailTab: "home",
+      settingsRoute: "home", pageStack: [], initialSettings: false, initialSettingsError: null, searchOpen: false,
+      appearance: "light", onAppearance: noop, output: "", showOutput: false, setShowOutput: noop,
+      memoryRefresh: 0, contextRefresh: 0, automationRefresh: 0,
+      records: { status: "idle" }, recordDetail: { status: "idle" }, traceFocusTool: null,
+      homeView: EMPTY_HOME_VIEW, briefFeeds: offFeeds,
+      workTasks: { tasks: [task], task: null, loading: false, error: null, acting: false, select: (id: string) => selectedTaskIds.push(id) } as never,
+      taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, taskResultFocus: null,
+      threadDrafts: new Map(), pageTitle: "", pageDescription: "",
+      inspectorKey: "home", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
+      runtime: { openRecord: async () => {}, closeRecord: noop, reloadOpenRecords: async () => {}, refreshThreads: noop, refreshAutomation: noop } as never,
+      setDetailsOpen: noop, setMobileDashboard: noop, setSearchOpen: noop, setError: noop,
+      setInput: noop, inputRef: { current: null }, openDetails: noop, openSettings: noop, goBack: noop,
+      openTask: () => { openedDetail += 1; }, composeTask: noop, applyTaskHandoff: noop, continueBrief: noop,
+      selectConversation: async () => {}, newConversation: async () => {},
+    });
+    const findTodayPanel = (node: ReactNode): { props: TodayPanelProps } | null => {
+      if (!isValidElement(node)) return null;
+      if (node.type === TodayPanel) return { props: node.props as TodayPanelProps };
+      const children = (node.props as { children?: ReactNode }).children;
+      for (const child of Array.isArray(children) ? children : [children]) {
+        const hit = findTodayPanel(child);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const todayNode = findTodayPanel(paneTree);
+    assert.equal(typeof todayNode?.props.onOpenTask, "function");
+    todayNode!.props.onOpenTask!(uuid);
+    assert.deepEqual(selectedTaskIds, [uuid]);
+    assert.equal(openedDetail, 1);
+
+    const todayHtml = renderToStaticMarkup(createElement(TodayPanel, {
+      info, tasks: [task], tasksLoading: false, tasksError: null, feeds: offFeeds,
+      now: new Date("2026-10-08T01:00:00Z"), onContinue: noop, onPomodoro: noop, onAutomation: noop, onOpenTask: noop,
+    }));
+    assert.match(todayHtml, /class="today-card-open"[^>]*><span>验收报告<\/span>/);
+    assert.equal(todayHtml.includes(uuid), false);
+    assert.equal(todayHtml.includes("thread_hidden_today"), false);
+
+    const opened: string[] = [];
+    const tree = TodayBriefCard({
+      card: card!,
+      continueDisabled: false,
+      onContinue: noop,
+      onOpenTask: (taskId) => opened.push(taskId),
+    });
+    const findOpenButton = (node: ReactNode): { props: { onClick?: () => void } } | null => {
+      if (!isValidElement(node)) return null;
+      const props = node.props as { className?: string; onClick?: () => void; children?: ReactNode };
+      if (node.type === "button" && props.className === "today-card-open") return { props };
+      const children = Array.isArray(props.children) ? props.children : [props.children];
+      for (const child of children) {
+        const hit = findOpenButton(child);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const openBtn = findOpenButton(tree);
+    assert.equal(typeof openBtn?.props.onClick, "function");
+    openBtn!.props.onClick!();
+    assert.deepEqual(opened, [uuid]);
+
+    // Without onOpenTask, the card renders plain heading and no open button
+    const readonlyTree = TodayBriefCard({ card: card!, continueDisabled: false, onContinue: noop });
+    assert.equal(findOpenButton(readonlyTree), null);
   });
 });

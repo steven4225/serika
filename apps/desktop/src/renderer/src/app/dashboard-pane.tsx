@@ -122,6 +122,10 @@ export function DashboardPane(p: DashboardPaneProps) {
         feeds={p.briefFeeds} continueDisabled={sending || switchingThread || info === null}
         onContinue={p.continueBrief} onBackgroundSettings={() => p.openSettings("notifications")}
         onPomodoro={() => p.openDetails("pomodoro")} onAutomation={() => p.openDetails("reminders")}
+        onOpenTask={(taskId) => {
+          workTasks.select(taskId);
+          p.openTask();
+        }}
       />
     </div>
     <section className="inspector" hidden={!detailsOpen} aria-label={p.pageTitle}>
