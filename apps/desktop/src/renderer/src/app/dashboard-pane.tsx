@@ -194,7 +194,7 @@ export function DashboardPane(p: DashboardPaneProps) {
               <BackupPanel busy={busy} />
             </> : null}
             {settingsRoute === "general" ? <SettingsGeneral info={info} appearance={p.appearance} busy={busy} onAppearance={p.onAppearance} /> : null}
-            {settingsRoute === "notifications" ? <SettingsNotifications enabled={info?.modules?.some((m) => m.id === "task" && m.enabled) === true} busy={busy} /> : null}
+            {settingsRoute === "notifications" ? <><SettingsNotifications enabled={info?.modules?.some((m) => m.id === "task" && m.enabled) === true} busy={busy} />{info ? <CapabilitiesPanel info={info} modules={modulesForSettingsRoute("notifications", info.modules)} busy={busy} /> : null}</> : null}
             {settingsRoute === "context" && info ? <ContextPanel controllerIdle={!busy} refreshToken={p.contextRefresh} initialError={p.initialSettings === "context" ? p.initialSettingsError : null} /> : null}
           </SettingsFrame>
         </div>

@@ -293,4 +293,131 @@ describe("Memory library, import, receipts, health, merge & management", () => {
       const h = hashCanonicalJson({ ok: true }); assert.ok(h.startsWith("jcs-sha256:v1"));
     } finally { await c.shutdown(); }
   });
+
+  it("omits hardcoded local repo path from v6 migration error", async () => {
+    const root = await makeDir();
+    const file = join(root, "memory.json");
+    await writeFile(file, '{"version":6}');
+    const store = new V7MemoryStore(file, null);
+    const res = await store.readV7();
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.error.code, "MEMORY_MIGRATION_REQUIRED");
+      assert.match(res.error.message, /memory-upgrade\.mjs.*--project/);
+      assert.doesNotMatch(res.error.message, /\/Users\/a1-6/);
+    }
+  });
+
+  it("preserves fragment offset when parked on deferred/input-too-large and rejects changed prefixHash", async () => {
+    const root = await makeDir();
+    const file = join(root, "memory.json");
+    const store = createMemoryStore(file, null);
+    const text = "PART_ONE_" + "a".repeat(800) + "PART_TWO_" + "b".repeat(800) + "PART_THREE_" + "c".repeat(200);
+    const messages: UIMessage[] = [userMsg("big", text)];
+    const budget = { ...defaultContextBudget(), summaryInputChunkTokens: 400, summaryMaxOutputTokens: 200 };
+
+    const seenPrompts: string[] = [];
+    let firstPhaseCalls = 0;
+    const ext1 = createMemoryExtraction({
+      store, threadId: "t", budget, getMessages: async () => messages, updated() {},
+      model: new MockLanguageModelV3({
+        doGenerate: async (req) => {
+          const prompt = JSON.stringify(req.prompt);
+          seenPrompts.push(prompt);
+          firstPhaseCalls += 1;
+          const status = firstPhaseCalls === 1 ? "no_memory" : "deferred";
+          return mockGen({ proposals: [], outcomes: [{ messageId: "big", status }] });
+        },
+      }),
+    });
+    try {
+      ext1.afterMask("big");
+      ext1.idle();
+      await settle(() => !ext1.diagnostics().running && firstPhaseCalls >= 3);
+    } finally { await ext1.close(); }
+
+    assert.match(seenPrompts[0]!, /PART_ONE_/);
+    assert.doesNotMatch(seenPrompts[0]!, /PART_TWO_/);
+    assert.doesNotMatch(seenPrompts[1]!, /PART_ONE_/);
+    assert.match(seenPrompts[1]!, /PART_TWO_/);
+    assert.doesNotMatch(seenPrompts[2]!, /PART_ONE_/);
+
+    const parkedDoc = await store.readV7!();
+    assert.ok(parkedDoc.ok);
+    const parkedProgress = parkedDoc.value.progress.find((p) => p.threadId === "t");
+    assert.ok(parkedProgress);
+    assert.equal(parkedProgress.throughMessageId, "big");
+    assert.equal(parkedProgress.pending.length, 1);
+    const savedOffset = parkedProgress.pending[0]!.offset;
+    assert.equal(typeof savedOffset === "number" && savedOffset > 0, true);
+
+    // Subsequent replay resumes from the parked offset instead of restarting from 0
+    const replayPrompts: string[] = [];
+    const ext2 = createMemoryExtraction({
+      store, threadId: "t", budget, getMessages: async () => messages, updated() {},
+      model: new MockLanguageModelV3({
+        doGenerate: async (req) => {
+          replayPrompts.push(JSON.stringify(req.prompt));
+          return mockGen({ proposals: [], outcomes: [{ messageId: "big", status: "no_memory" }] });
+        },
+      }),
+    });
+    try {
+      ext2.idle();
+      await settle(() => !ext2.diagnostics().running && ext2.diagnostics().pendingSegments === 0 && replayPrompts.length >= 2);
+    } finally { await ext2.close(); }
+
+    for (const p of replayPrompts) assert.doesNotMatch(p, /PART_ONE_/);
+    assert.match(replayPrompts[0]!, /PART_TWO_/);
+    assert.match(replayPrompts.at(-1)!, /PART_THREE_/);
+    const finishedDoc = await store.readV7!();
+    assert.ok(finishedDoc.ok);
+    assert.deepEqual(finishedDoc.value.progress.find((p) => p.threadId === "t")?.pending, []);
+
+    // Input-too-large on fragment 2 also keeps offset > 0 when parking
+    const lRoot = await makeDir();
+    const lStore = createMemoryStore(join(lRoot, "memory.json"), null);
+    const lMsgs: UIMessage[] = [userMsg("big", text)];
+    const lInitDoc = await lStore.readV7!();
+    assert.ok(lInitDoc.ok);
+    const lHash = hashCanonicalJson(JSON.parse(JSON.stringify(lMsgs)));
+    const lSeed = await lStore.writeV7!([], undefined, {
+      expectedProgress: null,
+      progress: {
+        threadId: "t", projectId: null, throughMessageId: null, prefixHash: null, retry: null,
+        pending: [{ messageId: "big", prefixHash: lHash, offset: savedOffset! }],
+      },
+      automatic: true, sourceOrder: ["big"],
+    });
+    assert.ok(lSeed.ok);
+    let largeModelCalls = 0;
+    const tightBudget = { ...budget, contextWindowTokens: 1_500, maxOutputTokens: 200, safetyMarginTokens: 100, inputBudgetTokens: 1_200, summaryMaxOutputTokens: 1_100 };
+    const extLarge = createMemoryExtraction({
+      store: lStore, threadId: "t", budget: tightBudget, getMessages: async () => lMsgs, updated() {},
+      model: new MockLanguageModelV3({ doGenerate: async () => { largeModelCalls += 1; return mockGen({ proposals: [], outcomes: [] }); } }),
+    });
+    try {
+      extLarge.idle();
+      await settle(() => !extLarge.diagnostics().running && extLarge.diagnostics().completed >= 1);
+    } finally { await extLarge.close(); }
+    assert.equal(largeModelCalls, 0);
+    const lAfter = await lStore.readV7!();
+    assert.ok(lAfter.ok);
+    const lProg = lAfter.value.progress.find((p) => p.threadId === "t");
+    assert.equal(lProg?.throughMessageId, "big");
+    assert.equal(lProg?.pending[0]?.offset, savedOffset);
+
+    // Changing message text changes prefixHash and refuses to reuse stale offset
+    let mismatchCalls = 0;
+    const extMismatch = createMemoryExtraction({
+      store: lStore, threadId: "t", budget, getMessages: async () => [userMsg("big", "MUTATED_" + text)], updated() {},
+      model: new MockLanguageModelV3({ doGenerate: async () => { mismatchCalls += 1; return mockGen({ proposals: [], outcomes: [] }); } }),
+    });
+    try {
+      extMismatch.idle();
+      await settle(() => !extMismatch.diagnostics().running && Boolean(extMismatch.diagnostics().error));
+      assert.match(extMismatch.diagnostics().error ?? "", /MEMORY_CURSOR_MISMATCH/);
+      assert.equal(mismatchCalls, 0);
+    } finally { await extMismatch.close(); }
+  });
 });

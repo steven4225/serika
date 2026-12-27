@@ -134,9 +134,13 @@ export function createMemoryExtraction(options: { store: ScopedMemoryStore; thre
       const cursorAt = saved?.throughMessageId ? messages.findIndex(message => message.id === saved.throughMessageId) : -1;
       const messageAt = messages.findIndex(message => message.id === messageId);
       const alreadyPast = messageAt >= 0 && cursorAt >= messageAt;
+      const existing = replay?.messageId === messageId ? replay : pending.find(item => item.messageId === messageId);
+      const resumeOffset = existing && existing.prefixHash === hash &&
+        typeof existing.offset === "number" && Number.isInteger(existing.offset) && existing.offset > 0
+        ? existing.offset : 0;
       return { projectId, threadId: options.threadId, throughMessageId: alreadyPast ? saved!.throughMessageId : messageId,
         prefixHash: alreadyPast ? saved!.prefixHash : hash, retry: null,
-        pending: [...pending.filter(item => item.messageId !== messageId), { messageId, prefixHash: hash }] };
+        pending: [...pending.filter(item => item.messageId !== messageId), { messageId, prefixHash: hash, ...(resumeOffset > 0 ? { offset: resumeOffset } : {}) }] };
     };
     const progress = (failures: number): V7Document["progress"][number] => ({ projectId, threadId: options.threadId,
       throughMessageId: saved?.throughMessageId ?? null, prefixHash: saved?.prefixHash ?? null,

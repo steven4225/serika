@@ -14,6 +14,10 @@ import type { ShellExecInput, ShellExecOptions, ShellExecResult } from "./shell-
 
 export interface SeatbeltShellScope { home: string; directories: DirectoryAccess; configPath?: string; protectedPaths: readonly string[] }
 
+export function isSupportedSeatbeltDarwinRelease(darwinRelease: string): boolean {
+  return /^27\.\d+\.\d+$/.test(darwinRelease);
+}
+
 const unavailable = (): ShellExecResult => ({ ok: false, error: { code: "SANDBOX_UNAVAILABLE", message: "Seatbelt unavailable or directory/runtime outside the approved policy. No host fallback." } });
 const unknown = () => new AgentError({ code: "TOOL_OUTCOME_UNKNOWN", phase: "tool", retryable: false, message: "Seatbelt process group settlement is unknown. Inspect effects before any new invocation." });
 
@@ -28,7 +32,7 @@ export class SeatbeltShellRunner {
   readonly #pending = new Set<Promise<ShellExecResult>>();
   readonly #runtime: Promise<SeatbeltRuntime | null>;
   constructor(readonly scope: SeatbeltShellScope) {
-    this.#runtime = process.platform === "darwin" && process.arch === "arm64" && release() === "27.0.0"
+    this.#runtime = process.platform === "darwin" && process.arch === "arm64" && isSupportedSeatbeltDarwinRelease(release())
       ? Promise.resolve().then(() => {
         const nodeExecutable = process.versions.electron
           ? z.object({ nodeExecutable: z.string() }).parse(JSON.parse(readFileSync(new URL("../node-runtime.json", import.meta.url), "utf8"))).nodeExecutable : process.execPath;
@@ -54,7 +58,7 @@ async function executeSeatbeltShellCommand(options: {
   if (signal.aborted) return { ok: true, exitCode: null, termination: "signalled", signal: null, cancelled: true, timedOut: false, output: "", truncated: false };
   let directory: string, cwd: string, directories: readonly DirectoryAuthorization[];
   try {
-    if (process.platform !== "darwin" || process.arch !== "arm64" || release() !== "27.0.0") return unavailable();
+    if (process.platform !== "darwin" || process.arch !== "arm64" || !isSupportedSeatbeltDarwinRelease(release())) return unavailable();
     await access("/usr/bin/sandbox-exec", constants.X_OK);
     const runtime = await options.runtime;
     if (!runtime) return unavailable();

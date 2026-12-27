@@ -1,5 +1,6 @@
 import type { ContextBudgetConfig } from "./context-budget.js";
 import type { CompactionMetrics, SummaryNormalization } from "./context-compaction.js";
+import type { ModelCallLogSummary } from "./model-call-log.js";
 
 export type ContextResult<T> =
   | { ok: true; value: T }
@@ -8,6 +9,7 @@ export type ContextResult<T> =
 /** Read-only display evidence, not a tokenizer result or recovery authority. */
 export interface ContextDiagnostics {
   modelCallLogWriteFailures?: number;
+  modelCallLogSummary?: ModelCallLogSummary;
   background?: { reduction?: { budget: number; segmentBefore: number; segmentAfter: number; indexBefore: number; indexAfter: number } | undefined; queued: boolean; running: boolean; error: string | null; normalizations?: SummaryNormalization[]; failure?: { name: string; code: string; finishReason?: string; schemaPaths: string[] } };
   threadId: string;
   enabled: boolean;
