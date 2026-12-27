@@ -182,6 +182,7 @@ export function createTelegramApi(
         filePath.includes("\\") ||
         filePath.includes(":") ||
         filePath.includes("..") ||
+        filePath.includes("%") ||
         filePath.includes("?") ||
         filePath.includes("#") ||
         /[\x00-\x1f\x7f]/.test(filePath);
@@ -196,6 +197,7 @@ export function createTelegramApi(
       try {
         const init: RequestInit & { dispatcher?: Dispatcher } = {
           method: "GET",
+          redirect: "error",
           signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
           ...(dispatcher ? { dispatcher } : {}),
         };
@@ -206,7 +208,12 @@ export function createTelegramApi(
       } catch {
         throw new TelegramApiError("NETWORK", "not_sent");
       }
+      if (response.redirected) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new TelegramApiError("REDIRECT", "not_sent");
+      }
       if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
         throw new TelegramApiError(String(response.status), "not_sent");
       }
       const contentLength = response.headers.get("content-length");
@@ -449,10 +456,18 @@ function formatToolName(tool: string): string {
   return `使用工具 ${tool}`;
 }
 
-const stripApprovalPrompt = (preview: string) =>
-  preview
-    .replace(/(?:\r?\n|(?<=[。.!！])\s*|\s+|^)(?:Allow this call\?|允许[^\n]*？)\s*\[y\/n\]\s*$/i, "")
-    .trimEnd();
+const stripApprovalPrompt = (preview: string): string => {
+  const trimmed = preview.trimEnd();
+  if (/Allow this call\?\s*\[y\/n\]$/i.test(trimmed)) {
+    return trimmed.replace(/Allow this call\?\s*\[y\/n\]$/i, "").trimEnd();
+  }
+  const newline = trimmed.lastIndexOf("\n");
+  const lastLine = (newline >= 0 ? trimmed.slice(newline + 1) : trimmed).trim();
+  if (/^允许[^\r\n？?]{1,80}[？?]\s*\[y\/n\]$/i.test(lastLine)) {
+    return (newline >= 0 ? trimmed.slice(0, newline) : "").trimEnd();
+  }
+  return trimmed;
+};
 
 export function telegramApprovalText(tool: string, preview: string, code: string, input?: unknown, now = new Date()): string {
   const arrangement = tool === "task_create" || tool === "task_repeat_create";
@@ -2271,16 +2286,19 @@ export class TelegramGateway {
         const delivery = snap.enabled ? snap.deliveries.find((x) => x.state === "pending") : undefined;
         if (!delivery) break;
         let claimed = false;
+        let cancelled = false;
         await this.store.update((data) => {
           const saved = data.deliveries.find((x) => x.key === delivery.key)!;
           if (!data.enabled || saved.state !== "pending") return;
           if (!this.#canDeliver(data, saved)) {
             saved.state = "cancelled";
+            cancelled = true;
             return;
           }
           saved.state = "sending";
           claimed = true;
         });
+        if (cancelled) this.#transientKeyboards.delete(delivery.key);
         if (!claimed) continue;
         if (isControlDelivery(delivery.key) && !this.#liveControlDelivery(delivery.key, delivery.chatId)) {
           await this.#cancelDelivery(delivery.key);

@@ -980,4 +980,84 @@ describe("Telegram mobile UX & inbound attachments", () => {
       await f.cleanup();
     }
   });
+
+  it("blocks downloadFile redirects, percent-encoded paths, error body leaks, and linear-time long approval prompts", async () => {
+    const token = "123456:PRIVATE_TEST_TOKEN_ABCDEF";
+    const seenInits: (RequestInit | undefined)[] = [];
+    const redirectApi = createTelegramApi(token, async (url, init) => {
+      if (String(url).endsWith("/getFile")) {
+        return new Response(JSON.stringify({ ok: true, result: { file_path: "photos/a.png" } }), { status: 200 });
+      }
+      seenInits.push(init);
+      return new Response(null, { status: 302, headers: { location: "http://127.0.0.1:8080/internal" } });
+    });
+    await assert.rejects(
+      redirectApi.downloadFile!("redir-1", 1024, new AbortController().signal),
+      (err) => err instanceof TelegramApiError && err.code === "302" && !err.message.includes(token),
+    );
+    assert.equal(seenInits.length, 1);
+    assert.equal(seenInits[0]?.redirect, "error");
+
+    let redirectedBodyCancelled = false;
+    const redirectedFlagApi = createTelegramApi(token, async (url) => {
+      if (String(url).endsWith("/getFile")) {
+        return new Response(JSON.stringify({ ok: true, result: { file_path: "photos/a.png" } }), { status: 200 });
+      }
+      const fakeBody = new ReadableStream<Uint8Array>({
+        cancel() { redirectedBodyCancelled = true; },
+      });
+      const resp = new Response(fakeBody, { status: 200 });
+      Object.defineProperty(resp, "redirected", { value: true });
+      return resp;
+    });
+    await assert.rejects(
+      redirectedFlagApi.downloadFile!("redir-2", 1024, new AbortController().signal),
+      (err) => err instanceof TelegramApiError && err.code === "REDIRECT",
+    );
+    assert.equal(redirectedBodyCancelled, true);
+
+    let errBodyCancelled = false;
+    const errBodyApi = createTelegramApi(token, async (url) => {
+      if (String(url).endsWith("/getFile")) {
+        return new Response(JSON.stringify({ ok: true, result: { file_path: "photos/a.png" } }), { status: 200 });
+      }
+      const fakeBody = new ReadableStream<Uint8Array>({
+        cancel() { errBodyCancelled = true; },
+      });
+      return new Response(fakeBody, { status: 404 });
+    });
+    await assert.rejects(
+      errBodyApi.downloadFile!("missing-1", 1024, new AbortController().signal),
+      (err) => err instanceof TelegramApiError && err.code === "404",
+    );
+    assert.equal(errBodyCancelled, true);
+
+    for (const encodedPath of ["photos/%2e%2e/secret", "photos/a%2fb.png", "%2e%2e/etc/passwd"]) {
+      let downloadCalls = 0;
+      const pctApi = createTelegramApi(token, async (url) => {
+        if (String(url).endsWith("/getFile")) {
+          return new Response(JSON.stringify({ ok: true, result: { file_path: encodedPath } }), { status: 200 });
+        }
+        downloadCalls += 1;
+        return new Response(PNG_BYTES, { status: 200 });
+      });
+      await assert.rejects(
+        pctApi.downloadFile!("pct-1", 1024, new AbortController().signal),
+        (err) => err instanceof TelegramApiError && err.code === "INVALID_FILE_PATH",
+      );
+      assert.equal(downloadCalls, 0);
+    }
+
+    // Long repeated "允许" line finishes fast without backtracking and stays bounded (never truncated to empty).
+    const longLine = "允许".repeat(10_000) + "结束？ [y/n]";
+    const started = performance.now();
+    const longCard = telegramApprovalText("shell_exec", longLine, "ABCDEF1234");
+    const elapsedMs = performance.now() - started;
+    assert.equal(elapsedMs < 50, true, `stripApprovalPrompt took ${elapsedMs}ms`);
+    assert.equal(longCard.includes("允许允许"), true);
+    assert.equal(longCard.includes("仅显示部分确认内容"), true);
+
+    const proseCard = telegramApprovalText("shell_exec", "命令说明：若包含 允许覆盖？ [y/n]", "ABCDEF1234");
+    assert.equal(proseCard.includes("允许覆盖？ [y/n]"), true);
+  });
 });
