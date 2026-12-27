@@ -15,7 +15,7 @@
 
 ## 3. Shell 沙箱边界
 
-- **macOS Seatbelt（`sandbox-exec`）**：桌面与 Telegram 自主执行下的默认命令沙箱——仅显式授权为 `readwrite` 的目录与私密临时目录可写，阻断凭据与敏感路径读取，默认断网。
+- **macOS Seatbelt（`sandbox-exec`）**：桌面与 Telegram 自主执行下的默认命令沙箱——仅显式授权为 `readwrite` 的目录与私密临时目录可写，阻断凭据与敏感路径读取，默认断网。在活跃的桌面端或已绑定 Telegram 前台 Seatbelt 自主执行中，固定版本的 `recipe_run` 与 `shell_exec` 一样沿用同一套 Seatbelt 策略运行且无需逐条确认；`recipe_save`、`recipe_manage` 及非 Seatbelt 模式下的 `recipe_run` 仍须显式确认。
 - **Docker 与宿主 Shell**：显式配置 Docker 沙箱时仅挂载声明目录且断网，Docker 不可用时**绝不静默回退到宿主 Shell**；非自主模式下宿主 Shell 须显式确认（或同 `WorkTask` 同 `cwd` 任务级授权复用）。沙箱只约束 Shell，其余外部工具仍由各自审批与白名单独立控制。
 
 ## 4. 网页抓取与 RSS 读取
@@ -32,4 +32,4 @@
 
 - **不变量 I1–I5**：遵循 `Thread -> Run -> Turn -> Action -> Attempt`；外部调用在事务外进行，先落盘意图再派发，先落盘审批再创建 Attempt；未显式声明幂等的工具一律视为非幂等（单次尝试）。
 - **未知副作用收口**：非幂等工具派发后遭遇取消、总超时或进程中断，统一落盘为 `TOOL_OUTCOME_UNKNOWN`（所属 `WorkTask` 转入 `needs_review`），必须经用户显式核对后才继续，绝不掩盖为普通失败或取消。
-- **产物真值复核**：文件写工具回执记录实际写入 UTF-8 字节的 SHA-256；`WorkTask` 自动验收与结单必须核对最新所属主 `Run` 的完整回执与当前磁盘文件的字节数及哈希（且测试成功回执须晚于最后一次文件写操作或已派发的 Shell/Computer 动作），绝不采信模型口头自述或截断预览。
+- **产物真值复核**：文件写工具回执记录实际写入 UTF-8 字节的 SHA-256；`WorkTask` 自动验收与结单仅沿连续干净的 `Run` 后缀回溯复用回执（绝不跨越 `unknown`、`interrupted`、缺失、外来或仍在运行的 `Run` 边界），并始终复核当前磁盘文件的字节数及 SHA-256（且测试成功回执须晚于最后一次文件写操作或已派发的 Shell/Computer 动作），绝不采信模型口头自述或截断预览。

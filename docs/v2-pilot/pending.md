@@ -5,8 +5,7 @@
 ## 暂缓的架构步骤
 
 - **Step 4.5 剩余项（沙箱）**：Linux `bubblewrap` 后端、S2 按域名联网与 `npm`/`pnpm` 包管理器兼容（含凭据类 `.npmrc` 禁读影响）、S3 删除 Docker 沙箱暂缓；目前保留 macOS Seatbelt 默认断网沙箱与显式 Docker 沙箱。
-- **Step 5 SQLite 存储迁移（触发式）**：仅当单库/日志超过 100 MiB、出现真实跨进程锁冲突或确实需要跨文件原子事务时再重新评估，不提前引入。
-- **Step 7 统一后台沉淀与 Dreaming**：待新版真机稳定日用并攒够真实任务回执后启动，将自动记忆整理与方法提炼合并为单条可抢占空闲管线；连续同错去重届时一并评估。
+- **Step 5 SQLite 存储迁移（剩余触发式扩展）**：`ExecutionRecordStore` 已迁移至 `node:sqlite` WAL 模式（含 v1 JSON 原子迁移、回滚与备份支持）；其余 `data/*.json` 仅当单库/日志超过 100 MiB、出现真实跨进程锁冲突或确实需要跨文件原子事务时再重新评估，不提前引入。
 
 ## 暂缓的外部通道与关联 Issue
 
@@ -17,7 +16,6 @@
 
 ## 已知遗留与真机跟进
 
-- **Telegram 自主 Shell 策略（S02）**：仍保持 host 逐条确认，待日用充分稳定后再评估放开范围。
 - **日用本机切版与 Seatbelt 观察**：通过 `pnpm desktop:upgrade` / `pnpm desktop:rollback` 跟进本机日用切版，并持续观察 macOS Darwin `27.x` 内核上的 Seatbelt 兼容性。
 - **历史全量测试偶发缺口**：跨平台夹具差异（如 Linux `/private/tmp`、依赖 `/proc/self/fd` 的故障注入、早期权限/提醒断言）遇具体模块改动时顺手核实修复，不在文档任务里放宽断言或绕过测试。
 - **文档与仓库卫生**：`docs/v2-pilot/evidence/` 仍保持 `.gitignore` 忽略、不进 Git；无关新缺口继续记入本文，不顺手扩范围。
