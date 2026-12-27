@@ -23,6 +23,7 @@ import { createModuleHost, type ToolPermissionFacts } from "./module-host.js";
 import { BUILTIN_RESERVED_TOOL_NAMES, createMcpModule } from "./modules/mcp-module.js";
 import { executeShellCommand } from "./modules/shell-module.js";
 import { createTaskModule } from "./modules/task-module.js";
+import { recipeHash, RecipeStore } from "./recipe-store.js";
 import { createTaskStore } from "./task-store.js";
 import { createTaskTrust, fileAllowlistRoot, hostShellCwd, TASK_TRUST_IDLE_MS, userWaitLabel } from "./task-trust.js";
 import { createTaskWorkerAgent } from "./task-worker-entry.js";
@@ -35,7 +36,7 @@ import { createWorkTaskContextMessage } from "./work-task-context.js";
 import { workTaskContinuation } from "./work-task-continuation.js";
 import { classifyRecoveredWorkTask, recoverRunningWorkTasks } from "./work-task-recovery.js";
 import { BUILTIN_READ_ONLY_IDEMPOTENT_TOOLS, invalidatesTaskTest, workTaskTestBatch } from "./work-task-shell-evidence.js";
-import { createWorkTaskStore, workTaskPhase, WorkTaskStoreError, type AcceptanceCriterion, type WorkTask, type WorkTaskResult, type WorkTaskStore } from "./work-task-store.js";
+import { createWorkTaskStore, readStoredWorkTask, workTaskPhase, WorkTaskStoreError, type AcceptanceCriterion, type WorkTask, type WorkTaskEvidence, type WorkTaskResult, type WorkTaskStore } from "./work-task-store.js";
 import { verifyAutomaticCriterion } from "./work-task-verification.js";
 
 const CRASH_THREAD = "process-crash-fixture";
@@ -600,6 +601,201 @@ if (process.argv[2] === "--child") {
         assert.equal(r.status, "failed");
         assert.doesNotMatch(seen, /SECRET/);
       } finally { app.dispose(); }
+    });
+
+    it("reuses receipts across contiguous clean Runs, verifies pinned recipe_run, and fails closed on mutations, boundaries, tampering, and forged recipes", async () => {
+      const root = await makeDir();
+      const artifactContent = "verified artifact content\n";
+      const artifactDigest = sha(artifactContent);
+      await writeFile(join(root, "plan.md"), artifactContent);
+
+      const recipeCatalogPath = join(root, ".serika/recipes.json");
+      const recipes = new RecipeStore(root, recipeCatalogPath);
+      const def = { id: "check-suite", description: "run suite", command: "node check.mjs", cwd: "." };
+      const goodHash = recipeHash(def);
+      const forgedHash = "f".repeat(64);
+      const sig = new AbortController().signal;
+      await recipes.save(def, { threadId: "th", runId: "seed", toolCallId: "seed-call" }, 0, sig);
+      const resolveRecipeCommand = async ({ id, expectedHash }: { id: string; expectedHash: string }) => {
+        try {
+          const entry = (await recipes.list(sig)).find((item) => item.id === id);
+          const version = entry?.versions.find((item) => item.id === id && item.hash === expectedHash);
+          return version ? { command: version.command, cwd: version.cwd } : null;
+        } catch {
+          return null;
+        }
+      };
+
+      const makeRun = (runId: string, tools: ExecutionToolRecord[], overrides: Partial<ExecutionRunRecord> = {}): ExecutionRunRecord => ({
+        runId, threadId: "th", workTaskId: "wt-suffix", phase: "primary", status: "completed",
+        startedAt: at, finishedAt: at, resultTextPreview: null, resultTextTruncated: false, errorPreview: null, tools, ...overrides,
+      });
+      const writeRec = (toolCallId: string, text: string): ExecutionToolRecord => ({
+        toolCallId, toolName: "write_file", status: "completed", requestedAt: at, startedAt: at, finishedAt: at,
+        inputPreview: JSON.stringify({ path: "plan.md", content: text }), inputTruncated: false,
+        resultPreview: JSON.stringify({ ok: true, path: "plan.md", bytes: Buffer.byteLength(text), sha256: sha(text) }), resultTruncated: false,
+        errorPreview: null, shell: null,
+        fileInput: { path: "plan.md", sha256: sha(text) },
+        fileWrite: { path: "plan.md", bytes: Buffer.byteLength(text), sha256: sha(text) },
+      });
+      const readRec = (toolCallId: string, text: string): ExecutionToolRecord => ({
+        toolCallId, toolName: "read_file", status: "completed", requestedAt: at, startedAt: at, finishedAt: at,
+        inputPreview: JSON.stringify({ path: "plan.md" }), inputTruncated: false,
+        resultPreview: "{}", resultTruncated: false, errorPreview: null, shell: null,
+        fileInput: { path: "plan.md" },
+        fileRead: { path: "plan.md", bytes: Buffer.byteLength(text), sha256: sha(text) },
+      });
+      const recipeRec = (toolCallId: string, id: string, expectedHash: string, extra: Partial<ExecutionToolRecord> = {}): ExecutionToolRecord => ({
+        toolCallId, toolName: "recipe_run", status: "completed", requestedAt: at, startedAt: at, finishedAt: at,
+        inputPreview: JSON.stringify({ id, expectedHash }), inputTruncated: false,
+        resultPreview: "{}", resultTruncated: false, errorPreview: null,
+        shell: { exitCode: 0, timedOut: false, cancelled: false }, ...extra,
+      });
+
+      const runMap = new Map<string, ExecutionRunRecord>();
+      const records = { getRun: async (threadId: string, runId: string) => threadId === "th" ? (runMap.get(runId) ?? null) : null } as unknown as ExecutionRecordStore;
+      const tasksFile = join(root, "tasks.json");
+      const store = createWorkTaskStore(createTaskStore(tasksFile), {
+        workspace: root, executionRecords: records, resolveRecipeCommand, generateId: () => "wt-suffix",
+      });
+      const testCrit = { id: "test", description: "run check", method: "automatic" as const, required: true, verification: { kind: "shell_exit_zero" as const, command: "node check.mjs", cwd: "." } };
+      const artCrit = { id: "art", description: "plan.md", method: "automatic" as const, required: true, verification: { kind: "artifact_exists" as const, path: "plan.md", requireReadback: true } };
+      const env = { workspaceRoot: root, executionRecords: records, resolveRecipeCommand };
+
+      const setupTask = async (runEntries: ExecutionRunRecord[], runIds = runEntries.map((r) => r.runId)) => {
+        runMap.clear();
+        for (const r of runEntries) runMap.set(r.runId, r);
+        await rm(tasksFile, { force: true });
+        let cur = unwrap(await store.create({ threadId: "th", goal: "g", acceptance: [testCrit, artCrit] }));
+        for (const runId of runIds) {
+          cur = unwrap(await store.beginRun(cur.id, { expectedRevision: cur.revision, runId }));
+          cur = unwrap(await store.pause(cur.id, cur.revision));
+        }
+        return unwrap(await store.submitDelivery(cur.id, { expectedRevision: cur.revision, delivery: { summary: "s", artifactRefs: [], evidence: [], unresolved: [] } }));
+      };
+
+      // Positive: pinned recipe_run + write in Run 1, matching read_file in Run 2 -> both pass and persist with run-1 + recipe_run.
+      const cleanTask = await setupTask([
+        makeRun("r1", [writeRec("w1", artifactContent), recipeRec("rr1", "check-suite", goodHash)]),
+        makeRun("r2", [readRec("rd2", artifactContent)]),
+      ]);
+      const testVer = await verifyAutomaticCriterion(env, cleanTask, cleanTask.acceptance[0]!);
+      assert.equal(testVer.status, "passed");
+      assert.equal(testVer.evidence[0]?.kind, "tool");
+      assert.equal(testVer.evidence[0]?.runId, "r1");
+      assert.equal(testVer.evidence[0]?.toolName, "recipe_run");
+      const artVer = await verifyAutomaticCriterion(env, cleanTask, cleanTask.acceptance[1]!);
+      assert.equal(artVer.status, "passed");
+      assert.equal(artVer.evidence[0]?.kind, "artifact");
+      assert.equal(artVer.evidence[0]?.runId, "r1");
+
+      // Spoofing toolName: "shell_exec" for a recipe_run receipt is rejected.
+      const spoofed: WorkTaskEvidence = { ...testVer.evidence[0]!, toolName: "shell_exec" } as WorkTaskEvidence;
+      assert.equal(errCode(await store.recordAcceptance(cleanTask.id, {
+        expectedRevision: cleanTask.revision, criterionId: "test", actor: "automatic", status: "passed", evidence: [spoofed],
+      })), "WORK_TASK_INVALID_INPUT");
+
+      // Valid automatic acceptance for both criteria completes and round-trips through readStoredWorkTask.
+      const afterTest = unwrap(await store.recordAcceptance(cleanTask.id, {
+        expectedRevision: cleanTask.revision, criterionId: "test", actor: "automatic", status: "passed", evidence: testVer.evidence,
+      }));
+      const completed = unwrap(await store.recordAcceptance(afterTest.id, {
+        expectedRevision: afterTest.revision, criterionId: "art", actor: "automatic", status: "passed", evidence: artVer.evidence,
+      }));
+      assert.equal(completed.status, "completed");
+      const persisted = JSON.parse(await readFile(tasksFile, "utf8")) as { tasks: unknown[] };
+      const reloaded = readStoredWorkTask(persisted.tasks[0]);
+      assert.equal(reloaded.delivery?.evidence.some((e) => e.kind === "tool" && e.toolName === "recipe_run" && e.runId === "r1"), true);
+
+      // Invalid toolName on persisted tool evidence fails closed.
+      const badPersisted = structuredClone(persisted.tasks[0]) as { delivery: { evidence: Record<string, unknown>[] } };
+      const toolIdx = badPersisted.delivery.evidence.findIndex((e) => e.kind === "tool");
+      badPersisted.delivery.evidence[toolIdx]!.toolName = "terminal_exec";
+      assert.throws(() => readStoredWorkTask(badPersisted), WorkTaskStoreError);
+
+      // Negative: mutation in Run 2 invalidates Run 1 recipe_run receipt.
+      const mutatedTask = await setupTask([
+        makeRun("r1", [recipeRec("rr1", "check-suite", goodHash)]),
+        makeRun("r2", [writeRec("w2", artifactContent)]),
+      ]);
+      assert.equal((await verifyAutomaticCriterion(env, mutatedTask, mutatedTask.acceptance[0]!)).status, "failed");
+      assert.equal(errCode(await store.recordAcceptance(mutatedTask.id, {
+        expectedRevision: mutatedTask.revision, criterionId: "test", actor: "automatic", status: "passed",
+        evidence: [{ id: "ev-mut", kind: "tool", runId: "r1", toolCallId: "rr1", toolName: "recipe_run", command: "node check.mjs", cwd: ".", verifiedAt: at, outcome: "succeeded" }],
+      })), "WORK_TASK_INVALID_INPUT");
+
+      // Negative: unknown / interrupted / missing / foreign Run boundaries stop reuse of earlier clean receipts.
+      const boundaries: Array<{ name: string; runs: ExecutionRunRecord[]; runIds: string[] }> = [
+        { name: "unknown", runs: [makeRun("r1", [writeRec("w1", artifactContent), recipeRec("rr1", "check-suite", goodHash)]), makeRun("r2", [{ ...recipeRec("u2", "check-suite", goodHash), status: "unknown" }]), makeRun("r3", [])], runIds: ["r1", "r2", "r3"] },
+        { name: "interrupted", runs: [makeRun("r1", [writeRec("w1", artifactContent), recipeRec("rr1", "check-suite", goodHash)]), makeRun("r2", [], { status: "interrupted" }), makeRun("r3", [])], runIds: ["r1", "r2", "r3"] },
+        { name: "missing", runs: [makeRun("r1", [writeRec("w1", artifactContent), recipeRec("rr1", "check-suite", goodHash)]), makeRun("r3", [])], runIds: ["r1", "r2", "r3"] },
+        { name: "foreign", runs: [makeRun("r1", [writeRec("w1", artifactContent), recipeRec("rr1", "check-suite", goodHash)]), makeRun("r2", [], { workTaskId: "other-task" }), makeRun("r3", [])], runIds: ["r1", "r2", "r3"] },
+        { name: "skill-phase", runs: [makeRun("r1", [writeRec("w1", artifactContent), recipeRec("rr1", "check-suite", goodHash)]), makeRun("r2", [], { phase: "skill" }), makeRun("r3", [])], runIds: ["r1", "r2", "r3"] },
+        { name: "prior-running", runs: [makeRun("r1", [writeRec("w1", artifactContent), recipeRec("rr1", "check-suite", goodHash)]), makeRun("r2", [], { status: "running" }), makeRun("r3", [])], runIds: ["r1", "r2", "r3"] },
+      ];
+      for (const b of boundaries) {
+        const task = await setupTask(b.runs, b.runIds);
+        assert.equal((await verifyAutomaticCriterion(env, task, task.acceptance[0]!)).status, "failed", `${b.name}:test`);
+        assert.equal((await verifyAutomaticCriterion(env, task, task.acceptance[1]!)).status, "failed", `${b.name}:art`);
+        assert.equal(errCode(await store.recordAcceptance(task.id, {
+          expectedRevision: task.revision, criterionId: "test", actor: "automatic", status: "passed",
+          evidence: [{ id: `ev-${b.name}`, kind: "tool", runId: "r1", toolCallId: "rr1", toolName: "recipe_run", command: "node check.mjs", cwd: ".", verifiedAt: at, outcome: "succeeded" }],
+        })), "WORK_TASK_INVALID_INPUT", `${b.name}:record-test`);
+      }
+
+      // Negative: latest Run itself unknown or interrupted stays blocked.
+      for (const latest of [
+        makeRun("r2", [{ ...recipeRec("u2", "check-suite", goodHash), status: "unknown" }]),
+        makeRun("r2", [], { status: "interrupted" }),
+      ]) {
+        const task = await setupTask([makeRun("r1", [recipeRec("rr1", "check-suite", goodHash)]), latest]);
+        assert.equal((await verifyAutomaticCriterion(env, task, task.acceptance[0]!)).status, "blocked");
+      }
+
+      // Negative: forged, missing-id, truncated, timedOut, cancelled, and nonzero recipe_run all fail closed.
+      const badRecipes: Array<[string, ExecutionToolRecord]> = [
+        ["bad-hash", recipeRec("b1", "check-suite", forgedHash)],
+        ["missing-id", recipeRec("b2", "does-not-exist", goodHash)],
+        ["input-truncated", recipeRec("b3", "check-suite", goodHash, { inputTruncated: true })],
+        ["result-truncated", recipeRec("b4", "check-suite", goodHash, { resultTruncated: true })],
+        ["timed-out", recipeRec("b5", "check-suite", goodHash, { shell: { exitCode: 0, timedOut: true, cancelled: false } })],
+        ["cancelled", recipeRec("b6", "check-suite", goodHash, { shell: { exitCode: 0, timedOut: false, cancelled: true } })],
+        ["exit-nonzero", recipeRec("b7", "check-suite", goodHash, { shell: { exitCode: 2, timedOut: false, cancelled: false } })],
+        ["failed-status", recipeRec("b8", "check-suite", goodHash, { status: "failed", shell: null })],
+      ];
+      for (const [label, badRec] of badRecipes) {
+        const task = await setupTask([makeRun("r1", [badRec])]);
+        assert.equal((await verifyAutomaticCriterion(env, task, task.acceptance[0]!)).status, "failed", label);
+        assert.equal(errCode(await store.recordAcceptance(task.id, {
+          expectedRevision: task.revision, criterionId: "test", actor: "automatic", status: "passed",
+          evidence: [{ id: `ev-${label}`, kind: "tool", runId: "r1", toolCallId: badRec.toolCallId, toolName: "recipe_run", command: "node check.mjs", cwd: ".", verifiedAt: at, outcome: "succeeded" }],
+        })), "WORK_TASK_INVALID_INPUT", `${label}:record`);
+      }
+
+      // Negative: corrupted recipe catalog fails closed.
+      const originalCatalog = await readFile(recipeCatalogPath, "utf8");
+      await writeFile(recipeCatalogPath, "{corrupt");
+      const corruptTask = await setupTask([makeRun("r1", [recipeRec("rr1", "check-suite", goodHash)])]);
+      assert.equal((await verifyAutomaticCriterion(env, corruptTask, corruptTask.acceptance[0]!)).status, "failed");
+      await writeFile(recipeCatalogPath, originalCatalog);
+
+      // Negative: disk tampering (same byte length, different SHA-256) and different byte length invalidate reused artifact_exists.
+      const reuseTask = await setupTask([
+        makeRun("r1", [writeRec("w1", artifactContent)]),
+        makeRun("r2", [readRec("rd2", artifactContent)]),
+      ]);
+      await writeFile(join(root, "plan.md"), artifactContent.replace("v", "V"));
+      assert.equal((await verifyAutomaticCriterion(env, reuseTask, reuseTask.acceptance[1]!)).status, "failed");
+      assert.equal(errCode(await store.recordAcceptance(reuseTask.id, {
+        expectedRevision: reuseTask.revision, criterionId: "art", actor: "automatic", status: "passed",
+        evidence: [{ id: "ev-tamper-sha", kind: "artifact", runId: "r1", toolCallId: "w1", path: "plan.md", sha256: artifactDigest, verifiedAt: at }],
+      })), "WORK_TASK_INVALID_INPUT");
+      await writeFile(join(root, "plan.md"), `${artifactContent}extra`);
+      assert.equal((await verifyAutomaticCriterion(env, reuseTask, reuseTask.acceptance[1]!)).status, "failed");
+      assert.equal(errCode(await store.recordAcceptance(reuseTask.id, {
+        expectedRevision: reuseTask.revision, criterionId: "art", actor: "automatic", status: "passed",
+        evidence: [{ id: "ev-tamper-len", kind: "artifact", runId: "r1", toolCallId: "w1", path: "plan.md", sha256: artifactDigest, verifiedAt: at }],
+      })), "WORK_TASK_INVALID_INPUT");
     });
   });
 }

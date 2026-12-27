@@ -2,12 +2,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { creationReceipt, readCreationReceipt, type CreationReceipt } from "./creation-idempotency.js";
-import { hasMatchingFileReadback, matchesFileWritePath, readFileWriteReceipt, type ExecutionRecordStore, type ExecutionToolRecord } from "./execution-record-store.js";
+import { hasMatchingFileReadback, matchesFileWritePath, readFileWriteReceipt, type ExecutionRecordStore } from "./execution-record-store.js";
 import { tryAcquireFlock, type FlockHandle } from "./flock.js";
 import { taskLifecycleStatuses, type TaskLifecycleStatus } from "./task-lifecycle.js";
 import type { TaskFilePort } from "./task-store.js";
 import { workTaskPhase } from "./work-task-phase.js";
-import { invalidatesTaskTest, matchesTaskTestCommand, type TaskTestToolInfo } from "./work-task-shell-evidence.js";
+import { invalidatesTaskTest, matchesTaskTestCommand, resolveToolShellCommand, type ResolveRecipeCommand, type TaskTestToolInfo } from "./work-task-shell-evidence.js";
+import { loadCleanRunSuffix } from "./work-task-verification.js";
 import { artifactReceiptPath, rejectSymlinkComponents, validateWorkspacePath } from "./workspace-path.js";
 
 export const WORK_TASK_FILE_MAX_BYTES = 512 * 1024;
@@ -37,7 +38,7 @@ export type AcceptanceVerification =
   | { kind: "shell_exit_zero"; command: string; cwd: string };
 
 export type WorkTaskEvidence =
-  | { id: string; kind: "tool"; runId: string; toolCallId: string; toolName: "shell_exec"; command: string; cwd: string; verifiedAt: string; outcome: "succeeded" }
+  | { id: string; kind: "tool"; runId: string; toolCallId: string; toolName: "shell_exec" | "recipe_run"; command: string; cwd: string; verifiedAt: string; outcome: "succeeded" }
   | { id: string; kind: "artifact"; runId: string; toolCallId: string; path: string; sha256: string; verifiedAt: string }
   | { id: string; kind: "human"; criterionId: string; acceptedAt: string };
 
@@ -178,8 +179,8 @@ function parseEvidenceList(value: unknown, field: string, file: boolean): WorkTa
     const id = text(item.id, `${f}.id`, 128, file);
     if (item.kind === "tool") {
       assertKeys(item, ["id", "kind", "runId", "toolCallId", "toolName", "command", "cwd", "verifiedAt", "outcome"], f, file);
-      if (!timestamp(item.verifiedAt) || item.outcome !== "succeeded" || item.toolName !== "shell_exec") raise(code, `${f} is invalid`);
-      return { id, kind: "tool", runId: text(item.runId, `${f}.runId`, 128, file), toolCallId: text(item.toolCallId, `${f}.toolCallId`, 128, file), toolName: "shell_exec", command: text(item.command, `${f}.command`, LIMITS.textBytes, file), cwd: text(item.cwd, `${f}.cwd`, LIMITS.textBytes, file), verifiedAt: item.verifiedAt, outcome: "succeeded" };
+      if (!timestamp(item.verifiedAt) || item.outcome !== "succeeded" || (item.toolName !== "shell_exec" && item.toolName !== "recipe_run")) raise(code, `${f} is invalid`);
+      return { id, kind: "tool", runId: text(item.runId, `${f}.runId`, 128, file), toolCallId: text(item.toolCallId, `${f}.toolCallId`, 128, file), toolName: item.toolName, command: text(item.command, `${f}.command`, LIMITS.textBytes, file), cwd: text(item.cwd, `${f}.cwd`, LIMITS.textBytes, file), verifiedAt: item.verifiedAt, outcome: "succeeded" };
     }
     if (item.kind === "artifact") {
       assertKeys(item, ["id", "kind", "runId", "toolCallId", "path", "sha256", "verifiedAt"], f, file);
@@ -246,7 +247,7 @@ function parseReconciliation(value: unknown): WorkTaskReconciliation {
 const evidenceMatches = (task: { acceptance: AcceptanceCriterion[] }, criterion: AcceptanceCriterion, item: WorkTaskEvidence): boolean =>
   criterion.verification.kind === "human" ? item.kind === "human" && item.criterionId === criterion.id
     : criterion.verification.kind === "artifact_exists" ? item.kind === "artifact" && item.path === criterion.verification.path
-    : item.kind === "tool" && item.toolName === "shell_exec" && matchesTaskTestCommand(task, criterion, item);
+    : item.kind === "tool" && (item.toolName === "shell_exec" || item.toolName === "recipe_run") && matchesTaskTestCommand(task, criterion, item);
 
 function parseTask(value: unknown): LegacyWorkTask {
   if (!isRecord(value)) raise("WORK_TASK_FILE_INVALID", "Task must be an object");
@@ -350,11 +351,13 @@ class WorkTaskStoreImpl implements WorkTaskStore {
   readonly #generateId: () => string;
   readonly #executionRecords: Pick<ExecutionRecordStore, "getRun"> | undefined;
   readonly #toolMetadata: ((toolName: string) => TaskTestToolInfo | undefined) | undefined;
+  readonly #resolveRecipeCommand: ResolveRecipeCommand | undefined;
 
   constructor(tasks: TaskFilePort, options: {
     workspace: string; now?: () => Date; generateId?: () => string;
     executionRecords?: Pick<ExecutionRecordStore, "getRun">;
     toolMetadata?: ((toolName: string) => TaskTestToolInfo | undefined) | undefined;
+    resolveRecipeCommand?: ResolveRecipeCommand | undefined;
   }) {
     this.#tasks = tasks;
     this.#root = resolve(options.workspace);
@@ -362,6 +365,7 @@ class WorkTaskStoreImpl implements WorkTaskStore {
     this.#generateId = options.generateId ?? randomUUID;
     this.#executionRecords = options.executionRecords;
     this.#toolMetadata = options.toolMetadata;
+    this.#resolveRecipeCommand = options.resolveRecipeCommand;
   }
 
   async claimThread(threadId: string): Promise<FlockHandle> {
@@ -583,33 +587,47 @@ class WorkTaskStoreImpl implements WorkTaskStore {
     const candidate = candidates.find((i): i is Exclude<WorkTaskEvidence, { kind: "human" }> => i.kind !== "human" && evidenceMatches(task, criterion, i));
     if (!candidate || !task.runIds.includes(candidate.runId)) raise("WORK_TASK_INVALID_INPUT", "Automatic acceptance lacks matching task evidence");
     if (!this.#executionRecords) raise("WORK_TASK_INVALID_STATE", "Automatic acceptance requires execution receipts");
-    const latestRunId = task.runIds.at(-1);
-    const run = latestRunId ? await this.#executionRecords.getRun(task.threadId, latestRunId) : null;
-    if (!run) raise("WORK_TASK_INVALID_INPUT", "Automatic evidence requires a current task Run receipt");
-    if (run.workTaskId !== task.id || run.phase !== "primary" || run.status === "running" || run.status === "interrupted" || run.tools.some(t => t.status === "unknown")) {
-      raise("WORK_TASK_INVALID_INPUT", "Latest task Run contains an uncertain or foreign receipt");
+    const suffix = await loadCleanRunSuffix({ executionRecords: this.#executionRecords, task });
+    if (!suffix.ok) {
+      raise("WORK_TASK_INVALID_INPUT", suffix.reason === "missing_latest"
+        ? "Automatic evidence requires a current task Run receipt"
+        : "Latest task Run contains an uncertain or foreign receipt");
     }
-    if (candidate.runId !== run.runId) raise("WORK_TASK_INVALID_INPUT", "Automatic evidence must come from the latest task Run");
-    const shellMatches = (t: ExecutionToolRecord, cmd: string, cwd: string) => {
-      if (t.toolName !== "shell_exec" || t.inputTruncated) return false;
-      try { const inp = JSON.parse(t.inputPreview) as unknown; return isRecord(inp) && inp.command === cmd && (inp.cwd ?? ".") === cwd; } catch { return false; }
-    };
-    const tool = run.tools.filter(t => candidate.kind === "tool" ? shellMatches(t, candidate.command, candidate.cwd) : matchesFileWritePath(t, candidate.path)).at(-1);
-    if (tool?.toolCallId !== candidate.toolCallId) raise("WORK_TASK_INVALID_INPUT", "Automatic evidence is not the latest matching tool receipt");
-    if (tool.status !== "completed") raise("WORK_TASK_INVALID_INPUT", "Automatic evidence has no matching completed tool receipt");
+    if (!suffix.runs.some(run => run.runId === candidate.runId)) {
+      raise("WORK_TASK_INVALID_INPUT", "Automatic evidence must come from the latest contiguous clean task Run suffix");
+    }
+    const timeline = suffix.runs.flatMap(run => run.tools.map(tool => ({ runId: run.runId, tool })));
     if (candidate.kind === "tool") {
-      if (tool.inputTruncated || tool.resultTruncated || tool.shell?.exitCode !== 0 || tool.shell.timedOut || tool.shell.cancelled ||
-          run.tools.slice(run.tools.indexOf(tool) + 1).some(t => invalidatesTaskTest(t, this.#toolMetadata))) {
+      let matchIndex = -1;
+      for (let i = timeline.length - 1; i >= 0; i -= 1) {
+        const command = await resolveToolShellCommand(timeline[i]!.tool, this.#resolveRecipeCommand);
+        if (command !== null && command.command === candidate.command && command.cwd === candidate.cwd) {
+          matchIndex = i;
+          break;
+        }
+      }
+      const match = matchIndex >= 0 ? timeline[matchIndex]! : undefined;
+      if (match?.runId !== candidate.runId || match.tool.toolCallId !== candidate.toolCallId || match.tool.toolName !== candidate.toolName) {
+        raise("WORK_TASK_INVALID_INPUT", "Automatic evidence is not the latest matching tool receipt");
+      }
+      if (match.tool.status !== "completed" || match.tool.inputTruncated || match.tool.resultTruncated ||
+          match.tool.shell?.exitCode !== 0 || match.tool.shell.timedOut || match.tool.shell.cancelled ||
+          timeline.slice(matchIndex + 1).some(entry => invalidatesTaskTest(entry.tool, this.#toolMetadata))) {
         raise("WORK_TASK_INVALID_INPUT", "Shell evidence does not match its execution receipt");
       }
       return;
     }
-    const written = readFileWriteReceipt(tool, candidate.path);
+    const match = timeline.filter(entry => matchesFileWritePath(entry.tool, candidate.path)).at(-1);
+    if (match?.runId !== candidate.runId || match.tool.toolCallId !== candidate.toolCallId) {
+      raise("WORK_TASK_INVALID_INPUT", "Automatic evidence is not the latest matching tool receipt");
+    }
+    if (match.tool.status !== "completed") raise("WORK_TASK_INVALID_INPUT", "Automatic evidence has no matching completed tool receipt");
+    const written = readFileWriteReceipt(match.tool, candidate.path);
     if (!written || (written.sha256 !== null && written.sha256 !== candidate.sha256)) raise("WORK_TASK_INVALID_INPUT", "Artifact evidence does not match its write receipt");
     const bytes = await this.#verifyCurrentArtifact(candidate);
     if (written.bytes !== null && bytes !== written.bytes) raise("WORK_TASK_INVALID_INPUT", "Artifact byte count no longer matches its write receipt");
     if (criterion.verification.kind === "artifact_exists" && criterion.verification.requireReadback === true &&
-        !hasMatchingFileReadback(run.tools, tool, candidate.path, candidate.sha256, bytes)) {
+        !hasMatchingFileReadback(timeline.map(entry => entry.tool), match.tool, candidate.path, candidate.sha256, bytes)) {
       raise("WORK_TASK_INVALID_INPUT", "Artifact requires a matching successful readback after its latest write/edit");
     }
   }
@@ -687,5 +705,6 @@ export const createWorkTaskStore = (
     workspace: string; now?: () => Date; generateId?: () => string;
     executionRecords?: Pick<ExecutionRecordStore, "getRun">;
     toolMetadata?: ((toolName: string) => TaskTestToolInfo | undefined) | undefined;
+    resolveRecipeCommand?: ResolveRecipeCommand | undefined;
   },
 ): WorkTaskStore => new WorkTaskStoreImpl(tasks, options);

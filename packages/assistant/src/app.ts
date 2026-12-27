@@ -81,6 +81,7 @@ import { RecipeStore, resolveRecipeWorkspace } from "./recipe-store.js";
 import { createRecipeModule } from "./modules/recipe-module.js";
 import { createTaskStore } from "./task-store.js";
 import { createWorkTaskStore, type WorkTask, type WorkTaskStore } from "./work-task-store.js";
+import type { ResolveRecipeCommand } from "./work-task-shell-evidence.js";
 import { createWorkTaskContextMessage } from "./work-task-context.js";
 import { createWorkTaskFinishCheck } from "./work-task-completion.js";
 import type { WorkTaskContinuation } from "./work-task-continuation.js";
@@ -173,6 +174,7 @@ export interface RuntimeApp {
   moduleConfig: ResolvedTuiModuleConfig | undefined;
   getCapabilities?(): CapabilityStatus;
   toolMetadata?: (toolName: string) => { readonly risk?: string; readonly idempotent?: boolean } | undefined;
+  resolveRecipeCommand?: ResolveRecipeCommand;
   toolConfirmation: ToolConfirmation | undefined;
   commands: ReadonlyMap<string, TuiCommand> | undefined;
   getContextDiagnostics(): Promise<ContextResult<ContextDiagnostics>>;
@@ -320,12 +322,21 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
     ? resolveRecipeWorkspace({ projectDirectory, authorizedDirectories: moduleConfig.authorizedDirectories })
     : undefined;
   const recipes = recipeWorkspace ? new RecipeStore(recipeWorkspace, dataPaths!.recipes) : undefined;
+  const resolveRecipeCommand: ResolveRecipeCommand | undefined = recipes
+    ? async ({ id, expectedHash }) => {
+        try {
+          const entry = (await recipes.list(new AbortController().signal)).find(item => item.id === id);
+          const version = entry?.versions.find(item => item.id === id && item.hash === expectedHash);
+          return version ? { command: version.command, cwd: version.cwd } : null;
+        } catch { return null; }
+      }
+    : undefined;
   let usageEnabled = false;
   let toolRegistry: ToolRegistry | undefined;
   const toolMetadata = (name: string) => toolRegistry?.metadata(name);
   const workTasks = workspaceRoot === undefined || taskDocument === undefined
     ? undefined
-    : createWorkTaskStore(taskDocument, { workspace: workspaceRoot, executionRecords, toolMetadata });
+    : createWorkTaskStore(taskDocument, { workspace: workspaceRoot, executionRecords, toolMetadata, resolveRecipeCommand });
   const executionRecordAdapter = createExecutionRecordAdapter(store, executionRecords, workTasks, agentId => {
     const skill = externalSkills.find(item => item.agentId === agentId);
     return agentId === AUTO_CONSOLIDATION_AGENT_ID || skill?.kind === "memory-consolidate"
@@ -905,7 +916,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
           if (definition.id === PRIMARY_AGENT_ID && contextOverflow) contextCompactor?.reportedOverflow(contextOverflow.inputTokens);
           return routeModelContext(contextRoutes, { messages: await transcript.project(messages), signal, agentId: definition.id });
         },
-        beforeRunFinish: createWorkTaskFinishCheck({ workspaceRoot, executionRecords, workTasks, toolMetadata }),
+        beforeRunFinish: createWorkTaskFinishCheck({ workspaceRoot, executionRecords, workTasks, toolMetadata, resolveRecipeCommand }),
       } : {}),
       ...(extensions.beforeToolExecute ? {
         beforeToolExecute: foregroundHerdr
@@ -998,6 +1009,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
         currentRun.foreground = undefined;
       },
       ...(recipes ? { recipes } : {}),
+      ...(resolveRecipeCommand ? { resolveRecipeCommand } : {}),
       renderHome: renderFreshHome,
       registerNotificationRedraw: redraw => { redrawAfterModuleNotification = redraw; },
       subscribeShellProgress: listener => { shellProgressListeners.add(listener); return () => { shellProgressListeners.delete(listener); }; },

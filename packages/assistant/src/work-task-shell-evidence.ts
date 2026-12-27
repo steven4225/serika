@@ -78,3 +78,52 @@ export function shellCommand(tool: ExecutionToolRecord): TaskShellCommand | null
     return { command: input.command, cwd: (input.cwd as string | undefined) ?? "." };
   } catch { return null; }
 }
+
+const RECIPE_ID_PATTERN = /^[a-z][a-z0-9-]{0,47}$/;
+const RECIPE_HASH_PATTERN = /^[a-f0-9]{64}$/;
+
+export interface RecipeRunInput {
+  readonly id: string;
+  readonly expectedHash: string;
+}
+
+export type ResolveRecipeCommand = (
+  input: RecipeRunInput,
+) => Promise<TaskShellCommand | null> | TaskShellCommand | null;
+
+export function recipeRunInput(tool: ExecutionToolRecord): RecipeRunInput | null {
+  if (tool.toolName !== "recipe_run" || tool.inputTruncated || tool.inputPreview === null) return null;
+  try {
+    const input = JSON.parse(tool.inputPreview) as unknown;
+    if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+    const record = input as Record<string, unknown>;
+    if (Object.keys(record).length !== 2 || typeof record.id !== "string" || typeof record.expectedHash !== "string") return null;
+    if (!RECIPE_ID_PATTERN.test(record.id) || !RECIPE_HASH_PATTERN.test(record.expectedHash)) return null;
+    return { id: record.id, expectedHash: record.expectedHash };
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveToolShellCommand(
+  tool: ExecutionToolRecord,
+  resolveRecipeCommand?: ResolveRecipeCommand,
+): Promise<TaskShellCommand | null> {
+  if (tool.toolName === "shell_exec") return shellCommand(tool);
+  if (tool.toolName !== "recipe_run") return null;
+  const input = recipeRunInput(tool);
+  if (input === null || resolveRecipeCommand === undefined) return null;
+  try {
+    const resolved = await resolveRecipeCommand(input);
+    if (
+      !resolved ||
+      typeof resolved.command !== "string" ||
+      !resolved.command ||
+      typeof resolved.cwd !== "string" ||
+      !resolved.cwd
+    ) return null;
+    return { command: resolved.command, cwd: resolved.cwd };
+  } catch {
+    return null;
+  }
+}
