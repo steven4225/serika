@@ -960,6 +960,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
         ));
         if (result.ok) {
           result.value.modelCallLogWriteFailures = modelCallLog.writeFailures;
+          result.value.modelCallLogSummary = await modelCallLog.summarize({ threadId });
           result.value.lastPreparationSource = result.value.lastPreparation ? source : null;
           if (requestedContextBudget) result.value.requestedBudget = structuredClone(requestedContextBudget);
           if (modelCapacity) result.value.modelCapacity = structuredClone(modelCapacity);
