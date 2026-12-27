@@ -269,6 +269,7 @@ export async function startTaskWorker(args: readonly string[]): Promise<void> {
   const { modelAlias, model } = resolveAssistantModel(createScheduledDemoModel, process.env, {
     ...(workerConfig?.models ? { models: workerConfig.models } : {}),
     disableThinking: true,
+    includeBackground: false,
   });
   let todoistOptions: TodoistModuleOptions | undefined, todoistTimeZone: string | undefined;
   if (todoist) {

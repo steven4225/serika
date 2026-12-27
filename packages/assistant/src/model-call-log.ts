@@ -38,6 +38,8 @@ export interface ModelCallLogSummary {
   failedCalls: number;
   cancelledCalls: number;
   inFlightCalls: number;
+  notDispatchedCalls?: number;
+  unknownCalls?: number;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
@@ -300,6 +302,8 @@ export async function readModelCallLogSummary(
     if (finished.status === "returned") summary.completedCalls++;
     else if (finished.status === "failed") summary.failedCalls++;
     else if (finished.status === "cancelled") summary.cancelledCalls++;
+    else if (finished.status === "not_dispatched") summary.notDispatchedCalls = (summary.notDispatchedCalls ?? 0) + 1;
+    else if (finished.status === "unknown") summary.unknownCalls = (summary.unknownCalls ?? 0) + 1;
 
     const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = finished.usage;
     if (inputTokens !== undefined) {
@@ -340,7 +344,10 @@ export async function readModelCallLogSummary(
     calls.sort((a, b) => {
       const ta = Date.parse(a.startedAt);
       const tb = Date.parse(b.startedAt);
-      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+      const fa = Number.isFinite(ta) ? 0 : 1;
+      const fb = Number.isFinite(tb) ? 0 : 1;
+      if (fa !== fb) return fa - fb;
+      if (fa === 0 && ta !== tb) return ta - tb;
       return a.order - b.order;
     });
     for (let idx = 1; idx < calls.length; idx++) {

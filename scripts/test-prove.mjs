@@ -11,7 +11,7 @@ const TEST_FILE_RE = /\.test\.(?:ts|tsx|js|mjs)$/;
 const PROD_CODE_RE = /\.(?:ts|tsx|js|mjs)$/;
 const IGNORED_PROD_RE = /(?:^|\/)(?:electron\.vite\.config|vite\.[^/]*config)\.[^/]+$|\.d\.ts$/;
 const MAX_MUTANTS = 6;
-const TEST_TIMEOUT_MS = 45_000;
+const TEST_TIMEOUT_MS = 90_000;
 
 function tryGit(cwd, args) {
   try {

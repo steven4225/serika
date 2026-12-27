@@ -113,4 +113,16 @@ describe("createNoProgressGuard repeated error-loop detection", () => {
     const withNaN = errorPart("c1", "read_file", { offset: Number.NaN }, "ENOENT");
     assert.equal(await run("read_file", [user("u", "go"), asst("a1", withNaN), asst("a2", withNaN)]), undefined);
   });
+
+  it("does not trigger feedback or stop on repeated Chinese 未批准 errors", async () => {
+    for (const errorText of ["操作未批准", "未批准读取该文件", "工具调用未批准，请确认"]) {
+      const msgs = [
+        user("u", "go"),
+        asst("a1", errorPart("c1", "read_file", { path: "a.txt" }, errorText)),
+        asst("a2", errorPart("c2", "read_file", { path: "a.txt" }, errorText)),
+        asst("a3", errorPart("c3", "read_file", { path: "a.txt" }, errorText)),
+      ];
+      assert.equal(await run("read_file", msgs), undefined, `expected no trigger for: ${errorText}`);
+    }
+  });
 });

@@ -13,7 +13,7 @@ const window = 6;
 const nonLoopableErrorPattern = /(?:^|[^a-z0-9])(?:denied|not approved|cancelled|canceled|aborted|AbortError)(?=$|[^a-z0-9])/i;
 
 function isNonLoopableError(errorText: string): boolean {
-  return nonLoopableErrorPattern.test(errorText) || errorText.includes("拒绝") || errorText.includes("已取消");
+  return nonLoopableErrorPattern.test(errorText) || errorText.includes("拒绝") || errorText.includes("已取消") || errorText.includes("未批准");
 }
 
 function canonicalJson(value: unknown): string | undefined {

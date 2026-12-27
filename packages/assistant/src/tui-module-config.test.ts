@@ -109,6 +109,55 @@ describe("tui module config model routing & vision attachment gate", () => {
     assert.equal(same.model, same.backgroundModel);
   });
 
+  it("skips backgroundPreset credential resolution when includeBackground is false while keeping default and true fail-closed", async () => {
+    const models = {
+      activePreset: "main-think",
+      backgroundPreset: "bg-ds",
+      presets: [
+        { id: "main-think", provider: "command-code" as const, modelId: "deepseek/pro", contextWindowTokens: 128_000, thinking: "medium" as const },
+        { id: "bg-ds", provider: "deepseek" as const, modelId: "deepseek-chat", contextWindowTokens: 32_768 },
+      ],
+    };
+
+    // Default (omitted) and explicit true must fail closed when background provider key is missing.
+    assert.throws(
+      () => resolveAssistantModel(createDemoModel, { COMMAND_CODE_API_KEY: "cc-only" }, { models }),
+      /DEEPSEEK_API_KEY is required for background model preset bg-ds \(deepseek\)/,
+    );
+    assert.throws(
+      () => resolveAssistantModel(createDemoModel, { COMMAND_CODE_API_KEY: "cc-only" }, { models, includeBackground: true }),
+      /DEEPSEEK_API_KEY is required for background model preset bg-ds \(deepseek\)/,
+    );
+
+    // includeBackground: false succeeds without DEEPSEEK_API_KEY and only builds the active model.
+    const seen: string[] = [];
+    const workerModel = resolveAssistantModel(
+      createDemoModel,
+      { COMMAND_CODE_API_KEY: "cc-only" },
+      {
+        models,
+        disableThinking: true,
+        includeBackground: false,
+        fetch: async (_u, init) => {
+          const body = JSON.parse(String(init?.body)) as { model: string };
+          seen.push(body.model);
+          return sse("worker-ok");
+        },
+      },
+    );
+    assert.equal(workerModel.modelAlias, "command-code/main-think");
+    assert.equal(workerModel.modelId, "deepseek/pro");
+    assert.equal(workerModel.model, workerModel.backgroundModel);
+    await streamText({ model: workerModel.model, prompt: "run", maxRetries: 0 }).text;
+    assert.deepEqual(seen, ["deepseek/pro"]);
+
+    // Active provider key is still strictly required when includeBackground is false.
+    assert.throws(
+      () => resolveAssistantModel(createDemoModel, {}, { models, includeBackground: false }),
+      /COMMAND_CODE_API_KEY is required for model preset main-think \(command-code\)/,
+    );
+  });
+
   it("rejects image attachments immediately when supportsVision is false while allowing text attachments and leaving state untouched", async () => {
     const root = await makeDir();
     const cfgPath = join(root, "config.json");
