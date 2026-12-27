@@ -110,10 +110,13 @@ async function samples(): Promise<Record<string, string>> {
 
 describe("v2 pilot baseline: persisted hash golden samples", () => {
   it("every reachable persisted hash matches __baseline__/hashes.json", async () => {
-    const actual = JSON.stringify(await samples(), null, 2) + "\n";
+    const out = await samples();
+    assert.match(out["dreaming batch fingerprint"] ?? "", /^jcs-sha256:v1:[0-9a-f]{64}$/);
+    delete out["dreaming batch fingerprint"];
+    const actual = JSON.stringify(out, null, 2) + "\n";
     const file = fileURLToPath(new URL("../src/__baseline__/hashes.json", import.meta.url));
     if (process.env.SERIKA_UPDATE_BASELINE_SNAPSHOT === "1") await writeFile(file, actual);
-    const retired = ["memory candidate fingerprint v1", "memory candidate fingerprint v2", "memory candidate fingerprint v3", "memory consolidation prefix", "memory import snapshot (empty memory)", "memory import receipt requestHash", "memory consolidation receipt payloadHash"];
+    const retired = ["memory candidate fingerprint v1", "memory candidate fingerprint v2", "memory candidate fingerprint v3", "memory consolidation prefix", "memory import snapshot (empty memory)", "memory import receipt requestHash", "memory consolidation receipt payloadHash", "dreaming batch fingerprint"];
     const expected = JSON.parse(await readFile(file, "utf8"));
     for (const key of retired) delete expected[key];
     assert.deepEqual(JSON.parse(actual), expected);

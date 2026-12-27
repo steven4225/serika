@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, open, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, open, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
@@ -14,7 +15,11 @@ import { createAssistantController, type AssistantController } from "./assistant
 import { scheduleRegisteredSkill } from "./automation-scheduling.js";
 import { createCheckpointStore } from "./checkpoint-store.js";
 import { DirectoryAccess } from "./directory-access.js";
-import { createDreamingService, type DreamingBatch, type DreamingResult } from "./dreaming.js";
+import { createDreamingRunner } from "./dreaming-runner.js";
+import { createDreamingService, isExperienceProcessed, rollbackDreamingToV2, validateDreamingDocument, type DreamingBatch, type DreamingResult } from "./dreaming.js";
+import { createThreadBackground } from "./thread-background.js";
+import type { ContextCompactor } from "./context-compactor.js";
+import type { MemoryExtraction } from "./memory-extraction.js";
 import { createExecutionRecordStore, type ExecutionRecordStore, type ExecutionRunRecord } from "./execution-record-store.js";
 import { createMemoryStore } from "./memory-v7-store.js";
 import type { MemoryEntry, ScopedMemoryStore } from "./memory-types.js";
@@ -104,14 +109,14 @@ describe("host-managed dreaming experience skills", () => {
     injected.mock.restore();
     assert.equal(!unc.ok && unc.error.code, "DREAMING_COMMIT_UNCERTAIN");
     assert.equal(okVal(await f.service.commit(batch, resp(batch))).replayed, true);
-    assert.equal(okVal(await f.service.index("other")).length, 1);
+    assert.equal(okVal(await f.service.index()).length, 1);
 
     // Archive survives receipt pruning; withdrawing live acceptance suppresses skill
     const id = okVal(await f.service.overview()).skills[0]!.id;
     f.runs.clear();
-    assert.equal(okVal(await f.reopen().index("other")).length, 1);
+    assert.equal(okVal(await f.reopen().index()).length, 1);
     f.tasks[0]!.revision++; f.tasks[0]!.acceptance[0]!.status = "not_run";
-    assert.deepEqual(okVal(await f.reopen().index("other")), []);
+    assert.deepEqual(okVal(await f.reopen().index()), []);
     assert.equal(okVal(await f.reopen().overview()).skills[0]!.needsReview, true);
     assert.equal((await f.reopen().change({ id, expectedRevision: 1, action: "enable" })).ok, false);
 
@@ -128,7 +133,7 @@ describe("host-managed dreaming experience skills", () => {
     assert.equal((await ms.commit(bm, resp(bm, { instructions: "x".repeat(3073) }))).ok, false);
     const sid = okVal(await ms.commit(bm, resp(bm))).skillIds[0]!;
     mem = { ...mem, revision: 2, enabled: false };
-    assert.deepEqual(okVal(await ms.index("t")), []);
+    assert.deepEqual(okVal(await ms.index()), []);
     assert.equal((await ms.change({ id: sid, expectedRevision: 1, action: "enable" })).ok, false);
     // Serialized reflection commits
     const fs = await dreamFixture(), other = fs.reopen();
@@ -154,6 +159,329 @@ describe("host-managed dreaming experience skills", () => {
     fd.runs.get("run-ta")!.tools.push({ toolCallId: "u", toolName: "write_file", status: "unknown", requestedAt: "2026-10-01T00:00:00.000Z", startedAt: "2026-10-01T00:00:00.000Z", finishedAt: null, inputPreview: "{}", inputTruncated: false, resultPreview: null, resultTruncated: false, errorPreview: null, shell: null });
     assert.equal(okVal(await fd.service.overview()).pendingExperiences, 1);
     assert.equal(okVal(await fd.service.prepare()), null);
+  });
+
+  it("upgrades v2 store to v3 losslessly with .v2.bak backup, rejects v1, and rolls back cleanly", async () => {
+    const f = await dreamFixture();
+    const initial = okVal(await f.service.prepare())!;
+    const legacyHash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+    const legacyProcessed = initial.experiences.map((e) => legacyHash(e.source));
+    const legacyFp = legacyHash(initial.experiences.map((e) => e.source));
+    const v2Doc = {
+      version: 2,
+      skills: [{
+        id: "learned-v2", key: "recap-v2", revision: 1, title: "旧复盘", description: "旧方法",
+        recallTerms: ["复盘"], instructions: "先结论再步骤。",
+        sources: initial.experiences.map((e) => e.source), memoryDependencies: [],
+        createdAt: "2026-10-01T00:00:00.000Z", updatedAt: "2026-10-01T00:00:00.000Z",
+        enabled: true, needsReview: false, versions: [],
+      }],
+      processed: legacyProcessed,
+      batches: [{ fingerprint: legacyFp, skillIds: ["learned-v2"] }],
+      archive: [],
+    };
+    await mkdir(join(f.root, ".runloom"), { recursive: true });
+    await writeFile(f.filePath, JSON.stringify(v2Doc));
+    assert.equal(await rollbackDreamingToV2(f.filePath), false);
+
+    // v2 reads cleanly in-memory, rejects v1 and unknown versions
+    assert.throws(() => validateDreamingDocument({ version: 1, skills: [], processed: [], batches: [] }), /Unsupported/);
+    assert.throws(() => validateDreamingDocument({ version: 4, skills: [], processed: [], batches: [], archive: [], failedBatches: [] }), /Unsupported/);
+    const upgradedMem = validateDreamingDocument(v2Doc);
+    assert.equal(upgradedMem.version, 3);
+    assert.deepEqual(upgradedMem.failedBatches, []);
+    assert.equal(isExperienceProcessed(upgradedMem, initial.experiences[0]!.source), true);
+
+    // Already-processed v2 experiences are NEVER re-prepared
+    const reopened = f.reopen();
+    assert.equal(okVal(await reopened.overview()).pendingExperiences, 0);
+    assert.equal(okVal(await reopened.prepare()), null);
+
+    // First write creates .v2.bak (0o600) and upgrades file on disk to v3
+    const changed = okVal(await reopened.change({ id: "learned-v2", expectedRevision: 1, action: "disable" }));
+    assert.equal(changed.enabled, false);
+    const onDisk = JSON.parse(await readFile(f.filePath, "utf8")) as { version: number; failedBatches: unknown[] };
+    assert.equal(onDisk.version, 3);
+    assert.deepEqual(onDisk.failedBatches, []);
+    const bakRaw = await readFile(`${f.filePath}.v2.bak`, "utf8");
+    assert.deepEqual(JSON.parse(bakRaw), v2Doc);
+    if (process.platform !== "win32") {
+      assert.equal((await stat(`${f.filePath}.v2.bak`)).mode & 0o777, 0o600);
+    }
+
+    // Rollback restores exact v2 bytes
+    assert.equal(await rollbackDreamingToV2(f.filePath), true);
+    assert.deepEqual(JSON.parse(await readFile(f.filePath, "utf8")), v2Doc);
+
+    // Adversarial: symlink backup refused
+    const symRoot = await makeDir("serika-dream-sym-");
+    const symTarget = join(symRoot, "dreaming.json");
+    await writeFile(symTarget, JSON.stringify({ ...v2Doc, version: 3, failedBatches: [] }));
+    await writeFile(join(symRoot, "evil.json"), JSON.stringify(v2Doc));
+    await symlink(join(symRoot, "evil.json"), `${symTarget}.v2.bak`);
+    await assert.rejects(rollbackDreamingToV2(symTarget), /Symbolic links/);
+
+    // Adversarial: corrupt backup refused without clobbering v3 file
+    await rm(`${symTarget}.v2.bak`, { force: true });
+    await writeFile(`${symTarget}.v2.bak`, "{not-json");
+    await assert.rejects(rollbackDreamingToV2(symTarget), /not valid JSON/);
+  });
+
+  it("seals batch after 2 consecutive failures, unseals on new task, and rejects forged batches", async () => {
+    const f = await dreamFixture();
+    const b1 = okVal(await f.service.prepare())!;
+    assert.match(b1.fingerprint, /^jcs-sha256:v1:[0-9a-f]{64}$/);
+
+    // Forged batch rejected by recordFailure
+    const forged: DreamingBatch = { ...b1, fingerprint: `jcs-sha256:v1:${"a".repeat(64)}` };
+    const forgedRes = await f.service.recordFailure(forged, "FORGED");
+    assert.equal(forgedRes.ok, false);
+    if (!forgedRes.ok) assert.equal(forgedRes.error.code, "DREAMING_BATCH_INVALID");
+
+    // First failure does not seal
+    let calls = 0;
+    const runner = createDreamingRunner({
+      service: f.service,
+      enabled: true,
+      budget: { enabled: true, contextWindowTokens: 200_000, maxOutputTokens: 4_096, safetyMarginTokens: 8_192, keepRecentTokens: 8_192, summaryMaxOutputTokens: 2_048 },
+      model: new MockLanguageModelV3({
+        doGenerate: async () => {
+          calls += 1;
+          return { content: [{ type: "text", text: calls <= 2 ? "not-json" : resp(okVal(await f.service.prepare())!) }], finishReason: { unified: "stop", raw: undefined }, usage: { inputTokens: { total: 10, noCache: 10, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 10, text: 10, reasoning: undefined } }, warnings: [] };
+        },
+      }),
+    });
+    assert.equal((await runner.runOnce()).ok, false);
+    assert.equal((await runner.runOnce()).ok, false);
+    assert.equal(calls, 2);
+
+    // 3rd attempt sees sealed fingerprint and skips without calling model
+    const third = await runner.runOnce();
+    assert.equal(third.ok, true);
+    if (third.ok) assert.equal(third.value.skipped, true);
+    assert.equal(calls, 2);
+    assert.equal(okVal(await f.service.prepare()), null);
+
+    // Adding a new accepted task produces a new jcs-sha256:v1 fingerprint and succeeds
+    f.add("tc");
+    const freshBatch = okVal(await f.service.prepare())!;
+    assert.notEqual(freshBatch.fingerprint, b1.fingerprint);
+    assert.match(freshBatch.fingerprint, /^jcs-sha256:v1:[0-9a-f]{64}$/);
+    const unsealed = await runner.runOnce();
+    assert.equal(unsealed.ok, true);
+    if (unsealed.ok) {
+      assert.equal(unsealed.value.skipped, false);
+      assert.equal(unsealed.value.skillIds.length, 1);
+    }
+    assert.equal(calls, 3);
+    const saved = JSON.parse(await readFile(f.filePath, "utf8")) as { failedBatches: { fingerprint: string; failures: number }[] };
+    assert.equal(saved.failedBatches.some((x) => x.fingerprint === b1.fingerprint && x.failures === 2), true);
+  });
+
+  it("serializes ThreadBackground idle pipeline and preempts dreaming without calling recordFailure", async () => {
+    const f = await dreamFixture();
+    const events: string[] = [];
+    let overlap = false;
+    let active: string | null = null;
+    const enter = (name: string) => { if (active !== null) overlap = true; active = name; events.push(`${name}:start`); };
+    const exit = (name: string) => { if (active === name) active = null; events.push(`${name}:end`); };
+
+    let compPending = true;
+    const compactor = {
+      get pending() { return compPending; },
+      runPending: async () => { enter("compaction"); await delay(15); compPending = false; exit("compaction"); },
+      pause: async () => {},
+      close: async () => {},
+    } as unknown as ContextCompactor;
+
+    const extListeners = new Set<() => void>();
+    let extRunning = false;
+    let extTimer: ReturnType<typeof setTimeout> | undefined;
+    const extraction = {
+      idle: () => {
+        if (extRunning) return;
+        extRunning = true;
+        enter("extraction");
+        extTimer = setTimeout(() => { extRunning = false; exit("extraction"); for (const l of extListeners) l(); }, 20);
+      },
+      pause: async () => { clearTimeout(extTimer); extRunning = false; if (active === "extraction") active = null; },
+      close: async () => { clearTimeout(extTimer); extRunning = false; if (active === "extraction") active = null; },
+      subscribe: (l: () => void) => { extListeners.add(l); return () => extListeners.delete(l); },
+      diagnostics: () => ({ running: extRunning }),
+    } as unknown as MemoryExtraction;
+
+    const model = new MockLanguageModelV3({
+      doGenerate: async () => {
+        enter("dreaming");
+        await delay(10);
+        const batch = okVal(await f.service.prepare())!;
+        exit("dreaming");
+        return { content: [{ type: "text", text: resp(batch) }], finishReason: { unified: "stop", raw: undefined }, usage: { inputTokens: { total: 10, noCache: 10, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 10, text: 10, reasoning: undefined } }, warnings: [] };
+      },
+    });
+    const runner = createDreamingRunner({
+      service: f.service, enabled: true, model,
+      budget: { enabled: true, contextWindowTokens: 200_000, maxOutputTokens: 4_096, safetyMarginTokens: 8_192, keepRecentTokens: 8_192, summaryMaxOutputTokens: 2_048 },
+    });
+    const bg = createThreadBackground(compactor, extraction, runner);
+    bg.idle();
+    const deadline = Date.now() + 5_000;
+    while (okVal(await f.service.overview()).skills.length === 0 && Date.now() < deadline) await delay(10);
+    await bg.close();
+    assert.equal(overlap, false);
+    assert.deepEqual(events, ["compaction:start", "compaction:end", "extraction:start", "extraction:end", "dreaming:start", "dreaming:end"]);
+
+    // Preemption during in-flight dreaming must NOT call recordFailure
+    const fp = await dreamFixture();
+    let startedResolve!: () => void;
+    const started = new Promise<void>((resolve) => { startedResolve = resolve; });
+    let recordFailureCalls = 0;
+    const wrapped: typeof fp.service = {
+      ...fp.service,
+      recordFailure: async (...args) => { recordFailureCalls += 1; return fp.service.recordFailure(...args); },
+    };
+    const slowRunner = createDreamingRunner({
+      service: wrapped, enabled: true,
+      budget: { enabled: true, contextWindowTokens: 200_000, maxOutputTokens: 4_096, safetyMarginTokens: 8_192, keepRecentTokens: 8_192, summaryMaxOutputTokens: 2_048 },
+      model: new MockLanguageModelV3({
+        doGenerate: async ({ abortSignal }) => {
+          startedResolve();
+          await new Promise<void>((_resolve, reject) => {
+            abortSignal?.addEventListener("abort", () => reject(abortSignal.reason ?? new Error("aborted")), { once: true });
+          });
+          throw new Error("unreachable");
+        },
+      }),
+    });
+    const slowBg = createThreadBackground(undefined, undefined, slowRunner);
+    slowBg.idle();
+    await started;
+    await slowBg.pause();
+    await slowBg.close();
+    assert.equal(recordFailureCalls, 0);
+    await assert.rejects(readFile(fp.filePath), { code: "ENOENT" });
+  });
+
+  it("enforces 32K vs 200K context window budgets without crashing or failing batches", async () => {
+    const f = await dreamFixture();
+    f.tasks[0]!.delivery!.summary = "复盘总结".repeat(120);
+    f.tasks[1]!.delivery!.summary = "步骤说明".repeat(120);
+    let modelCalls = 0;
+    const makeRunner = (contextWindowTokens: number) => createDreamingRunner({
+      service: f.service, enabled: true,
+      budget: { enabled: true, contextWindowTokens, maxOutputTokens: 4_096, safetyMarginTokens: 2_048, keepRecentTokens: 4_096, summaryMaxOutputTokens: 2_048 },
+      model: new MockLanguageModelV3({
+        doGenerate: async () => {
+          modelCalls += 1;
+          const batch = okVal(await f.service.prepare())!;
+          return { content: [{ type: "text", text: resp(batch) }], finishReason: { unified: "stop", raw: undefined }, usage: { inputTokens: { total: 10, noCache: 10, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 10, text: 10, reasoning: undefined } }, warnings: [] };
+        },
+      }),
+    });
+
+    // Tight 32K budget where reserved output leaves insufficient room -> skips cleanly with 0 model calls
+    const tight32k = createDreamingRunner({
+      service: f.service, enabled: true,
+      budget: { enabled: true, contextWindowTokens: 32_768, maxOutputTokens: 20_000, safetyMarginTokens: 10_000, keepRecentTokens: 1_024, summaryMaxOutputTokens: 2_000 },
+      model: new MockLanguageModelV3({
+        doGenerate: async () => { modelCalls += 1; throw new Error("should not call model at oversized 32K"); },
+      }),
+    });
+    const skipped = await tight32k.runOnce();
+    assert.equal(skipped.ok, true);
+    if (skipped.ok) assert.equal(skipped.value.skipped, true);
+    assert.equal(modelCalls, 0);
+
+    // 200K budget succeeds cleanly
+    const wide = makeRunner(200_000);
+    const learned = await wide.runOnce();
+    assert.equal(learned.ok, true);
+    if (learned.ok) {
+      assert.equal(learned.value.skipped, false);
+      assert.equal(learned.value.skillIds.length, 1);
+    }
+    assert.equal(modelCalls, 1);
+
+    // Pre-aborted signal returns DREAMING_CANCELLED without calling model or recordFailure
+    const preAborted = new AbortController();
+    preAborted.abort(new Error("already aborted"));
+    const cancelRes = await wide.runOnce(preAborted.signal);
+    assert.equal(cancelRes.ok, false);
+    if (!cancelRes.ok) assert.equal(cancelRes.error.code, "DREAMING_CANCELLED");
+    assert.equal(modelCalls, 1);
+  });
+
+  it("wires dreamingEnabled in createRuntimeApp and enforces disabled/enabled/preempted controller controls", async () => {
+    const root = await makeDir("serika-dream-app-"), ws = join(root, "ws");
+    await mkdir(ws);
+    const cfg = join(root, "config.json");
+    const model = new MockLanguageModelV3({ doStream: async () => streamOf() });
+
+    // Disabled via automation.dreaming.enabled: false
+    await writeFile(cfg, JSON.stringify({
+      version: 2,
+      authorizedDirectories: [{ path: ws, access: "readwrite" }],
+      modules: { task: { enabled: true } },
+      automation: { dreaming: { enabled: false } },
+    }));
+    const disabledApp = await createRuntimeApp({
+      directory: join(root, "tr-off"),
+      assistant: { dataDirectory: join(ws, ".runloom"), threadId: "t-off", configPath: cfg },
+      modelAlias: "s", model, env: {}, cwd: root, output: new PassThrough().resume(),
+    });
+    const disabledCtrl = createAssistantController(disabledApp);
+    try {
+      assert.equal(disabledApp.dreamingEnabled, false);
+      const ov = await disabledCtrl.dreaming.getOverview();
+      assert.equal(ov.ok, true);
+      if (ov.ok) assert.equal(ov.value.enabled, false);
+      const d = await disabledCtrl.dreaming.dream();
+      assert.equal(d.ok, false);
+      if (!d.ok) assert.equal(d.error.code, "DREAMING_DISABLED");
+    } finally { await disabledCtrl.shutdown(); }
+
+    // Default enabled when omitted
+    await writeFile(cfg, JSON.stringify({
+      version: 2,
+      authorizedDirectories: [{ path: ws, access: "readwrite" }],
+      modules: { task: { enabled: true } },
+    }));
+    const enabledApp = await createRuntimeApp({
+      directory: join(root, "tr-on"),
+      assistant: { dataDirectory: join(ws, ".runloom"), threadId: "t-on", configPath: cfg },
+      modelAlias: "s", model, env: {}, cwd: root, output: new PassThrough().resume(),
+    });
+    const enabledCtrl = createAssistantController(enabledApp);
+    try {
+      assert.equal(enabledApp.dreamingEnabled, true);
+      const ov = await enabledCtrl.dreaming.getOverview();
+      assert.equal(ov.ok, true);
+      if (ov.ok) assert.equal(ov.value.enabled, true);
+      const d = await enabledCtrl.dreaming.dream();
+      assert.equal(d.ok, true);
+      if (d.ok) assert.equal(d.value.runId, "skipped");
+    } finally { await enabledCtrl.shutdown(); }
+
+    // Immediate pause before extraction runs never invokes dreaming
+    let dreamingCalled = false;
+    const fakeExt = {
+      idle: () => {},
+      pause: async () => {},
+      close: async () => {},
+      subscribe: () => () => {},
+      diagnostics: () => ({ running: true }),
+    } as unknown as MemoryExtraction;
+    const fakeRunner = {
+      runOnce: async () => { dreamingCalled = true; return { ok: true as const, value: { skillIds: [], skipped: true } }; },
+      idle: () => {},
+      pause: async () => {},
+      close: async () => {},
+    };
+    const bg = createThreadBackground(undefined, fakeExt, fakeRunner);
+    bg.idle();
+    await bg.pause();
+    await bg.close();
+    assert.equal(dreamingCalled, false);
   });
 });
 

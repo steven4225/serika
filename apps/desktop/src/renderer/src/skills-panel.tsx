@@ -606,8 +606,22 @@ function DreamingPanel({ busy, identity, refreshSequence }: { busy: boolean; ide
   };
 
   return <section className="card" aria-label="经验学习">
-    <div className="card-head"><span>经验学习</span><button type="button" className="btn-secondary" disabled={loading || working} onClick={() => void reload()}>刷新经验</button></div>
-    <p className="hint">新方法提炼已暂停；已有方法通过固定索引按需读取。</p>
+    <div className="card-head">
+      <span>经验学习</span>
+      <div className="memory-actions">
+        {view?.enabled && view.pendingExperiences >= 2 ? (
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={busy || loading || working}
+            onClick={() => void act("dream", () => window.runloom.dream(), "已完成一次经验提炼，请查看下方方法列表。")}
+          >立即提炼</button>
+        ) : null}
+        <button type="button" className="btn-secondary" disabled={loading || working} onClick={() => void reload()}>刷新经验</button>
+      </div>
+    </div>
+    <p className="hint">{view?.enabled ? `空闲时自动从已验收任务中提炼可复用方法（待处理 ${view.pendingExperiences} 条，已处理 ${view.processedExperiences} 条）。` : "新方法提炼已暂停；已有方法通过固定索引按需读取。"}</p>
+    {actionError?.id === "dream" ? <FailureAlert text={actionError.text} /> : null}
     {loading ? <p role="status">正在读取经验…</p> : null}
     {error ? <FailureAlert text={error} /> : null}
     {notice ? <p role="status">{notice}</p> : null}

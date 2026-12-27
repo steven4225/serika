@@ -12,7 +12,7 @@ export function memoryReadTools(options: { store: ScopedMemoryStore | undefined;
       execute: async ({ id, query }, { abortSignal }) => {
         const signal = abortSignal ?? new AbortController().signal;
         if (id?.startsWith("method:")) {
-          const result = await options.dreaming?.read(id.slice(7), options.threadId, signal);
+          const result = await options.dreaming?.read(id.slice(7), signal);
           return result?.ok ? { ok: true, id, title: result.value.title, instructions: result.value.instructions } : result ?? { ok: false, error: { code: "NOT_FOUND", message: "Method unavailable" } };
         }
         if (!options.store) return { ok: false, error: { code: "MEMORY_DISABLED", message: "Memory unavailable" } };
