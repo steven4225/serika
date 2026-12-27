@@ -1,14 +1,25 @@
-import React, { isValidElement, memo, useRef, useState, type ReactNode } from "react";
+import React, { Children, cloneElement, isValidElement, memo, useRef, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
-type CodeTokenKind = "plain" | "comment" | "string" | "keyword" | "number" | "property";
+type CodeTokenKind = "plain" | "comment" | "string" | "keyword" | "number" | "property" | "diff-add" | "diff-del" | "diff-hunk";
+type CalloutKind = "note" | "tip" | "important" | "warning" | "caution";
+
+const CALLOUT_LABELS: Record<CalloutKind, string> = {
+  note: "说明",
+  tip: "提示",
+  important: "重要",
+  warning: "注意",
+  caution: "警示",
+};
+
+const CALLOUT_PATTERN = /^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]*\r?\n|$)/i;
 
 const LANGUAGE_LABELS: Record<string, string> = {
   ts: "TypeScript", tsx: "TSX", typescript: "TypeScript", js: "JavaScript", jsx: "JSX", javascript: "JavaScript", mjs: "JavaScript", cjs: "JavaScript",
   json: "JSON", jsonc: "JSON", sh: "Shell", bash: "Bash", zsh: "Zsh", shell: "Shell", py: "Python", python: "Python",
   css: "CSS", scss: "SCSS", html: "HTML", xml: "XML", svg: "SVG", sql: "SQL", yaml: "YAML", yml: "YAML", toml: "TOML",
-  rs: "Rust", rust: "Rust", go: "Go", md: "Markdown", markdown: "Markdown", diff: "Diff",
+  rs: "Rust", rust: "Rust", go: "Go", md: "Markdown", markdown: "Markdown", diff: "Diff", patch: "Diff",
 };
 
 const KEYWORDS: Record<string, ReadonlySet<string>> = {
@@ -34,9 +45,29 @@ function keywordFamily(language: string) {
   return language === "go" ? { words: KEYWORDS.go!, hashComment: false, slashComment: true } : null;
 }
 
+function tokenizeDiff(source: string): { kind: CodeTokenKind; text: string }[] {
+  const tokens: { kind: CodeTokenKind; text: string }[] = [];
+  let offset = 0;
+  while (offset < source.length) {
+    const nl = source.indexOf("\n", offset);
+    const end = nl === -1 ? source.length : nl + 1;
+    const line = source.slice(offset, end);
+    let kind: CodeTokenKind = "plain";
+    if (line.startsWith("@@")) kind = "diff-hunk";
+    else if (line.startsWith("---") || line.startsWith("+++") || line.startsWith("diff --git") || line.startsWith("index ")) kind = "comment";
+    else if (line.startsWith("+")) kind = "diff-add";
+    else if (line.startsWith("-")) kind = "diff-del";
+    tokens.push({ kind, text: line });
+    offset = end;
+  }
+  return tokens;
+}
+
 export function tokenizeCode(source: string, language: string): { kind: CodeTokenKind; text: string }[] {
+  if (!source) return [];
+  if (language === "diff" || language === "patch") return tokenizeDiff(source);
   const family = keywordFamily(language);
-  if (!family || !source) return source ? [{ kind: "plain", text: source }] : [];
+  if (!family) return [{ kind: "plain", text: source }];
   const pattern = family.slashComment
     ? /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`|\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_$][A-Za-z0-9_$]*\b/g
     : family.hashComment
@@ -100,6 +131,36 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   </div>;
 }
 
+export function parseMarkdownCallout(text: string): { kind: CalloutKind; label: string; rest: string } | null {
+  const match = CALLOUT_PATTERN.exec(text);
+  if (!match) return null;
+  const kind = match[1]!.toLowerCase() as CalloutKind;
+  return { kind, label: CALLOUT_LABELS[kind], rest: text.slice(match[0].length) };
+}
+
+function extractCallout(children: ReactNode): { kind: CalloutKind; label: string; body: ReactNode[] } | null {
+  const items = Children.toArray(children);
+  const firstIndex = items.findIndex((item) => typeof item !== "string" || item.trim() !== "");
+  if (firstIndex === -1) return null;
+  const first = items[firstIndex];
+  if (!isValidElement<{ children?: ReactNode }>(first) || first.type !== "p") return null;
+
+  const pChildren = Children.toArray(first.props.children);
+  const firstText = pChildren[0];
+  if (typeof firstText !== "string") return null;
+  const callout = parseMarkdownCallout(firstText);
+  if (!callout) return null;
+
+  const remainingPChildren = callout.rest ? [callout.rest, ...pChildren.slice(1)] : pChildren.slice(1);
+  const body = items.slice();
+  if (remainingPChildren.length > 0) {
+    body[firstIndex] = cloneElement(first, undefined, ...remainingPChildren);
+  } else {
+    body.splice(firstIndex, 1);
+  }
+  return { kind: callout.kind, label: callout.label, body };
+}
+
 export const MessageContent = memo(function MessageContent({ text }: { text: string }) {
   return <div className="message-content">
     <Markdown
@@ -111,6 +172,14 @@ export const MessageContent = memo(function MessageContent({ text }: { text: str
         img: ({ alt }) => <span className="media-placeholder">图片：{alt || "未显示（不会自动加载外部图片）"}</span>,
         table: ({ children }) => <div className="table-scroll"><table>{children}</table></div>,
         pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+        blockquote: ({ children }) => {
+          const callout = extractCallout(children);
+          if (!callout) return <blockquote className="md-quote">{children}</blockquote>;
+          return <aside className={`md-callout md-callout-${callout.kind}`} role="note">
+            <div className="md-callout-title">{callout.label}</div>
+            <div className="md-callout-body">{callout.body}</div>
+          </aside>;
+        },
       }}
     >
       {text}

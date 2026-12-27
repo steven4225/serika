@@ -21,7 +21,7 @@ import {
 import { ApprovalCard } from "./approval.js";
 import { emptyLiveRun, finishRun, resultRow, rowsFromHistory, type ConversationRow, type ToolRow } from "./conversation.js";
 import { SerikaPersona } from "./icons.js";
-import { MessageContent, markdownUrl, tokenizeCode } from "./markdown.js";
+import { MessageContent, markdownUrl, parseMarkdownCallout, tokenizeCode } from "./markdown.js";
 import {
   ErrorBanner,
   FailureAlert,
@@ -422,5 +422,107 @@ describe("RuntimeStore state transitions, receipts, history pagination, and star
     assert.equal(presentFailure("SKILL_EXECUTION_FAILED").summary, "这次没有做完。");
     assert.doesNotMatch(renderToStaticMarkup(createElement(ErrorBanner, { message: "SKILL_EXECUTION_FAILED" })).split("<details")[0]!, /SKILL_/);
     assert.match(renderToStaticMarkup(createElement(FailureAlert, { text: "MEMORY_FILE_INVALID: bad" })), /记忆暂时读不出来/);
+  });
+});
+
+describe("Markdown GFM callouts and diff/patch tokenization", () => {
+  it("renders all five GitHub callouts with Chinese labels, keeps normal/malformed blockquotes, and blocks embedded XSS", () => {
+    const cases = [
+      { marker: "NOTE", kind: "note", label: "说明", body: "普通说明内容" },
+      { marker: "tip", kind: "tip", label: "提示", body: "大小写不敏感提示" },
+      { marker: "IMPORTANT", kind: "important", label: "重要", body: "必须先看" },
+      { marker: "WARNING", kind: "warning", label: "注意", body: "留意风险" },
+      { marker: "CAUTION", kind: "caution", label: "警示", body: "危险操作" },
+    ] as const;
+
+    for (const c of cases) {
+      const html = renderToStaticMarkup(createElement(MessageContent, {
+        text: `> [!${c.marker}]\n> ${c.body}`,
+      }));
+      assert.match(html, new RegExp(`<aside class="md-callout md-callout-${c.kind}" role="note">`));
+      assert.match(html, new RegExp(`<div class="md-callout-title">${c.label}</div>`));
+      assert.match(html, new RegExp(`<div class="md-callout-body">[\\s\\S]*${c.body}[\\s\\S]*</div></aside>`));
+      assert.doesNotMatch(html, new RegExp(`\\[!${c.marker}\\]`, "i"));
+    }
+
+    const spacedCallout = renderToStaticMarkup(createElement(MessageContent, {
+      text: "> [!TIP]   \n>\n> 第一段\n>\n> 第二段",
+    }));
+    assert.match(spacedCallout, /<aside class="md-callout md-callout-tip" role="note">[\s\S]*<p>第一段<\/p>[\s\S]*<p>第二段<\/p>/);
+    assert.doesNotMatch(spacedCallout, /<p><\/p>/);
+
+    const normalQuote = renderToStaticMarkup(createElement(MessageContent, { text: "> 普通引用" }));
+    assert.match(normalQuote, /<blockquote class="md-quote">[\s\S]*普通引用[\s\S]*<\/blockquote>/);
+    assert.doesNotMatch(normalQuote, /md-callout/);
+
+    const unknownQuote = renderToStaticMarkup(createElement(MessageContent, { text: "> [!UNKNOWN]\n> 保持普通引用" }));
+    assert.match(unknownQuote, /<blockquote class="md-quote">[\s\S]*\[!UNKNOWN\][\s\S]*<\/blockquote>/);
+    assert.doesNotMatch(unknownQuote, /md-callout/);
+
+    assert.equal(parseMarkdownCallout("[!NOTE] inline text"), null);
+    assert.equal(parseMarkdownCallout("[!UNKNOWN]\nbody"), null);
+    assert.deepEqual(parseMarkdownCallout("  [!WARNING] \r\n正文"), { kind: "warning", label: "注意", rest: "正文" });
+
+    const xssCallout = renderToStaticMarkup(createElement(MessageContent, {
+      text: "> [!CAUTION]\n> <script>alert(1)</script>\n> [x](javascript:alert(1))",
+    }));
+    assert.match(xssCallout, /md-callout-caution/);
+    assert.doesNotMatch(xssCallout, /<script|javascript:/i);
+  });
+
+  it("highlights diff/patch lines accurately, preserves byte-exact text, and scales linearly on 20,000 lines", () => {
+    const sample = [
+      "diff --git a/a.ts b/a.ts",
+      "index 1111111..2222222 100644",
+      "--- a/a.ts",
+      "+++ b/a.ts",
+      "@@ -1,3 +1,4 @@",
+      " const a = 1;",
+      "-const b = 2;",
+      "+const b = 3;",
+      "+const c = 4;",
+    ].join("\n");
+
+    for (const lang of ["diff", "patch"]) {
+      const tokens = tokenizeCode(sample, lang);
+      assert.equal(tokens.map((t) => t.text).join(""), sample);
+      assert.deepEqual(tokens.map((t) => t.kind), [
+        "comment",
+        "comment",
+        "comment",
+        "comment",
+        "diff-hunk",
+        "plain",
+        "diff-del",
+        "diff-add",
+        "diff-add",
+      ]);
+    }
+
+    const diffHtml = renderToStaticMarkup(createElement(MessageContent, {
+      text: `\`\`\`diff\n${sample}\n\`\`\``,
+    }));
+    assert.match(diffHtml, /class="tok-comment">--- a\/a\.ts\n<\/span>/);
+    assert.match(diffHtml, /class="tok-comment">\+\+\+ b\/a\.ts\n<\/span>/);
+    assert.match(diffHtml, /class="tok-diff-hunk">@@ -1,3 \+1,4 @@\n<\/span>/);
+    assert.match(diffHtml, /class="tok-diff-del">-const b = 2;\n<\/span>/);
+    assert.match(diffHtml, /class="tok-diff-add">\+const b = 3;\n<\/span>/);
+
+    const lines: string[] = [];
+    for (let i = 0; i < 20_000; i += 1) {
+      const mod = i % 5;
+      if (mod === 0) lines.push(`@@ -${i},1 +${i},1 @@ ${"x".repeat(40)}`);
+      else if (mod === 1) lines.push(`--- a/file-${i}.ts`);
+      else if (mod === 2) lines.push(`+++ b/file-${i}.ts`);
+      else if (mod === 3) lines.push(`-removed line ${i}`);
+      else lines.push(`+added line ${i}`);
+    }
+    const largeDiff = lines.join("\r\n");
+    const t0 = performance.now();
+    const largeTokens = tokenizeCode(largeDiff, "diff");
+    const elapsedMs = performance.now() - t0;
+    assert.equal(elapsedMs < 150, true, `expected <150ms, got ${elapsedMs.toFixed(1)}ms`);
+    assert.equal(largeTokens.length, 20_000);
+    assert.equal(largeTokens.map((t) => t.text).join(""), largeDiff);
   });
 });
