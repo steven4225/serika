@@ -1060,4 +1060,127 @@ describe("Telegram mobile UX & inbound attachments", () => {
     const proseCard = telegramApprovalText("shell_exec", "命令说明：若包含 允许覆盖？ [y/n]", "ABCDEF1234");
     assert.equal(proseCard.includes("允许覆盖？ [y/n]"), true);
   });
+
+  it("renders blockquotes, callouts, task lists, and safe code language tags with balanced chunks", () => {
+    const assertBalancedTelegramHtml = (html: string) => {
+      assert.equal(html.length <= 4096, true, `chunk exceeded 4096 chars: ${html.length}`);
+      const stack: string[] = [];
+      for (const match of html.matchAll(/<(\/?)([a-z]+)(?:\s[^>]*)?>/g)) {
+        const closing = match[1] === "/";
+        const tag = match[2]!;
+        if (closing) {
+          assert.equal(stack.pop(), tag, `mismatched closing tag </${tag}> in ${html}`);
+        } else {
+          if (tag === "blockquote") {
+            assert.equal(stack.includes("blockquote"), false, `nested <blockquote> in ${html}`);
+          }
+          if (tag === "pre") {
+            assert.equal(stack.includes("blockquote"), false, `<pre> inside <blockquote> in ${html}`);
+          }
+          stack.push(tag);
+        }
+      }
+      assert.deepEqual(stack, [], `unclosed tags in ${html}`);
+    };
+
+    const [quote] = telegramParts("> 引用");
+    assert.equal(quote, "<blockquote>引用</blockquote>");
+    assertBalancedTelegramHtml(quote!);
+
+    const [callout] = telegramParts("> [!TIP]\n> 记得备份");
+    assert.equal(callout, "<blockquote><b>提示</b>\n记得备份</blockquote>");
+    assert.equal(callout!.includes("[!TIP]"), false);
+    assertBalancedTelegramHtml(callout!);
+
+    const expectedCallouts: Array<[string, string]> = [
+      ["NOTE", "说明"],
+      ["TIP", "提示"],
+      ["IMPORTANT", "重要"],
+      ["WARNING", "注意"],
+      ["CAUTION", "警示"],
+    ];
+    for (const [kind, label] of expectedCallouts) {
+      const [html] = telegramParts(`> [!${kind}]\n>\n> 内容`);
+      assert.equal(html, `<blockquote><b>${label}</b>\n内容</blockquote>`);
+      assertBalancedTelegramHtml(html!);
+    }
+
+    const [calloutOnly] = telegramParts("> [!WARNING]");
+    assert.equal(calloutOnly, "<blockquote><b>注意</b></blockquote>");
+    assertBalancedTelegramHtml(calloutOnly!);
+
+    const [inlineNonCallout] = telegramParts("> [!TIP] 同一行文字");
+    assert.equal(inlineNonCallout, "<blockquote>[!TIP] 同一行文字</blockquote>");
+    assertBalancedTelegramHtml(inlineNonCallout!);
+
+    const [nested] = telegramParts("> 外层\n> > 内层");
+    assert.equal(nested!.includes("<blockquote><blockquote>"), false);
+    assert.equal(nested, "<blockquote>外层\n\n› 内层</blockquote>");
+    assertBalancedTelegramHtml(nested!);
+
+    const [escaped] = telegramParts("> [坏](javascript:alert(1)) <script>alert(1)</script>");
+    assert.equal(escaped!.includes("<script>"), false);
+    assert.equal(escaped!.includes("<a "), false);
+    assert.equal(escaped!.includes("javascript:"), false);
+    assert.equal(escaped!.includes("&lt;script&gt;alert(1)&lt;/script&gt;"), true);
+    assert.equal(escaped!.includes("坏"), true);
+    assertBalancedTelegramHtml(escaped!);
+
+    // Leading <script> forms a CommonMark HTML block; raw HTML and markdown text on that line must stay escaped.
+    const [htmlBlockQuote] = telegramParts("> <script>alert(1)</script> [坏](javascript:alert(1))");
+    assert.equal(htmlBlockQuote!.includes("<script>"), false);
+    assert.equal(htmlBlockQuote!.includes("<a "), false);
+    assert.equal(htmlBlockQuote!.includes("&lt;script&gt;alert(1)&lt;/script&gt;"), true);
+    assertBalancedTelegramHtml(htmlBlockQuote!);
+
+    const [codeInQuote] = telegramParts("> ```js\n> const a = 1;\n> ```");
+    assert.equal(codeInQuote!.includes("<pre>"), false);
+    assert.equal(codeInQuote, "<blockquote><code>const a = 1;</code></blockquote>");
+    assertBalancedTelegramHtml(codeInQuote!);
+
+    const [richQuote] = telegramParts("> **粗体** *斜体* ~~删除~~ [链](https://example.com)");
+    assert.equal(
+      richQuote,
+      '<blockquote><b>粗体</b> <i>斜体</i> <s>删除</s> <a href="https://example.com/">链</a></blockquote>',
+    );
+    assertBalancedTelegramHtml(richQuote!);
+
+    const [tasks] = telegramParts("- [x] 已完成\n- [ ] 待办\n- 普通项");
+    assert.equal(tasks!.includes("☑ 已完成"), true);
+    assert.equal(tasks!.includes("☐ 待办"), true);
+    assert.equal(tasks!.includes("• 普通项"), true);
+
+    const [ordered] = telegramParts("3. 第三项\n4. 第四项");
+    assert.equal(ordered!.includes("3. 第三项"), true);
+    assert.equal(ordered!.includes("4. 第四项"), true);
+
+    const [tsCode] = telegramParts("```ts\nconst x = 1 < 2;\n```");
+    assert.equal(tsCode, '<pre><code class="language-ts">const x = 1 &lt; 2;</code></pre>');
+    assertBalancedTelegramHtml(tsCode!);
+
+    const [badLangCode] = telegramParts('```ts"><script>\nconst x = 1;\n```');
+    assert.equal(badLangCode, "<pre>const x = 1;</pre>");
+    assert.equal(badLangCode!.includes("<script>"), false);
+    assert.equal(badLangCode!.includes("language-"), false);
+    assertBalancedTelegramHtml(badLangCode!);
+
+    const [plainCode] = telegramParts("```\nplain\n```");
+    assert.equal(plainCode, "<pre>plain</pre>");
+
+    const longPyChunks = telegramParts(`\`\`\`python\n${"print('hello')\n".repeat(450)}\`\`\``);
+    assert.equal(longPyChunks.length > 1, true);
+    for (const chunk of longPyChunks) {
+      assertBalancedTelegramHtml(chunk);
+      assert.equal(chunk.includes('<pre><code class="language-python">'), true);
+      assert.equal(chunk.includes("</code></pre>"), true);
+    }
+
+    const longQuoteChunks = telegramParts(`> ${"引用内容".repeat(1500)}`);
+    assert.equal(longQuoteChunks.length > 1, true);
+    for (const chunk of longQuoteChunks) {
+      assertBalancedTelegramHtml(chunk);
+      assert.equal(chunk.includes("<blockquote>"), true);
+      assert.equal(chunk.includes("</blockquote>"), true);
+    }
+  });
 });
