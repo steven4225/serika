@@ -13,7 +13,7 @@
 ## 2. 协作流程与停下确认边界
 
 - **分支与一张脸原则**：所有工作从最新 `origin/main` 开干净分支或隔离 worktree，提 PR 到 `main` 由用户合并；不直推 `main`、不强推（回退用 `git revert`），`legacy-main` 只读不碰。一个 PR 只改一个清晰切面，无关缺口记入 `docs/v2-pilot/pending.md`。
-- **日用与仓库卫生**：真实 `~/.serika` 全程只读，不重启用户正在运行的日用进程；不提交日志、截图、`docs/v2-pilot/evidence/**`、密钥、`.env` 或 `evals/inbox/`；付费真实模型调用须先获用户授权，用完即删临时 env。
+- **本机部署与仓库卫生**：单测与破坏负例始终走临时隔离 Home，不直接手改或删 `~/.serika` 数据文件；改动合入 `main` 后默认在空闲时构建发布到本机正式入口（`~/Applications/Serika-releases/` 切流或 `pnpm desktop:upgrade`，保留回滚入口，涉及存储格式升级先备份 `~/.serika`）并做真机实测。不提交日志、截图、`docs/v2-pilot/evidence/**`、密钥、`.env` 或 `evals/inbox/`；付费真实模型调用须先获用户授权，用完即删临时 env。
 - **何时必须停下来问**：未经确认的权限放宽、数据格式/迁移、未知副作用与回执/verifier 语义、稳定落盘 hash 或大幅用户可见行为变更；测试或构建失败且查不清原因时直接报告阻塞。新增产品代码超 400 行时在 PR 说明写清职责拆法。
 
 ## 3. 架构分层与写码规矩
