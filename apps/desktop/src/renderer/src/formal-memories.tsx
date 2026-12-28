@@ -118,8 +118,8 @@ export function MemoryExtractionFailures({ maintenance }: { maintenance: MemoryM
   </details>;
 }
 
-export function MemoryExtractionFailureHistory({ enabled, refreshToken, busy }: { enabled: boolean; refreshToken: number; busy: boolean }) {
-  const [maintenance, setMaintenance] = useState<MemoryMaintenance | null>(null);
+export function MemoryExtractionFailureHistory({ enabled, refreshToken, busy, initialMaintenance = null }: { enabled: boolean; refreshToken: number; busy: boolean; initialMaintenance?: MemoryMaintenance | null | undefined }) {
+  const [maintenance, setMaintenance] = useState<MemoryMaintenance | null>(enabled ? initialMaintenance : null);
   useEffect(() => {
     let current = true;
     if (!enabled) {
@@ -243,7 +243,7 @@ export function detailWriteIsStale(started: { request: number; id: string | null
   return started.request !== now.request || started.id !== now.id;
 }
 
-export function FormalMemories({ enabled, controllerIdle, refreshToken }: { enabled: boolean; controllerIdle: boolean; refreshToken: number; managementOnly?: boolean }) {
+export function FormalMemories({ enabled, controllerIdle, refreshToken }: { enabled: boolean; controllerIdle: boolean; refreshToken: number }) {
   const [page, setPage] = useState<MemoryPage | null>(null);
   const [current, setCurrent] = useState<FormalMemory | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
@@ -419,7 +419,6 @@ export function FormalMemories({ enabled, controllerIdle, refreshToken }: { enab
   }
 
   return <section className="formal-memories">
-    <MemoryExtractionFailures maintenance={maintenance} />
     {listError ? <><FailureAlert text={listError} /><button className="ghost" onClick={() => void load()}>重新读取</button></> : null}
     {notice ? <p className="hint" role="status">{notice}</p> : null}
     {page === null && !listError ? <p className="hint">读取中…</p> : null}
@@ -748,10 +747,16 @@ export function selectMemoryTab(state: MemoryPanelTabState, next: MemoryViewTab)
 
 export function MemoryPanel(props: {
   libraryAvailable?: boolean; onManage?: () => void; managementOnly?: boolean;
+  initialTab?: MemoryViewTab | undefined; initialMaintenance?: MemoryMaintenance | null | undefined;
   memory: { enabled: boolean; autoConsolidate: boolean }; threadId?: string; temporaryThread: boolean;
   controllerIdle: boolean; refreshToken: number;
 }) {
-  const [tabState, setTabState] = useState<MemoryPanelTabState>({ tab: "library", visitedLibrary: true, visitedFormal: false });
+  const initialTab = props.initialTab ?? "library";
+  const [tabState, setTabState] = useState<MemoryPanelTabState>({
+    tab: initialTab,
+    visitedLibrary: initialTab === "library",
+    visitedFormal: initialTab === "formal",
+  });
   const { tab, visitedLibrary, visitedFormal } = tabState;
   const idPrefix = useId();
   const libraryTabId = `${idPrefix}-library-tab`;
@@ -761,12 +766,12 @@ export function MemoryPanel(props: {
   const showSwitcher = !props.managementOnly && props.libraryAvailable === true;
   const switchTab = (next: MemoryViewTab) => setTabState((current) => selectMemoryTab(current, next));
   return <div className="personal-memory">
-    {!props.managementOnly ? <MemoryExtractionFailureHistory enabled={props.memory.enabled} refreshToken={props.refreshToken} busy={!props.controllerIdle} /> : null}
+    <MemoryExtractionFailureHistory enabled={props.memory.enabled} refreshToken={props.refreshToken} busy={!props.controllerIdle} initialMaintenance={props.initialMaintenance} />
     {showSwitcher ? <div className="memory-segments" role="tablist" aria-label="记忆视图">
       <button id={libraryTabId} type="button" role="tab" aria-selected={tab === "library"} aria-controls={libraryPanelId} onClick={() => switchTab("library")}>文档库</button>
       <button id={formalTabId} type="button" role="tab" aria-selected={tab === "formal"} aria-controls={formalPanelId} onClick={() => switchTab("formal")}>正式记忆</button>
     </div> : null}
-    {props.managementOnly ? <FormalMemories enabled={props.memory.enabled} controllerIdle={props.controllerIdle} refreshToken={props.refreshToken} managementOnly />
+    {props.managementOnly ? <FormalMemories enabled={props.memory.enabled} controllerIdle={props.controllerIdle} refreshToken={props.refreshToken} />
       : props.libraryAvailable
         ? <>
           {visitedLibrary ? <div id={libraryPanelId} role="tabpanel" aria-labelledby={libraryTabId} hidden={tab !== "library"}>

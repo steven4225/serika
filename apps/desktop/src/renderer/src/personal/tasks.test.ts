@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { AutomationOverview, CapabilityStatus, ContextDiagnostics, TaskListV3 } from "@serika/assistant";
+import type { AutomationOverview, CapabilityStatus, ContextDiagnostics, MemoryMaintenance, TaskListV3 } from "@serika/assistant";
 import { createElement, isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { AppInfo, ThreadSummary } from "../../../shared/ui-contract.js";
@@ -858,8 +858,50 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     const backToLibrary = selectMemoryTab(openedFormal, "library");
     assert.deepEqual(backToLibrary, { tab: "library", visitedLibrary: true, visitedFormal: true });
 
-    const mgmtHtml = renderToStaticMarkup(createElement(MemoryPanel, { ...baseProps, libraryAvailable: true, managementOnly: true }));
+    const maintWithFailure: MemoryMaintenance = {
+      stored: 3,
+      disabled: 0,
+      capacity: { entries: 512, bytes: 1024 * 1024 },
+      consolidation: { enabled: true, state: "idle" },
+      failures: [{
+        version: 1,
+        stage: "validate",
+        code: "MEMORY_SOURCE_INVALID",
+        message: "抽取来源越界",
+        threadId: "t-1",
+        projectId: "p-1",
+        at: "2026-10-25T00:00:00Z",
+      }],
+    };
+    const formalHtml = renderToStaticMarkup(createElement(MemoryPanel, {
+      ...baseProps,
+      libraryAvailable: true,
+      initialTab: "formal",
+      initialMaintenance: maintWithFailure,
+    }));
+    assert.match(formalHtml, /role="tab"[^>]*aria-selected="true"[^>]*aria-controls="[^"]*-formal-panel"[^>]*>正式记忆<\/button>/);
+    assert.match(formalHtml, /class="formal-memories"/);
+    assert.doesNotMatch(formalHtml, /class="memory-library"/);
+    assert.equal((formalHtml.match(/class="memory-extraction-failures"/g) ?? []).length, 1);
+
+    const disabledFormalHtml = renderToStaticMarkup(createElement(MemoryPanel, {
+      ...baseProps,
+      memory: { enabled: false, autoConsolidate: false },
+      libraryAvailable: true,
+      initialTab: "formal",
+      initialMaintenance: maintWithFailure,
+    }));
+    assert.doesNotMatch(disabledFormalHtml, /memory-extraction-failures/);
+
+    const mgmtHtml = renderToStaticMarkup(createElement(MemoryPanel, {
+      ...baseProps,
+      libraryAvailable: true,
+      managementOnly: true,
+      initialMaintenance: maintWithFailure,
+    }));
     assert.doesNotMatch(mgmtHtml, /role="tablist"|记忆视图|文档库/);
+    assert.match(mgmtHtml, /class="formal-memories"/);
+    assert.equal((mgmtHtml.match(/class="memory-extraction-failures"/g) ?? []).length, 1);
 
     const unavailableHtml = renderToStaticMarkup(createElement(MemoryPanel, { ...baseProps, libraryAvailable: false }));
     assert.doesNotMatch(unavailableHtml, /role="tablist"|记忆视图|文档库/);
