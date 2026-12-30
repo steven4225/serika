@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AutomationScheduleAction, TaskArrangement, TaskListV3, TaskNotification, TaskRecordV4 } from "@serika/assistant";
+import type { TaskArrangement, TaskListV3, TaskNotification, TaskRecordV4 } from "@serika/assistant";
 import { arrangementDisplayStatus, taskNotificationCopy } from "@serika/assistant/browser";
 import { formatRecordTime } from "../../shared/execution-records.js";
 import {
@@ -17,7 +17,7 @@ import type { ContextDiagnostics } from "@serika/assistant";
 import { submitCreation } from "./creation-operation.js";
 import { Icon } from "./icons.js";
 import { MessageContent } from "./markdown.js";
-import { inboxPrimaryLine, localWhen, reminderClock, reminderRows, scheduleStatusLabel, type ReminderDisplayRow } from "./reminder-copy.js";
+import { inboxPrimaryLine, localWhen, reminderClock, scheduleStatusLabel, type ReminderDisplayRow } from "./reminder-copy.js";
 
 export function automationArrangementLabel(arrangement?: TaskArrangement): string {
   if (arrangement?.kind === "skill") return `Skill ${humanFacingTitle(arrangement.skillId, "文本技能")}`;
@@ -1082,98 +1082,4 @@ export function ReminderHome({ rows, other, truncated, loading, error, pendingCa
       </div>
     </div> : null}
   </section>;
-}
-
-export function RemindersPanel({ enabled, busy, identity, refreshSequence }: { enabled: boolean; busy: boolean; identity: string; refreshSequence: number }) {
-  const [rows, setRows] = useState<ReminderDisplayRow[]>([]);
-  const [other, setOther] = useState(0);
-  const [truncated, setTruncated] = useState(false);
-  const [error, setError] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [working, setWorking] = useState(false);
-  const [pendingCancel, setPendingCancel] = useState<ReminderDisplayRow | null>(null);
-  const generation = useRef(0);
-  const context = useRef(identity);
-  const lastRefresh = useRef(refreshSequence);
-  context.current = identity;
-
-  const reload = async () => {
-    const request = ++generation.current;
-    const captured = context.current;
-    setLoading(true);
-    setError("");
-    try {
-      const result = await window.runloom.getAutomationOverview();
-      if (captured !== context.current || request !== generation.current) return;
-      if (!result.ok) {
-        setRows([]);
-        setOther(0);
-        setError(`提醒读取失败，不代表没有提醒：${result.error.message}`);
-        return;
-      }
-      const view = reminderRows(result.value, reminderClock());
-      setRows(view.rows);
-      setOther(view.other);
-      setTruncated(result.value.truncated);
-    } catch {
-      if (captured === context.current && request === generation.current) {
-        setRows([]);
-        setOther(0);
-        setError("提醒读取失败，不代表没有提醒。请稍后重试。");
-      }
-    } finally {
-      if (captured === context.current && request === generation.current) setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if (!enabled) {
-      setRows([]);
-      setOther(0);
-      setError("");
-      setLoading(false);
-      return () => { generation.current += 1; };
-    }
-    setPendingCancel(null);
-    void reload();
-    const unsubscribe = window.runloom.onMessage((message) => {
-      if ((message.type === "state" && message.state.kind === "idle") || message.type === "task-result-available") void reload();
-    });
-    return () => {
-      generation.current += 1;
-      unsubscribe();
-    };
-  }, [enabled, identity]);
-
-  useEffect(() => {
-    if (!enabled || lastRefresh.current === refreshSequence) return;
-    lastRefresh.current = refreshSequence;
-    void reload();
-  }, [enabled, refreshSequence]);
-
-  const confirmCancel = async () => {
-    if (!pendingCancel || busy || working) return;
-    const action: AutomationScheduleAction = { id: pendingCancel.id, kind: pendingCancel.kind === "once" ? "once" : "recurring", action: "cancel" };
-    const captured = context.current;
-    setWorking(true);
-    setError("");
-    try {
-      const result = await window.runloom.changeAutomationSchedule(action);
-      if (captured !== context.current) return;
-      if (!result.ok) {
-        setError(`取消没有完成：${result.error.message}`);
-      } else {
-        setPendingCancel(null);
-        await reload();
-      }
-    } catch {
-      if (captured === context.current) setError("取消结果未确认，请刷新核对；不会自动重试。");
-    } finally {
-      if (captured === context.current) setWorking(false);
-    }
-  };
-
-  return !enabled
-    ? <section className="card" aria-label="我的提醒"><p className="hint">当前没有工作区，还不能查看提醒。</p></section>
-    : <ReminderHome rows={rows} other={other} truncated={truncated} loading={loading} error={error} pendingCancel={pendingCancel} working={busy || working} cancelling={working} onCancel={setPendingCancel} onConfirmCancel={() => void confirmCancel()} onDismissCancel={() => setPendingCancel(null)} />;
 }
