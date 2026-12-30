@@ -409,15 +409,82 @@ function ReplyActions({ text }: { text: string }) {
   </div>;
 }
 
-export function PersonalConversation({ rows, running, streaming, waitingForApproval = false, waitLabel = null, onTrace, workspaceRoot, onRestoreSteer }: {
+export interface MessageFocusTarget { threadId: string; messageId: string; sequence: number }
+
+export function turnContainsMessage(turn: ConversationTurn, messageId: string): boolean {
+  if (typeof messageId !== "string" || !messageId) return false;
+  const prefix = `h:${messageId}:`;
+  return turn.items.some((item) => {
+    if (item.kind === "text") return item.row.key.startsWith(prefix);
+    if (item.kind === "work") return item.rows.some((row) => (row.kind === "text" || row.kind === "tool") && row.key.startsWith(prefix));
+    return false;
+  });
+}
+
+export function PersonalConversation({
+  rows, running, streaming, waitingForApproval = false, waitLabel = null, onTrace, workspaceRoot, onRestoreSteer,
+  focusTarget = null, currentThreadId, switchingThread = false, historyBefore = null, historyLoading = false, onLoadOlder, onTargetSettled,
+}: {
   rows: readonly ConversationRow[]; running: boolean; streaming: string; waitingForApproval?: boolean;
   waitLabel?: string | null; onTrace?: TraceHandler; workspaceRoot?: string | undefined; onRestoreSteer?: RestoreSteer;
+  focusTarget?: MessageFocusTarget | null; currentThreadId?: string | undefined; switchingThread?: boolean;
+  historyBefore?: string | null; historyLoading?: boolean; onLoadOlder?: (() => Promise<void>) | undefined; onTargetSettled?: (() => void) | undefined;
 }) {
   const results = reminderReplyContexts(rows);
+  const turns = conversationTurns(rows, running);
+  const turnRefs = useRef(new Map<string, HTMLElement>());
+  const [highlightKey, setHighlightKey] = useState<string | null>(null);
+  const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pagedRef = useRef<{ sequence: number; count: number; lastBefore: string | null; loading: boolean }>({ sequence: -1, count: 0, lastBefore: null, loading: false });
+  useEffect(() => () => { if (highlightTimer.current !== null) clearTimeout(highlightTimer.current); }, []);
+  useEffect(() => {
+    if (!focusTarget || currentThreadId !== focusTarget.threadId || switchingThread) return;
+    const hit = turns.find((turn) => turnContainsMessage(turn, focusTarget.messageId));
+    if (hit) {
+      const node = turnRefs.current.get(hit.key);
+      if (!node) return;
+      node.scrollIntoView({ block: "center", behavior: "smooth" });
+      setHighlightKey(hit.key);
+      if (highlightTimer.current !== null) clearTimeout(highlightTimer.current);
+      highlightTimer.current = setTimeout(() => {
+        setHighlightKey((current) => current === hit.key ? null : current);
+        highlightTimer.current = null;
+      }, 2200);
+      pagedRef.current = { sequence: -1, count: 0, lastBefore: null, loading: false };
+      onTargetSettled?.();
+      return;
+    }
+    if (pagedRef.current.sequence !== focusTarget.sequence) {
+      pagedRef.current = { sequence: focusTarget.sequence, count: 0, lastBefore: null, loading: false };
+    }
+    if (historyLoading) {
+      pagedRef.current.loading = true;
+      return;
+    }
+    const stalledAfterLoad = pagedRef.current.loading && pagedRef.current.lastBefore === historyBefore;
+    pagedRef.current.loading = false;
+    if (!stalledAfterLoad && historyBefore && onLoadOlder && pagedRef.current.count < 25 && pagedRef.current.lastBefore !== historyBefore) {
+      pagedRef.current = { sequence: focusTarget.sequence, count: pagedRef.current.count + 1, lastBefore: historyBefore, loading: false };
+      void onLoadOlder();
+      return;
+    }
+    if (stalledAfterLoad || !historyBefore || pagedRef.current.count >= 25 || !onLoadOlder) {
+      pagedRef.current = { sequence: -1, count: 0, lastBefore: null, loading: false };
+      onTargetSettled?.();
+    }
+  }, [focusTarget, currentThreadId, switchingThread, turns, historyBefore, historyLoading, onLoadOlder, onTargetSettled]);
   return <>
-    {conversationTurns(rows, running).map((turn) => {
+    {turns.map((turn) => {
       const activeWork = turn.items.filter((item) => item.kind === "work").at(-1);
-      return <section className="personal-turn" key={turn.key} aria-label="对话轮次">
+      return <section
+        className={`personal-turn${highlightKey === turn.key ? " is-search-target" : ""}`}
+        key={turn.key}
+        aria-label="对话轮次"
+        ref={(node) => {
+          if (node) turnRefs.current.set(turn.key, node);
+          else turnRefs.current.delete(turn.key);
+        }}
+      >
         {turn.items.map((item, index) => {
           const key = item.kind === "work" ? item.rows[0]!.key : item.row.key || index;
           if (item.kind === "text") return <PersonalText key={key} row={item.row} result={results.byText.get(item.row.key)} onRestoreSteer={onRestoreSteer} />;

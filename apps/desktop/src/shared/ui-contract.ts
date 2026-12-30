@@ -259,7 +259,7 @@ export interface RendererApi {
   getMemoryMaintenance(): Promise<MemoryResult<MemoryMaintenance>>;
   getMemoryReferences(): Promise<(MemoryReferenceSnapshot & { runId: string }) | null>;
   createWorkTask(input: WorkTaskInputs["createWorkTask"]): Promise<WorkTaskResult<WorkTask>>;
-  listWorkTasks(): Promise<WorkTaskResult<WorkTask[]>>;
+  listWorkTasks(options?: { scope?: "thread" | "workspace" }): Promise<WorkTaskResult<WorkTask[]>>;
   getWorkTask(id: string): Promise<WorkTaskResult<WorkTask>>;
   getWorkTaskDeliveryDraft(input: WorkTaskReadInput): Promise<WorkTaskReadResult<WorkTaskDeliveryDraft>>;
   getWorkTaskContinuation(input: WorkTaskReadInput): Promise<WorkTaskResult<WorkTaskContinuation>>;
@@ -295,7 +295,7 @@ export const IPC_FORWARDS = {
     changeAutomationSchedule: 1, runSkill: 1, getDreamingOverview: 0, dream: 0, changeLearnedSkill: 1,
     getLearnedSkillReferences: 0, getMemoryLibrary: 0, readMemoryDocument: 1, changeMemoryLibrary: 1,
     listMemories: 1, getMemory: 1, updateMemory: 1, applyMemoryAction: 1, getMemoryMaintenance: 0,
-    getMemoryReferences: 0, listRecipes: 0, changeRecipe: 1, createWorkTask: 1, listWorkTasks: 0,
+    getMemoryReferences: 0, listRecipes: 0, changeRecipe: 1, createWorkTask: 1, listWorkTasks: 1,
     getWorkTask: 1, getWorkTaskDeliveryDraft: 1, getWorkTaskContinuation: 1, getWorkTaskArtifact: 1,
     runWorkTask: 1, submitWorkTaskDelivery: 1, recordHumanAcceptance: 1, reconcileWorkTask: 1,
     cancelWorkTask: 1, requestWorkTaskChanges: 1,
@@ -325,7 +325,7 @@ export interface NotificationReadinessStatus {
 export type NotificationTestResult = { ok: true; submitted: true; message: string } | { ok: false; message: string };
 export interface ThreadSummary {
   threadId: string; transcriptDirectory: string; title: string; messageCount: number | null;
-  savedAt?: string; error?: string; preview?: string; matchesQuery?: boolean;
+  savedAt?: string; error?: string; preview?: string; matchesQuery?: boolean; matchedMessageId?: string | undefined;
   emptyVerified?: boolean; taskCount?: number; runCount?: number; activityAt?: string;
 }
 

@@ -17,10 +17,12 @@ import { MemoryPanel, selectMemoryTab } from "../formal-memories.js";
 import {
   PersonalTool,
   clipboardImageFiles,
+  conversationTurns,
   mergeChatAttachments,
   readAttachment,
   readAttachmentFiles,
   summarizeToolCallTarget,
+  turnContainsMessage,
   type ChatAttachment,
 } from "../personal/conversation.js";
 import { presentReminderConfirmation, presentReminderReply } from "../reminder-copy.js";
@@ -972,7 +974,7 @@ describe("personal Today brief, settings routes, spotlight search, header contro
       reminders: [], remindersState: "ready", inbox: [], inboxState: "ready",
       worker: { ok: true, registered: true, running: true, rssEnabled: false }, workerState: "ready",
     };
-    const task = mkTask(uuid, "验收报告", 8, "awaiting_acceptance");
+    const task = { ...mkTask(uuid, "验收报告", 8, "awaiting_acceptance"), threadId: "thread_hidden_today" };
     const brief = buildTodayBrief({ now: new Date("2026-10-08T01:00:00Z"), info, tasks: [task], tasksLoading: false, tasksError: null, feeds: offFeeds });
     const summaryCard = brief.sections[0]?.cards.find((item) => item.eyebrow === "当前任务");
     const directedCard = brief.sections[0]?.cards.find((item) => item.eyebrow === "待确认");
@@ -1052,5 +1054,115 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     // Without onOpenTask, the card renders plain heading and no open button
     const readonlyTree = TodayBriefCard({ card: card!, continueDisabled: false, onContinue: noop });
     assert.equal(findOpenButton(readonlyTree), null);
+  });
+
+  it("summarizes cross-thread tasks in TodayPanel without leaking IDs and validates openTask target", () => {
+    const threadA = "11111111-1111-4111-8111-111111111111";
+    const threadB = "22222222-2222-4222-8222-222222222222";
+    const taskB1 = "33333333-3333-4333-8333-333333333333";
+    const taskB2 = "44444444-4444-4444-8444-444444444444";
+    const info = {
+      threadId: threadA, workTasks: true, workspaceRoot: "/workspace",
+      memory: { enabled: true, autoConsolidate: true }, computer: { enabled: false, allowedBundleIds: [] }, modules: [],
+    } as unknown as AppInfo;
+    const offFeeds: TodayBriefFeeds = {
+      reminders: [], remindersState: "ready", inbox: [], inboxState: "ready",
+      worker: { ok: true, registered: true, running: true, rssEnabled: false }, workerState: "ready",
+    };
+    const tasks: WorkTask[] = [
+      { ...mkTask(taskB1, "核对账单", 8, "needs_review"), threadId: threadB },
+      { ...mkTask(taskB2, "确认交付", 8, "awaiting_acceptance"), threadId: threadB },
+    ];
+    const brief = buildTodayBrief({ now: new Date("2026-10-08T01:00:00Z"), info, tasks, tasksLoading: false, tasksError: null, feeds: offFeeds });
+    const kpiCard = brief.sections[0]?.cards.find((c) => c.body.kind === "kpis");
+    assert.ok(kpiCard && kpiCard.body.kind === "kpis");
+    assert.equal(kpiCard.body.notes.includes("含其他对话中的 2 项待处理任务。"), true);
+    assert.equal(kpiCard.body.notes.some((n) => n.includes("仅当前会话")), false);
+    const otherCards = brief.sections[0]?.cards.filter((c) => c.eyebrow === "待确认 · 其他对话") ?? [];
+    assert.equal(otherCards.length, 2);
+    assert.equal(otherCards.every((c) => c.actions.every((a) => a.target.threadId === threadB)), true);
+
+    const sameOnly = buildTodayBrief({
+      now: new Date("2026-10-08T01:00:00Z"), info,
+      tasks: [{ ...mkTask(taskB1, "当前对话任务", 8, "paused"), threadId: threadA }],
+      tasksLoading: false, tasksError: null, feeds: offFeeds,
+    });
+    const sameKpi = sameOnly.sections[0]?.cards.find((c) => c.body.kind === "kpis");
+    assert.ok(sameKpi && sameKpi.body.kind === "kpis");
+    assert.equal(sameKpi.body.notes.includes("已汇总当前工作区全部对话的任务。"), true);
+
+    const todayHtml = renderToStaticMarkup(createElement(TodayPanel, {
+      info, tasks, tasksLoading: false, tasksError: null, feeds: offFeeds,
+      now: new Date("2026-10-08T01:00:00Z"), onContinue: noop, onAutomation: noop, onOpenTask: noop,
+    }));
+    assert.match(todayHtml, /待确认 · 其他对话/);
+    for (const rawId of [threadA, threadB, taskB1, taskB2]) assert.equal(todayHtml.includes(rawId), false);
+
+    const continued: BriefContinueTarget[] = [];
+    const paneTree = DashboardPane({
+      info, busy: false, sending: false, switchingThread: false, detailsOpen: false, detailTab: "tasks",
+      settingsRoute: "general", pageStack: [], initialSettings: false, initialSettingsError: null, searchOpen: false,
+      appearance: "light", onAppearance: noop, output: "", showOutput: false, setShowOutput: noop,
+      memoryRefresh: 0, contextRefresh: 0, automationRefresh: 0,
+      records: { status: "idle" }, recordDetail: { status: "idle" }, traceFocusTool: null,
+      briefFeeds: offFeeds,
+      workTasks: { tasks, task: null, loading: false, error: null, acting: false, select: noop } as never,
+      taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, scheduledRequest: 0, taskResultFocus: null,
+      threadDrafts: new Map(), pageTitle: "", pageDescription: "",
+      inspectorKey: "tasks", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
+      runtime: { openRecord: async () => {}, closeRecord: noop, reloadOpenRecords: async () => {}, refreshThreads: noop, refreshAutomation: noop } as never,
+      setDetailsOpen: noop, setMobileDashboard: noop, setSearchOpen: noop, setError: noop,
+      setInput: noop, inputRef: { current: null }, openDetails: noop, openSettings: noop, goBack: noop,
+      openTask: noop, openScheduledTasks: noop, composeTask: noop, applyTaskHandoff: noop,
+      continueBrief: (target) => continued.push(target),
+      selectConversation: async () => {}, newConversation: async () => {},
+    });
+    const findTodayPanel = (node: ReactNode): { props: TodayPanelProps } | null => {
+      if (!isValidElement(node)) return null;
+      if (node.type === TodayPanel) return { props: node.props as TodayPanelProps };
+      const children = (node.props as { children?: ReactNode }).children;
+      for (const child of Array.isArray(children) ? children : [children]) {
+        const hit = findTodayPanel(child);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    findTodayPanel(paneTree)!.props.onOpenTask!(taskB1);
+    assert.deepEqual(continued, [{ kind: "task", threadId: threadB, taskId: taskB1, compose: false, draft: "", openTask: true }]);
+
+    assert.deepEqual(
+      briefContinueTarget({ kind: "task", threadId: threadB, taskId: taskB1, compose: false, draft: "", openTask: true }),
+      { kind: "task", threadId: threadB, taskId: taskB1, compose: false, draft: "", openTask: true },
+    );
+    assert.equal(briefContinueTarget({ kind: "task", threadId: threadB, taskId: taskB1, compose: false, draft: "", openTask: "yes" }), null);
+    assert.equal(planBriefContinue({ kind: "task", threadId: threadB, taskId: taskB1, compose: false, draft: "", openTask: true }).selectTaskId, taskB1);
+  });
+
+  it("propagates matchedMessageId only for message hits and matches turns without prefix collision", () => {
+    const msgId = "msg-target-1";
+    const inspected = inspectMessageSearch([
+      { threadId: "t-msg", transcriptDirectory: "/t", title: "甲", messageCount: 2, preview: "找到目标", matchesQuery: true, matchedMessageId: msgId },
+      { threadId: "t-draft", transcriptDirectory: "/t", title: "乙", messageCount: 1, matchesQuery: false, matchedMessageId: "should-not-pass" },
+      { threadId: "t-empty-id", transcriptDirectory: "/t", title: "丙", messageCount: 1, preview: "找到目标", matchesQuery: true, matchedMessageId: "" },
+    ], "目标", new Map([["t-draft", "目标草稿"]]));
+    assert.deepEqual(inspected.hits.map((h) => h.messageId), [msgId, undefined, undefined]);
+    const html = renderToStaticMarkup(createElement(SearchResults, { hits: inspected.hits, notice: "none", index: 0, filter: "message" }));
+    assert.equal(html.includes(msgId), false);
+
+    const turns = conversationTurns([
+      { kind: "text", key: "h:msg-10:text:0", role: "user", text: "collision", committed: true },
+      { kind: "tool", key: "h:msg-1:call-1", toolCallId: "call-1", runId: "r1", toolName: "read_file", status: "ok" },
+      { kind: "text", key: "h:msg-2:text:0", role: "assistant", text: "final", committed: true },
+      { kind: "text", key: "h:msg-3:text:0", role: "user", text: "next", committed: true },
+    ], false);
+    assert.equal(turnContainsMessage(turns[0]!, "msg-1"), true);
+    assert.equal(turnContainsMessage(turns[0]!, "msg-10"), true);
+    assert.equal(turnContainsMessage(turns[1]!, "msg-1"), false);
+    assert.equal(turnContainsMessage(turns[1]!, "msg-3"), true);
+    assert.equal(turnContainsMessage(turns[0]!, ""), false);
+    assert.equal(turnContainsMessage(turns[0]!, undefined as never), false);
+    const onlyTen = conversationTurns([{ kind: "text", key: "h:msg-10:text:0", role: "user", text: "ten", committed: true }], false);
+    assert.equal(turnContainsMessage(onlyTen[0]!, "msg-1"), false);
+    assert.equal(turnContainsMessage(onlyTen[0]!, "msg-10"), true);
   });
 });

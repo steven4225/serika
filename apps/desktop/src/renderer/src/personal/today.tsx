@@ -225,7 +225,7 @@ export const isDeferredSearchFilter = (filter: SearchFilter): filter is Deferred
 export const nextSearchFilter = (current: SearchFilter, direction: 1 | -1): SearchFilter => SEARCH_FILTERS[(SEARCH_FILTERS.indexOf(current) + direction + SEARCH_FILTERS.length) % SEARCH_FILTERS.length] ?? "message";
 export const deferredSearchHint = (filter: DeferredSearchFilter): string => `${SEARCH_FILTER_LABEL[filter]}还不能在这里搜索，这次不会报错。可以改搜消息。`;
 
-export interface MessageSearchHit { threadId: string; title: string; preview: string }
+export interface MessageSearchHit { threadId: string; messageId?: string | undefined; title: string; preview: string }
 export interface MessageSearchInspection { hits: MessageSearchHit[]; failedThreads: number; readableThreads: number }
 export type MessageSearchNotice = "none" | "partial" | "unavailable";
 
@@ -242,6 +242,9 @@ export function inspectMessageSearch(threads: readonly ThreadSummary[], query: s
     if (thread.matchesQuery !== true && !(draft && draft.toLocaleLowerCase().includes(needle))) continue;
     hits.push({
       threadId: thread.threadId,
+      ...(thread.matchesQuery === true && typeof thread.matchedMessageId === "string" && thread.matchedMessageId.length > 0
+        ? { messageId: thread.matchedMessageId }
+        : {}),
       title: threadTitle(thread, draft),
       preview: humanFacingTitle((thread.preview ?? draft ?? "").replace(/\s+/g, " ").trim(), "打开这段对话"),
     });
@@ -279,7 +282,7 @@ function SearchHint({ text, status = false }: { text: string; status?: boolean }
 export function SearchResults({ hits, notice, index, filter, busy = false, currentThreadId, listRef, onHover, onOpen }: {
   hits: readonly MessageSearchHit[]; notice: MessageSearchNotice; index: number; filter: SearchFilter;
   busy?: boolean; currentThreadId?: string | undefined; listRef?: React.Ref<HTMLDivElement>;
-  onHover?: (hitIndex: number) => void; onOpen?: (threadId: string) => void;
+  onHover?: (hitIndex: number) => void; onOpen?: (threadId: string, messageId?: string) => void;
 }) {
   if (hits.length === 0) {
     return <div className="personal-search-empty">
@@ -296,7 +299,7 @@ export function SearchResults({ hits, notice, index, filter, busy = false, curre
       {hits.map((hit, hitIndex) => {
         const locked = busy && hit.threadId !== currentThreadId;
         return <button type="button" role="option" className="personal-search-hit" key={`${hit.title}:${hit.preview}:${hitIndex}`} aria-selected={hitIndex === index} disabled={locked} onMouseEnter={() => onHover?.(hitIndex)} onClick={() => {
-          if (!locked) onOpen?.(hit.threadId);
+          if (!locked) onOpen?.(hit.threadId, hit.messageId);
         }}>
           <strong>{hit.title}</strong>
           <small>{hit.preview}</small>
@@ -309,7 +312,7 @@ export function SearchResults({ hits, notice, index, filter, busy = false, curre
 
 export function SearchOverlay({ drafts, busy = false, currentThreadId, onClose, onOpenThread }: {
   drafts: ReadonlyMap<string, string>; busy?: boolean; currentThreadId?: string | undefined;
-  onClose: () => void; onOpenThread: (threadId: string) => void;
+  onClose: () => void; onOpenThread: (threadId: string, messageId?: string) => void;
 }) {
   const titleId = useId();
   const [query, setQuery] = useState("");
@@ -389,7 +392,7 @@ export function SearchOverlay({ drafts, busy = false, currentThreadId, onClose, 
       setIndex(action.index);
     } else {
       const hit = hits[action.index];
-      if (hit && (!busy || hit.threadId === currentThreadId)) onOpenThread(hit.threadId);
+      if (hit && (!busy || hit.threadId === currentThreadId)) onOpenThread(hit.threadId, hit.messageId);
     }
   };
 
@@ -434,7 +437,7 @@ type FeedState = "hidden" | "loading" | "ready" | "failed";
 export type InboxNotification = "pending" | "submitted" | "failed" | "omitted";
 
 export interface BriefContinueTarget {
-  kind: "task" | "thread"; threadId: string; taskId: string | null; compose: boolean; draft: string;
+  kind: "task" | "thread"; threadId: string; taskId: string | null; compose: boolean; draft: string; openTask?: boolean;
 }
 
 export interface BriefAction { label: string; tone: "primary" | "secondary" | "direction"; target: BriefContinueTarget }
@@ -570,7 +573,8 @@ export function buildTodayBrief(input: {
     const primary = selectCurrentTask(active);
     const newest = [...active, ...directed].map((t) => Date.parse(t.updatedAt)).filter(Number.isFinite).sort((a, b) => b - a)[0];
     const at = newest === undefined ? input.now : new Date(newest);
-    const notes = ["仅当前会话已加载的任务，不含其他会话。"];
+    const otherCount = [...active, ...directed].filter((t) => t.threadId !== threadId).length;
+    const notes = [otherCount > 0 ? `含其他对话中的 ${otherCount} 项待处理任务。` : "已汇总当前工作区全部对话的任务。"];
     if (!primary && directed.length === 0) notes.unshift("当前没有待推进的任务。");
     else if (active.length > 1) notes.push(`另有 ${active.length - 1} 件也在进行。`);
     const actions: BriefAction[] = [];
@@ -605,7 +609,7 @@ export function buildTodayBrief(input: {
     for (const task of directed) {
       const review = workTaskPhase(task) === "needs_review";
       push(new Date(task.updatedAt), 0, {
-        eyebrow: "待确认", title: titleOf(task.goal, "有一件事等你定方向"),
+        eyebrow: task.threadId !== threadId ? "待确认 · 其他对话" : "待确认", title: titleOf(task.goal, "有一件事等你定方向"),
         taskId: task.id,
         body: { kind: "quote", note: taskStatusLabels[workTaskPhase(task)], text: review ? "执行效果还不确定。你想先核对，还是先把情况讲清楚？" : "交付在等你定方向。选一条只会打开对话。" },
         risk: review ? "执行效果还没核对，不会自动重做。" : "选一个方向不会自动通过，也不会自动退回。",
@@ -760,6 +764,36 @@ export async function loadTodayBriefFeeds(api: TodayFeedApi, now = new Date(), i
   };
 }
 
+export interface WorkspaceWorkTasksState { tasks: WorkTask[]; loading: boolean; error: string | null }
+
+export function useWorkspaceWorkTasks(enabled: boolean, refreshToken: number, workspaceRoot: string | null | undefined): WorkspaceWorkTasksState | null {
+  const available = typeof window !== "undefined" && typeof window.runloom?.listWorkTasks === "function";
+  const [state, setState] = useState<WorkspaceWorkTasksState>({ tasks: [], loading: enabled && available, error: null });
+  const generation = useRef(0);
+  const loadedWorkspace = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    const req = ++generation.current;
+    if (!enabled || !available) {
+      loadedWorkspace.current = undefined;
+      setState({ tasks: [], loading: false, error: null });
+      return;
+    }
+    const workspaceChanged = loadedWorkspace.current !== workspaceRoot;
+    loadedWorkspace.current = workspaceRoot;
+    if (workspaceChanged) setState({ tasks: [], loading: true, error: null });
+    void window.runloom.listWorkTasks({ scope: "workspace" }).then((result) => {
+      if (generation.current !== req) return;
+      if (result.ok) setState({ tasks: result.value, loading: false, error: null });
+      else setState({ tasks: [], loading: false, error: result.error.message });
+    }).catch((cause: unknown) => {
+      if (generation.current !== req) return;
+      setState({ tasks: [], loading: false, error: cause instanceof Error ? cause.message : "工作任务读取失败" });
+    });
+    return () => { generation.current += 1; };
+  }, [enabled, available, refreshToken, workspaceRoot]);
+  return enabled && available ? state : null;
+}
+
 export function useTodayBriefFeeds(enabled: boolean, refreshToken: number, workspaceRoot?: string | null): TodayBriefFeeds {
   const [feeds, setFeeds] = useState<TodayBriefFeeds>(enabled ? checkingFeeds : hiddenFeeds);
   useEffect(() => {
@@ -872,7 +906,7 @@ function BriefCardBody({ body }: { body: BriefBody }) {
     case "kpis":
       return <>
         {body.lead ? <p className="today-lead">{body.lead}</p> : null}
-        <div className="today-task-counts" aria-label="当前会话已加载任务的状态">
+        <div className="today-task-counts" aria-label="工作区任务的状态">
           {body.cells.map((cell) => <div key={cell.label}><span>{cell.label}</span><strong>{cell.value}</strong><small>{cell.note}</small></div>)}
         </div>
         {body.notes.map((note) => <p className="today-scope-note" key={note}>{note}</p>)}

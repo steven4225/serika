@@ -749,7 +749,11 @@ export function briefContinueTarget(value: unknown): BriefContinueTarget | null 
   if (typeof record.compose !== "boolean" || typeof record.draft !== "string" || record.draft.length > 2000) return null;
   if (record.kind === "thread" && (record.compose || record.taskId !== null)) return null;
   if (record.compose && (record.kind !== "task" || record.taskId === null)) return null;
-  return { kind: record.kind, threadId: record.threadId, taskId: record.taskId, compose: record.compose, draft: record.draft };
+  if (record.openTask !== undefined && typeof record.openTask !== "boolean") return null;
+  return {
+    kind: record.kind, threadId: record.threadId, taskId: record.taskId, compose: record.compose, draft: record.draft,
+    ...(record.openTask === undefined ? {} : { openTask: record.openTask }),
+  };
 }
 
 export function writeBriefContinue(storage: Pick<Storage, "setItem">, target: BriefContinueTarget): void {
@@ -771,11 +775,12 @@ export function clearBriefContinue(storage: Pick<Storage, "removeItem">): void {
 }
 
 export function useBriefContinue({
-  info, draftReady, workTasks, uncertainSteer, setError, setDetailsOpen, setMobileDashboard, setTaskComposerId, setInput, inputRef,
+  info, draftReady, workTasks, uncertainSteer, setError, setDetailsOpen, setMobileDashboard, setTaskComposerId, setInput, inputRef, onOpenTask,
 }: {
   readonly info: AppInfo | null; readonly draftReady: boolean; readonly workTasks: WorkTaskView; readonly uncertainSteer: UncertainSteer | null;
   readonly setError: (message: string | null) => void; readonly setDetailsOpen: (open: boolean) => void; readonly setMobileDashboard: (open: boolean) => void;
   readonly setTaskComposerId: (taskId: string | null) => void; readonly setInput: (text: string) => void; readonly inputRef: MutableRefObject<HTMLTextAreaElement | null>;
+  readonly onOpenTask?: () => void;
 }) {
   const [briefNonce, setBriefNonce] = useState(0);
   const briefHold = useRef<BriefContinueTarget | null>(null);
@@ -809,10 +814,14 @@ export function useBriefContinue({
     briefHold.current = null;
     briefAttempt.current = null;
     clearBriefContinue(sessionStorage);
+    if (pending.openTask === true) {
+      onOpenTask?.();
+      return;
+    }
     setDetailsOpen(false);
     setMobileDashboard(false);
     requestAnimationFrame(() => inputRef.current?.focus());
-  }, [info, draftReady, workTasks.draftReady, workTasks.task, workTasks.loading, workTasks.tasks, briefNonce, uncertainSteer]);
+  }, [info, draftReady, workTasks.draftReady, workTasks.task, workTasks.loading, workTasks.tasks, briefNonce, uncertainSteer, onOpenTask]);
   return { briefHold, setBriefNonce };
 }
 
