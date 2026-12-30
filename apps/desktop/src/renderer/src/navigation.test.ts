@@ -54,10 +54,9 @@ const settingsPage = (route: PersonalPage["route"]): PersonalPage => ({ tab: "se
 const page = (tab: PersonalPage["tab"]): PersonalPage => ({ tab, route: "general" });
 
 it("back and Esc climb one level at a time through pages opened inside the pane and keep top-pill ownership", () => {
-  assert.equal(pageTitle(settingsPage("general")), "通用与工作区");
+  assert.equal(pageTitle(settingsPage("general")), "常规");
   assert.equal(pageTitle(settingsPage("capabilities")), "能力与通道");
-  assert.equal(pageTitle(settingsPage("memory")), "记忆与技能");
-  assert.equal(pageTitle(settingsPage("advanced")), "高级与诊断");
+  assert.equal(pageTitle(settingsPage("advanced")), "诊断与数据");
   assert.equal(pageTitle(page("tasks")), "任务");
   assert.equal(pageTitle(page("memory")), "记忆");
   assert.equal(pageTitle(page("records")), "执行记录");
@@ -81,12 +80,12 @@ it("back and Esc climb one level at a time through pages opened inside the pane 
   assert.deepEqual(backFrom(stack), { page: null, stack: [] });
 
   const records = pagesAfterOpen({ stack: [], current: settingsPage("advanced"), next: page("records"), fresh: false });
-  assert.equal(backLabel(records), "返回高级与诊断");
+  assert.equal(backLabel(records), "返回诊断与数据");
   assert.deepEqual(backFrom(records).page, settingsPage("advanced"));
   assert.deepEqual(backFrom(records).stack, []);
 
   const threads = pagesAfterOpen({ stack: [], current: settingsPage("advanced"), next: page("threads"), fresh: false });
-  assert.equal(backLabel(threads), "返回高级与诊断");
+  assert.equal(backLabel(threads), "返回诊断与数据");
   assert.deepEqual(backFrom(threads).page, settingsPage("advanced"));
 
   const fromTasks = pagesAfterOpen({ stack: [], current: page("tasks"), next: page("records"), fresh: false });

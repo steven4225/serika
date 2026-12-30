@@ -25,15 +25,14 @@ export function completionLabel(result: Pick<RunResult, "status" | "completion">
   }
 }
 
-export const SETTINGS_ROUTES = ["general", "capabilities", "memory", "advanced"] as const;
+export const SETTINGS_ROUTES = ["general", "capabilities", "advanced"] as const;
 
 export type SettingsRoute = (typeof SETTINGS_ROUTES)[number];
 
 const ROUTE_COPY: Record<SettingsRoute, { title: string; description: string }> = {
-  general: { title: "通用与工作区", description: "外观、主对话模型预设、项目与授权目录、通知及快捷键。" },
-  capabilities: { title: "能力与通道", description: "模块能力开关、自主执行沙箱、终端与电脑控制、MCP 及 Telegram 通道。" },
-  memory: { title: "记忆与技能", description: "自动记忆策略、已加载的文本技能、命令配方与已审核经验。" },
-  advanced: { title: "高级与诊断", description: "上下文与压缩、执行记录、数据位置、版本与备份。" },
+  general: { title: "常规", description: "外观、模型、工作区目录与后台服务。" },
+  capabilities: { title: "能力与通道", description: "Telegram 通道、模块能力开关与按需扩展配置。" },
+  advanced: { title: "诊断与数据", description: "上下文用量、执行记录、版本与数据备份。" },
 };
 
 export const settingsCopy = (route: SettingsRoute) => ROUTE_COPY[route];

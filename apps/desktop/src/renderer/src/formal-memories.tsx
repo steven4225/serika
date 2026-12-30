@@ -748,6 +748,7 @@ export function selectMemoryTab(state: MemoryPanelTabState, next: MemoryViewTab)
 export function MemoryPanel(props: {
   libraryAvailable?: boolean; onManage?: () => void; managementOnly?: boolean;
   initialTab?: MemoryViewTab | undefined; initialMaintenance?: MemoryMaintenance | null | undefined;
+  info?: AppInfo | null; busy?: boolean;
   memory: { enabled: boolean; autoConsolidate: boolean }; threadId?: string; temporaryThread: boolean;
   controllerIdle: boolean; refreshToken: number;
 }) {
@@ -765,7 +766,9 @@ export function MemoryPanel(props: {
   const formalPanelId = `${idPrefix}-formal-panel`;
   const showSwitcher = !props.managementOnly && props.libraryAvailable === true;
   const switchTab = (next: MemoryViewTab) => setTabState((current) => selectMemoryTab(current, next));
+  const handleManage = props.onManage ?? (() => switchTab("formal"));
   return <div className="personal-memory">
+    {props.info && memorySetupNeeded(props.info) ? <MemorySetup info={props.info} busy={props.busy ?? !props.controllerIdle} /> : null}
     <MemoryExtractionFailureHistory enabled={props.memory.enabled} refreshToken={props.refreshToken} busy={!props.controllerIdle} initialMaintenance={props.initialMaintenance} />
     {showSwitcher ? <div className="memory-segments" role="tablist" aria-label="记忆视图">
       <button id={libraryTabId} type="button" role="tab" aria-selected={tab === "library"} aria-controls={libraryPanelId} onClick={() => switchTab("library")}>文档库</button>
@@ -775,7 +778,7 @@ export function MemoryPanel(props: {
       : props.libraryAvailable
         ? <>
           {visitedLibrary ? <div id={libraryPanelId} role="tabpanel" aria-labelledby={libraryTabId} hidden={tab !== "library"}>
-            <MemoryLibraryPanel enabled={props.memory.enabled} controllerIdle={props.controllerIdle} refreshToken={props.refreshToken} onManage={props.onManage} />
+            <MemoryLibraryPanel enabled={props.memory.enabled} controllerIdle={props.controllerIdle} refreshToken={props.refreshToken} onManage={handleManage} />
           </div> : null}
           {visitedFormal ? <div id={formalPanelId} role="tabpanel" aria-labelledby={formalTabId} hidden={tab !== "formal"}>
             <FormalMemories enabled={props.memory.enabled} controllerIdle={props.controllerIdle} refreshToken={props.refreshToken} />

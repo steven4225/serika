@@ -2,12 +2,12 @@ import { Search, Settings2 } from "lucide-react";
 import React, { type MutableRefObject, type RefObject } from "react";
 import { createTaskNoticeDismissals, type AppInfo } from "../../../shared/ui-contract.js";
 import { commandError, Identity, type BriefContinueTarget, type RuntimeStore } from "./runtime-store.js";
-import { MemoryPanel, MemorySetup } from "../formal-memories.js";
+import { MemoryPanel } from "../formal-memories.js";
 import { Icon } from "../icons.js";
 import {
-  AutonomySetting, BackupPanel, BuildIdentityPanel, CapabilitiesPanel, ComputerConnectionSetting, ContextPanel,
-  DirectorySettings, HerdrTargetSetting, McpStatusPanel, NavigationRow, ProjectSelection,
-  RowGroup, SettingsFrame, SettingsGeneral, SettingsNotifications, settingsRowStatus,
+  BackupPanel, BuildIdentityPanel, CapabilitiesPanel, ContextPanel,
+  DirectorySettings, NavigationRow, ProjectSelection,
+  RowGroup, SettingsFrame, SettingsGeneral, SettingsNotifications,
   TelegramPanel, type SettingsRoute,
 } from "../personal/settings.js";
 import { TasksHome, ThreadsPanel, type TaskComposerHandoff } from "../personal/tasks-page.js";
@@ -167,48 +167,37 @@ export function DashboardPane(p: DashboardPaneProps) {
           <SettingsFrame route={settingsRoute} back={{ label: backLabel(p.pageStack), onBack: p.goBack }} onSelectRoute={(next) => p.openSettings(next)}>
             {settingsRoute === "general" ? <>
               <SettingsGeneral info={info} appearance={p.appearance} busy={busy} onAppearance={p.onAppearance} />
-              {info ? <ProjectSelection key={info.project?.id ?? "none"} info={info} busy={busy} /> : null}
-              {p.initialSettings === "directories" && p.initialSettingsError ? <p className="error" role="alert">未应用：{p.initialSettingsError}</p> : null}
-              {info ? <DirectorySettings key={JSON.stringify(info.authorizedDirectories)} info={info} busy={busy} /> : null}
+              {info ? <section className="setting-block workspace-directory-card" aria-label="工作区与目录授权">
+                <ProjectSelection key={info.project?.id ?? "none"} info={info} busy={busy} embedded />
+                {p.initialSettings === "directories" && p.initialSettingsError ? <p className="error" role="alert">未应用：{p.initialSettingsError}</p> : null}
+                <DirectorySettings key={JSON.stringify(info.authorizedDirectories)} info={info} busy={busy} embedded />
+              </section> : null}
               <SettingsNotifications enabled={info?.modules?.some((m) => m.id === "task" && m.enabled) === true} busy={busy} />
             </> : null}
             {settingsRoute === "capabilities" ? <>
-              {info ? <section className="setting-block settings-connection-summary" aria-label="连接状态摘要">
-                <dl className="session-facts">
-                  <dt>连接应用</dt><dd>{settingsRowStatus("connectors", info)}</dd>
-                  <dt>电脑控制</dt><dd>{settingsRowStatus("devices", info)}</dd>
-                </dl>
-              </section> : null}
-              {info ? <CapabilitiesPanel info={info} modules={info.modules} busy={busy} initialError={p.initialSettings === "modules" ? p.initialSettingsError : null} /> : null}
-              {info ? <AutonomySetting info={info} busy={busy} /> : null}
-              {info?.modules?.some((m) => m.id === "terminal" && m.enabled) ? <HerdrTargetSetting key={JSON.stringify(info.terminalTarget ?? null)} info={info} busy={busy} /> : null}
-              {info ? <ComputerConnectionSetting info={info} busy={busy} /> : null}
-              {info ? <McpStatusPanel info={info} /> : null}
               <TelegramPanel busy={busy} />
-            </> : null}
-            {settingsRoute === "memory" && info ? <>
-              <MemorySetup info={info} busy={busy} />
-              <RowGroup><NavigationRow title="正式记忆与文档库" description="查看、搜索、编辑或撤回已保存的记忆与项目文档。" onOpen={() => p.openDetails("memory")} /></RowGroup>
-              <SkillsPanel busy={busy} identity={`${info.workspaceRoot}:${info.threadId}`} refreshSequence={p.automationRefresh} onUseRecipe={(text) => void p.newConversation(text)} />
+              {info ? <CapabilitiesPanel info={info} modules={info.modules} busy={busy} initialError={p.initialSettings === "modules" ? p.initialSettingsError : null} /> : null}
+              {info ? <details className="setting-block setting-fold">
+                <summary>技能、命令配方与经验方法</summary>
+                <SkillsPanel busy={busy} identity={`${info.workspaceRoot}:${info.threadId}`} refreshSequence={p.automationRefresh} onUseRecipe={(text) => void p.newConversation(text)} />
+              </details> : null}
             </> : null}
             {settingsRoute === "advanced" && info ? <>
               <RowGroup>
                 <NavigationRow title="执行记录" description="核对工具回执、未知效果和模型调用。" onOpen={() => p.openDetails("records")} />
-                <NavigationRow title="全部对话" description="查找、登记或恢复当前工作区的旧对话。" onOpen={() => p.openDetails("threads")} />
               </RowGroup>
+              <div className="settings-inline-action">
+                <button type="button" className="btn-secondary" onClick={() => p.setShowOutput((v) => !v)}>{p.showOutput ? "隐藏系统输出" : "查看系统输出"}</button>
+              </div>
               <ContextPanel controllerIdle={!busy} refreshToken={p.contextRefresh} initialError={p.initialSettings === "context" ? p.initialSettingsError : null} />
-              <details className="card"><summary>命令与诊断</summary><div className="serika-command-list">{info.commands.map((name) => <button type="button" className="ghost" key={name} disabled={busy} onClick={() => {
-                p.setInput(`/${name} `);
-                p.inputRef.current?.focus();
-              }}>/{name}</button>)}</div><button type="button" className="ghost" onClick={() => p.setShowOutput((v) => !v)}>{p.showOutput ? "隐藏系统输出" : "查看系统输出"}</button></details>
-              <section className="setting-block" aria-label="数据与配置位置">
-                <strong>数据与配置位置</strong>
-                <Identity info={info} />
-                <dl className="session-facts"><dt>配置</dt><dd>{info.configPath ?? "未指定"}</dd><dt>工作区</dt><dd>{info.workspaceRoot ?? "未配置"}</dd><dt>对话记录</dt><dd>{info.directory}</dd></dl>
-              </section>
               <h2 className="settings-section">版本与备份</h2>
               <BuildIdentityPanel info={info.build} />
               <BackupPanel busy={busy} />
+              <details className="setting-block setting-fold">
+                <summary>本地数据与配置路径</summary>
+                <Identity info={info} />
+                <dl className="session-facts"><dt>配置</dt><dd>{info.configPath ?? "未指定"}</dd><dt>工作区</dt><dd>{info.workspaceRoot ?? "未配置"}</dd><dt>对话记录</dt><dd>{info.directory}</dd></dl>
+              </details>
             </> : null}
           </SettingsFrame>
         </div>
@@ -220,7 +209,7 @@ export function DashboardPane(p: DashboardPaneProps) {
           <RecordsPanel records={p.records} detail={p.recordDetail} focusTool={p.traceFocusTool} onBack={runtime.closeRecord} onRefresh={() => void runtime.reloadOpenRecords().catch(() => setError("执行记录读取失败"))} onOpen={(runId) => void runtime.openRecord(runId).catch(() => setError("执行回执读取失败"))} />
         </div>
         <div hidden={detailTab !== "memory"}>
-          {info ? <MemoryPanel key={`${info.workspaceRoot}:${info.threadId}`} memory={info.memory} temporaryThread={info.temporaryThread} libraryAvailable={info.memoryLibrary === true} onManage={() => p.openSettings("memory")} threadId={info.threadId} controllerIdle={!busy} refreshToken={p.memoryRefresh} /> : null}
+          {info ? <MemoryPanel key={`${info.workspaceRoot}:${info.threadId}`} info={info} busy={busy} memory={info.memory} temporaryThread={info.temporaryThread} libraryAvailable={info.memoryLibrary === true} threadId={info.threadId} controllerIdle={!busy} refreshToken={p.memoryRefresh} /> : null}
         </div>
       </div>
     </section>
