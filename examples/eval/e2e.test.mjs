@@ -3,14 +3,18 @@ import { test } from 'node:test';
 import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { MockLanguageModelV3 } from 'ai/test';
+import { createRuntimeApp } from '@serika/assistant/internal/app.js';
 import { resolveTuiModuleConfig } from '@serika/assistant/internal/tui-module-config.js';
 import { resolveModelContextWindow } from '@serika/assistant/internal/model-config.js';
 import { estimateMessageTokens, partitionMessagesForCompaction, keepRecentCompactionUnits } from '@serika/assistant/internal/context-budget.js';
-import { fixtureConfig, fixtureRuntimeEnvironment, collectEvidence, collectMemorySnapshot, createFixtureApprover, safeError } from './e2e.mjs';
+import { fixtureConfig, fixtureRuntimeEnvironment, collectEvidence, collectMemorySnapshot, createFixtureApprover, beginTurnTiming, safeError } from './e2e.mjs';
 import { reliabilityCases, reliabilitySpec } from './reliability-cases.mjs';
 import { sourceBlocks } from './context-blocks.mjs';
 import { dailyCompactionCases, dailyCompactionSpec, fixtureHistory } from './daily-compaction.mjs';
 import { compactionFidelityCases, compactionFidelitySpec, effectiveCompactionFidelityCases, effectiveCompactionFidelitySpec } from './compaction-fidelity.mjs';
+import { coreV7Spec } from './core-v7-cases.mjs';
 
 test('daily-level fixtures cross 85% trigger, place keys in compressed prefixes across 32K chunks, and avoid ID collisions', () => {
   assert.equal(dailyCompactionCases.length, 16);
@@ -117,4 +121,178 @@ test('memory snapshots isolate clones, errors redact secrets, approver waits for
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('SERIKA_EVAL_DAILY_MODULES enables all 8 daily modules, preserves default minimal set, and validates V7C01 32K budget with real createRuntimeApp', async () => {
+  const prev = process.env.SERIKA_EVAL_DAILY_MODULES;
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'serika-eval-daily-modules-')));
+  let app;
+  try {
+    const workspace = join(root, 'workspace');
+    const home = join(root, 'home');
+    await mkdir(join(workspace, '.runloom'), { recursive: true });
+    await mkdir(home, { recursive: true });
+
+    delete process.env.SERIKA_EVAL_DAILY_MODULES;
+    const minimalNonMem = fixtureConfig({ category: 'chat_tools' }, workspace);
+    assert.deepEqual(minimalNonMem.modules, {
+      'read-file': { enabled: true },
+      memory: { enabled: false, autoConsolidate: false },
+      task: { enabled: false },
+    });
+    const minimalMem = fixtureConfig({ category: 'memory' }, workspace);
+    assert.deepEqual(minimalMem.modules.memory, { enabled: true, autoConsolidate: true });
+
+    process.env.SERIKA_EVAL_DAILY_MODULES = '1';
+    const v7c01 = coreV7Spec('V7C01');
+    const dailyCfg = fixtureConfig(v7c01, workspace);
+    assert.deepEqual(dailyCfg.modules, {
+      pomodoro: { enabled: true },
+      'read-file': { enabled: true },
+      memory: { enabled: true, autoConsolidate: false },
+      task: { enabled: true },
+      todoist: { enabled: true },
+      shell: { enabled: true },
+      web: { enabled: true, search: { enabled: true }, feed: { enabled: true } },
+      terminal: { enabled: true },
+    });
+    assert.equal(fixtureConfig({ category: 'memory' }, workspace).modules.memory.autoConsolidate, true);
+
+    const cfgPath = join(root, 'config.json');
+    await writeFile(cfgPath, JSON.stringify(dailyCfg));
+    const resolved = await resolveTuiModuleConfig({ configPath: cfgPath }, { cwd: root });
+    for (const id of ['pomodoro', 'read-file', 'memory', 'task', 'todoist', 'shell', 'web', 'terminal']) {
+      assert.equal(resolved.enabled[id], true, `expected ${id} enabled`);
+    }
+    assert.equal(resolved.webSearchEnabled, true);
+    assert.equal(resolved.webFeedEnabled, true);
+    assert.equal(resolved.autoConsolidate, false);
+
+    app = await createRuntimeApp({
+      directory: join(root, 'transcripts'),
+      assistant: { dataDirectory: join(workspace, '.runloom'), threadId: 'eval', configPath: cfgPath },
+      modelAlias: 'mock/v7c01',
+      model: new MockLanguageModelV3({}),
+      output: new PassThrough(),
+      cwd: root,
+      env: fixtureRuntimeEnvironment(v7c01, {}),
+      allowWorkspaceTaskReads: true,
+      desktopAutonomyHost: { home },
+      threadNavigation: {
+        canNavigate: () => false,
+        list: async () => ({ ok: true, value: { currentTitle: 'eval', threads: [] } }),
+        requestSwitch: async () => ({ ok: false, error: { code: 'THREAD_NAVIGATION_FORBIDDEN', message: 'eval stub' } }),
+      },
+    });
+    assert.equal(app.moduleConfig.contextCompaction.inputBudgetTokens, 26624);
+    assert.equal(app.moduleConfig.enabled.terminal, true);
+    assert.equal(app.moduleConfig.enabled.todoist, true);
+    assert.equal(Boolean(app.toolMetadata?.('terminal_exec')), true);
+    assert.equal(Boolean(app.toolMetadata?.('herdr_pi_discover')), true);
+    assert.equal(Boolean(app.toolMetadata?.('herdr_pi_read')), true);
+    assert.equal(Boolean(app.toolMetadata?.('herdr_pi_control')), true);
+    assert.equal(Boolean(app.toolMetadata?.('thread_list')), true);
+    assert.equal(Boolean(app.toolMetadata?.('thread_switch')), true);
+    assert.equal(Boolean(app.toolMetadata?.('todoist_list_tasks')), true);
+    assert.equal(fixtureRuntimeEnvironment(v7c01, { TODOIST_API_TOKEN: 'keep-me' }).TODOIST_API_TOKEN, 'keep-me');
+    delete process.env.SERIKA_EVAL_DAILY_MODULES;
+    assert.equal(fixtureRuntimeEnvironment(v7c01, {}).TODOIST_API_TOKEN, undefined);
+    const diagnostics = await app.getContextDiagnostics();
+    assert.equal(diagnostics.ok, true);
+  } finally {
+    app?.dispose();
+    if (prev === undefined) delete process.env.SERIKA_EVAL_DAILY_MODULES;
+    else process.env.SERIKA_EVAL_DAILY_MODULES = prev;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('collectEvidence awaits settleModelUsage before reading listModelUsage', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'serika-eval-settle-usage-')));
+  try {
+    await mkdir(join(root, 'workspace', '.runloom'), { recursive: true });
+    let settled = false;
+    const order = [];
+    const mockApp = {
+      settleModelUsage: async () => {
+        order.push('settle:start');
+        await new Promise(resolve => setTimeout(resolve, 15));
+        settled = true;
+        order.push('settle:end');
+      },
+      store: { getContextCompactions: async () => [] },
+      executionRecords: {
+        listModelUsage: async () => {
+          order.push('listModelUsage');
+          return {
+            calls: settled ? [{ id: 'c1', cacheReadTokens: 120, cacheWriteTokens: 40 }] : [],
+            droppedCount: 0,
+          };
+        },
+      },
+    };
+    const mockController = {
+      getHistory: async () => [],
+      runs: { list: async () => [] },
+      memory: { getReferences: () => null },
+      getContextDiagnostics: async () => ({ ok: true, value: {} }),
+    };
+    const ev = await collectEvidence(root, {}, mockApp, mockController, { threadId: 'eval', phases: [], error: null });
+    assert.deepEqual(order, ['settle:start', 'settle:end', 'listModelUsage']);
+    assert.equal(ev.usage.calls.length, 1);
+    assert.equal(ev.usage.calls[0].cacheReadTokens, 120);
+    assert.equal(ev.usage.calls[0].cacheWriteTokens, 40);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('beginTurnTiming records ttftMs from first primary content/tool event, ignores empty/skill events, and unsubscribes idempotently', () => {
+  let clock = 100;
+  let listener = null;
+  let unsubCount = 0;
+  const controller = {
+    subscribe(fn) {
+      listener = fn;
+      return () => {
+        unsubCount += 1;
+        listener = null;
+      };
+    },
+  };
+
+  // Case 1: ignores state, skill run-event, empty message.delta; locks on first non-empty message.delta
+  const t1 = beginTurnTiming(controller, () => clock);
+  clock = 120;
+  listener({ type: 'state', state: { kind: 'running' } });
+  clock = 140;
+  listener({ type: 'run-event', phase: 'skill', event: { type: 'message.delta', data: { text: 'skill' } } });
+  clock = 160;
+  listener({ type: 'run-event', phase: 'primary', event: { type: 'message.delta', data: { text: '' } } });
+  clock = 175;
+  listener({ type: 'run-event', phase: 'primary', event: { type: 'message.delta', data: { text: 'hi' } } });
+  clock = 250;
+  listener({ type: 'run-event', phase: 'primary', event: { type: 'tool.call.requested', data: { toolName: 'read_file' } } });
+  clock = 320;
+  assert.deepEqual(t1.finish(), { ttftMs: 75, turnDurationMs: 220 });
+  assert.equal(unsubCount, 1);
+  assert.equal(listener, null);
+  t1.finish();
+  assert.equal(unsubCount, 1);
+
+  // Case 2: locks on tool.call.requested
+  clock = 500;
+  const t2 = beginTurnTiming(controller, () => clock);
+  clock = 542;
+  listener({ type: 'run-event', phase: 'primary', event: { type: 'tool.call.requested', data: { toolName: 'shell_exec' } } });
+  clock = 690;
+  assert.deepEqual(t2.finish(), { ttftMs: 42, turnDurationMs: 190 });
+  assert.equal(unsubCount, 2);
+
+  // Case 3: no matching event leaves ttftMs null
+  clock = 800;
+  const t3 = beginTurnTiming(controller, () => clock);
+  clock = 830;
+  assert.deepEqual(t3.finish(), { ttftMs: null, turnDurationMs: 30 });
+  assert.equal(unsubCount, 3);
 });

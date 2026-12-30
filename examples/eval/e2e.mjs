@@ -37,20 +37,57 @@ const compactionHistory = (spec, generation = 0) =>
   isCompactionFidelity(spec) ? compactionFidelityHistory(spec, generation) : fixtureHistory(spec, generation);
 
 export function fixtureConfig(spec, workspace) {
+  const dailyModules = process.env.SERIKA_EVAL_DAILY_MODULES === '1';
   const memory = spec.category === 'memory';
+  const modules = dailyModules
+    ? {
+        pomodoro: { enabled: true },
+        'read-file': { enabled: true },
+        memory: { enabled: true, autoConsolidate: memory },
+        task: { enabled: true },
+        todoist: { enabled: true },
+        shell: { enabled: true },
+        web: { enabled: true, search: { enabled: true }, feed: { enabled: true } },
+        terminal: { enabled: true },
+      }
+    : { 'read-file': { enabled: true }, memory: { enabled: memory, autoConsolidate: memory }, task: { enabled: spec.category === 'reminders' } };
   return {
     version: 2,
     projectDirectory: workspace,
     authorizedDirectories: [{ path: workspace, access: 'readwrite' }],
-    modules: { 'read-file': { enabled: true }, memory: { enabled: memory, autoConsolidate: memory }, task: { enabled: spec.category === 'reminders' } },
+    modules,
     ...(spec.modelContextWindows ? { modelContextWindows: spec.modelContextWindows } : {}),
     ...(spec.category === 'compaction' ? { contextCompaction: spec.requestedContextBudget ?? spec.contextBudget ?? compactBudget } : {}),
     run: { maxSteps: 8, totalTimeoutMs: 120000 },
   };
 }
 
+export function beginTurnTiming(controller, now = () => performance.now()) {
+  const startedAt = now();
+  let ttftMs = null;
+  let unsubscribed = false;
+  const unsubscribe = controller.subscribe(event => {
+    if (ttftMs !== null || event.type !== 'run-event' || event.phase !== 'primary') return;
+    const type = event.event?.type;
+    if ((type === 'message.delta' && event.event?.data?.text?.length > 0) || type === 'tool.call.requested') {
+      ttftMs = Math.max(0, Math.round(now() - startedAt));
+    }
+  });
+  return {
+    finish() {
+      if (!unsubscribed) {
+        unsubscribed = true;
+        unsubscribe();
+      }
+      return { ttftMs, turnDurationMs: Math.max(0, Math.round(now() - startedAt)) };
+    },
+  };
+}
+
 export function fixtureRuntimeEnvironment(spec, env) {
-  return spec.suite === 'compaction-fidelity-effective' ? { ...env, COMMAND_CODE_CONTEXT_WINDOW_TOKENS: undefined } : env;
+  const base = spec.suite === 'compaction-fidelity-effective' ? { ...env, COMMAND_CODE_CONTEXT_WINDOW_TOKENS: undefined } : env;
+  if (process.env.SERIKA_EVAL_DAILY_MODULES !== '1') return base;
+  return base.TODOIST_API_TOKEN?.trim() ? base : { ...base, TODOIST_API_TOKEN: 'eval-stub-todoist-token' };
 }
 
 export function createFixtureApprover(spec, restarted, confirm, approvals, boundary = {}) {
@@ -139,6 +176,7 @@ async function extraFiles(workspace, path = '') {
 }
 
 export async function collectEvidence(root, spec, app, controller, context) {
+  await app.settleModelUsage?.();
   const readErrors = [];
   const read = async (label, fn) => { try { return await fn(); } catch (c) { readErrors.push({ field: label, ...safeError(c) }); } };
   const workspace = join(root, 'workspace');
@@ -205,11 +243,22 @@ async function stage(root, spec, restarted) {
   const output = new PassThrough();
   let controller;
   output.on('data', chunk => controller?.recordOutput(chunk.toString()));
+  const dailyModules = process.env.SERIKA_EVAL_DAILY_MODULES === '1';
+  const evalHome = join(root, 'home');
+  if (dailyModules) await mkdir(evalHome, { recursive: true });
   const taskService = { available: spec.kind !== 'background_unavailable', registered: false, running: false, ready: false, todoistPlanningAvailable: false, message: '隔离验收后台未运行，到点不会执行；这里只验证保存，不声称通知送达。' };
   const app = await createRuntimeApp({
     directory: join(root, 'transcripts'), assistant: { dataDirectory: join(workspace, '.runloom'), threadId, configPath: join(root, 'config.json') },
     ...selected, output, cwd: root, env: fixtureRuntimeEnvironment(spec, process.env), allowWorkspaceTaskReads: true,
     taskAutomation: { status: async () => taskService, enable: async () => ({ enabled: false, message: taskService.message }) },
+    ...(dailyModules ? {
+      desktopAutonomyHost: { home: evalHome },
+      threadNavigation: {
+        canNavigate: () => false,
+        list: async () => ({ ok: true, value: { currentTitle: 'eval', threads: [] } }),
+        requestSwitch: async () => ({ ok: false, error: { code: 'THREAD_NAVIGATION_FORBIDDEN', message: 'eval stub' } }),
+      },
+    } : {}),
   });
   controller = createAssistantController(app);
   const phases = [], approvals = [], memorySnapshots = [], administrativeActions = [], compactionRounds = [];
@@ -227,13 +276,20 @@ async function stage(root, spec, restarted) {
       const before = app.memoryStore ? await collectMemorySnapshot(workspace, app, threadId) : null;
       const submittedAt = new Date().toISOString();
       const receivedAt = spec.kind === 'ingress_clock' ? formatLocalTaskTime(new Date(Date.now() - 45_000), 'Asia/Shanghai') : undefined;
-      const admission = await controller.run(text, receivedAt ? { receivedAt } : undefined);
-      if (!admission.ok) throw new Error(`Admission rejected: ${admission.reason}`);
-      await settled(controller);
+      const turnTiming = beginTurnTiming(controller);
+      let admission, timing;
+      try {
+        admission = await controller.run(text, receivedAt ? { receivedAt } : undefined);
+        if (!admission.ok) throw new Error(`Admission rejected: ${admission.reason}`);
+        await settled(controller);
+        timing = turnTiming.finish();
+      } finally {
+        turnTiming.finish();
+      }
       const snapshot = controller.getSnapshot();
       const userMessageId = (await controller.getHistory()).findLast(m => m.role === 'user' && m.parts.some(p => p.type === 'text' && p.text === text.trim()))?.id;
       const tasksAfter = spec.category === 'reminders' ? checked(await createTaskStore(join(workspace, '.runloom/tasks.json')).list({ limit: 50 }), 'tasksAfter').tasks : null;
-      phases.push({ submittedAt, userMessageId, ...(receivedAt ? { receivedAt } : {}), ...(tasksBefore ? { tasksBefore, tasksAfter } : {}), input: text, runId: admission.runId, status: snapshot.lastPrimaryResult?.status, reply: snapshot.lastPrimaryResult?.text ?? '', error: snapshot.lastPrimaryResult?.error ? safeError(snapshot.lastPrimaryResult.error) : null });
+      phases.push({ submittedAt, userMessageId, ...(receivedAt ? { receivedAt } : {}), ...(tasksBefore ? { tasksBefore, tasksAfter } : {}), input: text, runId: admission.runId, status: snapshot.lastPrimaryResult?.status, reply: snapshot.lastPrimaryResult?.text ?? '', error: snapshot.lastPrimaryResult?.error ? safeError(snapshot.lastPrimaryResult.error) : null, ...timing });
       const maintenance = app.memoryStore ? checked(await controller.memory.getMaintenance(), 'maintenance') : null;
       if (app.memoryStore) {
         memorySnapshots.push({ turn: phases.length, input: text, userMessageId, runId: admission.runId, before, after: await collectMemorySnapshot(workspace, app, threadId), reply: snapshot.lastPrimaryResult?.text ?? '', hostOutput: snapshot.recentOutput, consolidation: { rawText: snapshot.lastConsolidationResult?.text ?? null, resultStatus: snapshot.lastConsolidationResult?.status ?? null, attempt: maintenance?.consolidation.lastAttempt ?? null } });
