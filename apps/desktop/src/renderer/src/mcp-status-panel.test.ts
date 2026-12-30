@@ -72,9 +72,10 @@ import {
   usageLabel,
 } from "./records.js";
 import {
-  PomodoroPanel,
+  PomodoroCapsule,
   RssPanel,
   automationStatuses,
+  formatPomodoroRemaining,
   skillSchedulePreview,
   validPomodoroMinutes,
   type SkillScheduleDraft,
@@ -127,13 +128,16 @@ describe("MCP status, execution timelines, model usage, and split-pane layout", 
     assert.equal(loadChatFraction("2"), 0.7);
     assert.equal(loadSidebarOpen("collapsed"), false);
     assert.equal(loadSidebarOpen(null), true);
-    assert.equal(dashboardTabForDetail("home"), "设置");
-    assert.equal(dashboardTabForDetail("pomodoro"), "手札");
-    assert.equal(dashboardTabForDetail("reminders"), "手札");
-    assert.equal(dashboardTabForDetail("arrangements"), "手札");
-    const reminderStack = pagesAfterOpen({ stack: [], current: { tab: "reminders", route: "home" }, next: { tab: "arrangements", route: "home" }, fresh: false });
-    assert.equal(backLabel(reminderStack), "返回提醒");
-    assert.deepEqual(backFrom(reminderStack).page, { tab: "reminders", route: "home" });
+    assert.equal(dashboardTabForDetail("home"), null);
+    assert.equal(dashboardTabForDetail("pomodoro"), null);
+    assert.equal(dashboardTabForDetail("reminders"), null);
+    assert.equal(dashboardTabForDetail("arrangements"), null);
+    assert.equal(dashboardTabForDetail("tasks"), "任务");
+    assert.equal(dashboardTabForDetail("memory"), "记忆");
+    assert.equal(dashboardTabForDetail("records"), "设置");
+    const recordsStack = pagesAfterOpen({ stack: [], current: { tab: "settings", route: "advanced" }, next: { tab: "records", route: "home" }, fresh: false });
+    assert.equal(backLabel(recordsStack), "返回高级");
+    assert.deepEqual(backFrom(recordsStack).page, { tab: "settings", route: "advanced" });
     assert.equal(SETTINGS_OTHER_ROWS.some((r) => r.route === "advanced"), true);
   });
 
@@ -290,7 +294,23 @@ describe("settings panels: build, schedules, presets, memory, devices, services,
     }
     assert.equal(renderToStaticMarkup(createElement(RssPanel, { enabled: false, busy: false })), "");
     assert.match(renderToStaticMarkup(createElement(RssPanel, { enabled: true, busy: true })), /启用后台服务/);
-    assert.equal(validPomodoroMinutes("25") && !validPomodoroMinutes("181"), true);
-    assert.doesNotMatch(renderToStaticMarkup(createElement(PomodoroPanel, { enabled: true, busy: true, output: "" })), /id="focus-minutes"[^>]*disabled/);
+    assert.equal(validPomodoroMinutes("25"), true);
+    for (const invalid of ["0", "181", "-5", "abc", "", "12.5"]) assert.equal(validPomodoroMinutes(invalid), false);
+    assert.deepEqual(formatPomodoroRemaining("2026-10-08T01:02:05.000Z", Date.parse("2026-10-08T01:00:00.000Z")), { seconds: 125, label: "02:05" });
+    assert.deepEqual(formatPomodoroRemaining("2026-10-08T00:59:00.000Z", Date.parse("2026-10-08T01:00:00.000Z")), { seconds: 0, label: "00:00" });
+    assert.deepEqual(formatPomodoroRemaining("not-a-date", Date.parse("2026-10-08T01:00:00.000Z")), { seconds: 0, label: "--:--" });
+    assert.equal(renderToStaticMarkup(createElement(PomodoroCapsule, { enabled: false, busy: false })), "");
+    const idleCapsule = renderToStaticMarkup(createElement(PomodoroCapsule, { enabled: true, busy: true, defaultOpen: true, output: "" }));
+    assert.match(idleCapsule, /aria-label="番茄钟"/);
+    assert.match(idleCapsule, /id="focus-minutes"/);
+    assert.doesNotMatch(idleCapsule, /id="focus-minutes"[^>]*disabled/);
+    const runningCapsule = renderToStaticMarkup(createElement(PomodoroCapsule, {
+      enabled: true,
+      defaultOpen: true,
+      initialStatus: { state: "running", endsAt: new Date(Date.now() + 125_000).toISOString() },
+    }));
+    assert.match(runningCapsule, /role="timer"[^>]*aria-label="剩余专注时间"[\s\S]*<span>\d{2}:\d{2}<\/span>/);
+    assert.match(runningCapsule, /取消计时/);
+    assert.doesNotMatch(runningCapsule, /id="focus-minutes"/);
   });
 });

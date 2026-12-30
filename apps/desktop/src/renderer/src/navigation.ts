@@ -49,7 +49,7 @@ const ROUTE_COPY: Record<SettingsRoute, { title: string; description: string }> 
 
 export const settingsCopy = (route: SettingsRoute) => ROUTE_COPY[route];
 
-export type DetailTab = "threads" | "tasks" | "reminders" | "arrangements" | "home" | "records" | "memory" | "pomodoro" | "settings";
+export type DetailTab = "threads" | "tasks" | "records" | "memory" | "settings";
 
 /** `route` only distinguishes settings pages; other tabs represent a single page each. */
 export interface PersonalPage {
@@ -58,8 +58,7 @@ export interface PersonalPage {
 }
 
 const DETAIL_TITLES: Record<Exclude<DetailTab, "settings">, string> = {
-  threads: "全部对话", tasks: "任务", reminders: "提醒", arrangements: "定时安排与订阅",
-  home: "工作区", records: "执行记录", memory: "记忆", pomodoro: "番茄钟",
+  threads: "全部对话", tasks: "任务", records: "执行记录", memory: "记忆",
 };
 
 export function pageTitle(page: PersonalPage): string {
@@ -96,8 +95,7 @@ export function backLabel(stack: readonly PersonalPage[]): string {
 export type PersonalPill = "手札" | "任务" | "记忆" | "设置";
 
 export function dashboardTabForDetail(detail: string): PersonalPill | null {
-  if (detail === "pomodoro" || detail === "reminders" || detail === "arrangements") return "手札";
   if (detail === "tasks") return "任务";
   if (detail === "memory") return "记忆";
-  return detail === "settings" || ["modules", "records", "context", "home"].includes(detail) ? "设置" : null;
+  return detail === "settings" || ["modules", "records", "context"].includes(detail) ? "设置" : null;
 }

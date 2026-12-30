@@ -43,6 +43,7 @@ import {
 } from "./settings.js";
 import {
   SCHEDULE_TEMPLATES,
+  TasksHome,
   TasksPage,
   ThreadsPanel,
   groupTaskRows,
@@ -107,10 +108,10 @@ function mkTask(id: string, goal: string, day: number, phase: WorkTaskPhase = "p
 function renderTasksPage(overrides: Partial<TasksPageProps> = {}) {
   return renderToStaticMarkup(createElement(TasksPage, {
     tasksEnabled: true, tasks: [], openedTask: null, loading: false, error: null, busy: false, now,
-    segment: "tasks", reminders: [], reminderOther: 0, remindersLoading: false, remindersError: "",
+    segment: "tasks", reminders: [], remindersLoading: false, remindersError: "",
     openedReminder: null, pendingCancel: null, onSegment: noop, onOpenTask: noop, onOpenReminder: noop,
     onBack: noop, onCreate: noop, onContinue: noop, onCancelReminder: noop, onConfirmCancel: noop,
-    onDismissCancel: noop, onOpenArrangements: noop, advanced: null, ...overrides,
+    onDismissCancel: noop, advanced: null, ...overrides,
   }));
 }
 
@@ -165,6 +166,21 @@ describe("personal tasks, scheduled items, and composer handoffs", () => {
     assert.match(busyHtml, /disabled="">确认取消<\/button>/);
     assert.doesNotMatch(busyHtml, /disabled="">先不要<\/button>/);
 
+    for (const blocked of [{ acting: true }, { cancelling: true }]) {
+      const blockedHtml = renderTasksPage(blocked);
+      assert.match(blockedHtml, /role="tab"[^>]*aria-selected="true"[^>]*disabled=""/);
+      assert.match(blockedHtml, /role="tab"[^>]*aria-selected="false"[^>]*disabled=""/);
+    }
+    const scheduledHomeHtml = renderToStaticMarkup(createElement(TasksHome, {
+      tasksEnabled: true, tasks: [], selected: null, loading: false, error: null, busy: false,
+      focused: false, workspaceReady: true, refreshToken: 0, identity: "cfg:/ws", formRequest: 0,
+      scheduledRequest: 1, scheduledExtras: createElement("section", { "aria-label": "额外安排" }, "INBOX_AND_AUTOMATION"),
+      onSelect: noop, onCreate: noop, onContinue: noop, advancedForm: null, advancedDetail: null,
+    }));
+    assert.match(scheduledHomeHtml, /role="tab"[^>]*aria-selected="true"[^>]*>[\s\S]*定时任务<\/button>/);
+    assert.match(scheduledHomeHtml, /INBOX_AND_AUTOMATION/);
+    assert.doesNotMatch(scheduledHomeHtml, /在「定时安排与订阅」里查看/);
+
     const createHandoff = planTaskCreateHandoff(SCHEDULE_TEMPLATES[0]!.prompt);
     assert.equal(nextComposerText("保留草稿", createHandoff), "保留草稿");
     assert.equal(nextComposerText("", createHandoff), SCHEDULE_TEMPLATES[0]!.prompt);
@@ -191,7 +207,7 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     const briefNow = new Date("2026-10-08T01:00:00Z");
     const offFeeds: TodayBriefFeeds = { reminders: [], remindersState: "ready", inbox: [], inboxState: "ready", worker: { ok: true, registered: true, running: true, rssEnabled: true, notifyEnabled: true, notificationRoutingEnabled: true }, workerState: "ready" };
     const renderToday = (overrides: Partial<TodayPanelProps> = {}) =>
-      renderToStaticMarkup(createElement(TodayPanel, { info, tasks: [], tasksLoading: false, tasksError: null, feeds: offFeeds, now: briefNow, onContinue: noop, onPomodoro: noop, onAutomation: noop, ...overrides }));
+      renderToStaticMarkup(createElement(TodayPanel, { info, tasks: [], tasksLoading: false, tasksError: null, feeds: offFeeds, now: briefNow, onContinue: noop, onAutomation: noop, ...overrides }));
 
     const doneItem = { id: "done", promptPreview: "睡觉", runAt: briefNow.toISOString(), status: "completed", finishedAt: briefNow.toISOString(), resultPreview: "睡", acknowledgedAt: null, error: null };
     assert.deepEqual(projectInboxFeeds({ tasks: [doneItem], truncated: false } as TaskListV3, briefNow, () => true), []);
@@ -263,25 +279,32 @@ describe("personal Today brief, settings routes, spotlight search, header contro
 
     const basePane: DashboardPaneProps = {
       info, busy: false, sending: false, switchingThread: false, detailsOpen: true,
-      detailTab: "reminders", settingsRoute: "home", pageStack: [],
+      detailTab: "tasks", settingsRoute: "home", pageStack: [],
       initialSettings: false, initialSettingsError: null, searchOpen: false,
       appearance: "light", onAppearance: noop, output: "", showOutput: false, setShowOutput: noop,
       memoryRefresh: 0, contextRefresh: 0, automationRefresh: 0,
       records: { status: "ready", runs: [] }, recordDetail: { status: "idle" }, traceFocusTool: null,
       briefFeeds: offFeeds,
       workTasks: { enabled: true, tasks: [], task: null, loading: false, acting: false, locked: false, error: null, notice: null, creationDraft: null, draftReady: true, draftError: null, reread: noop, retryDrafts: noop, select: noop, create: async () => false } as unknown as DashboardPaneProps["workTasks"],
-      taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, taskResultFocus: null,
-      threadDrafts: new Map(), pageTitle: pageTitle({ tab: "reminders", route: "home" }), pageDescription: PAGE_DESCRIPTIONS.reminders,
-      inspectorKey: "reminders", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
+      taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, scheduledRequest: 0, taskResultFocus: null,
+      threadDrafts: new Map(), pageTitle: pageTitle({ tab: "tasks", route: "home" }), pageDescription: PAGE_DESCRIPTIONS.tasks,
+      inspectorKey: "tasks", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
       runtime: { openRecord: async () => {}, closeRecord: noop, reloadOpenRecords: async () => {}, refreshAutomation: noop, refreshThreads: noop } as unknown as DashboardPaneProps["runtime"],
       setDetailsOpen: noop, setMobileDashboard: noop, setSearchOpen: noop, setError: noop, setInput: noop, inputRef: { current: null },
-      openDetails: noop, openSettings: noop, goBack: noop, openTask: noop, composeTask: noop,
+      openDetails: noop, openSettings: noop, goBack: noop, openTask: noop, openScheduledTasks: noop, composeTask: noop,
       applyTaskHandoff: noop, continueBrief: noop, selectConversation: async () => {}, newConversation: async () => {},
     };
-    const remindersPaneHtml = renderToStaticMarkup(createElement(DashboardPane, basePane));
-    assert.match(remindersPaneHtml, /aria-current="page">手札<\/button>/);
-    assert.doesNotMatch(remindersPaneHtml, /aria-label="设置"[^>]*aria-current="page"/);
-    assert.match(remindersPaneHtml, /class="page-back"[^>]*aria-label="回到手札"/);
+    const tasksPaneHtml = renderToStaticMarkup(createElement(DashboardPane, basePane));
+    assert.match(tasksPaneHtml, /aria-current="page">任务<\/button>/);
+    assert.doesNotMatch(tasksPaneHtml, /aria-label="设置"[^>]*aria-current="page"/);
+    assert.doesNotMatch(tasksPaneHtml, /aria-label="番茄钟"/);
+    assert.doesNotMatch(tasksPaneHtml, /打开番茄钟/);
+    const pomodoroPaneHtml = renderToStaticMarkup(createElement(DashboardPane, {
+      ...basePane,
+      info: { ...info, pomodoroControls: true, commands: ["pomodoro"] } as AppInfo,
+    }));
+    assert.match(pomodoroPaneHtml, /aria-label="番茄钟"/);
+    assert.doesNotMatch(pomodoroPaneHtml, /打开番茄钟/);
 
     const contextStack = [{ tab: "settings" as const, route: "home" as const }, { tab: "settings" as const, route: "advanced" as const }];
     const contextPaneHtml = renderToStaticMarkup(createElement(DashboardPane, {
@@ -415,13 +438,13 @@ describe("personal Today brief, settings routes, spotlight search, header contro
       records: { status: "idle" }, recordDetail: { status: "idle" }, traceFocusTool: null,
       briefFeeds: offFeeds,
       workTasks: { tasks: [], task: null, loading: false, error: null, acting: false, select: noop } as never,
-      taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, taskResultFocus: null,
+      taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, scheduledRequest: 0, taskResultFocus: null,
       threadDrafts: new Map(), pageTitle: "高级", pageDescription: "数据位置、上下文、执行诊断、版本与备份。",
       inspectorKey: "settings:advanced", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
       runtime: { openRecord: async () => {}, closeRecord: noop, reloadOpenRecords: async () => {}, refreshThreads: noop, refreshAutomation: noop } as never,
       setDetailsOpen: noop, setMobileDashboard: noop, setSearchOpen: noop, setError: noop,
       setInput: noop, inputRef: { current: null }, openDetails: noop, openSettings: noop, goBack: noop,
-      openTask: noop, composeTask: noop, applyTaskHandoff: noop, continueBrief: noop,
+      openTask: noop, openScheduledTasks: noop, composeTask: noop, applyTaskHandoff: noop, continueBrief: noop,
       selectConversation: async () => {}, newConversation: async () => {},
     }));
     assert.match(advancedHtml, /数据位置、上下文、执行诊断、版本与备份。/);
@@ -614,13 +637,13 @@ describe("personal Today brief, settings routes, spotlight search, header contro
         records: { status: "idle" }, recordDetail: { status: "idle" }, traceFocusTool: null,
         briefFeeds: offFeeds,
         workTasks: { tasks: [], task: null, loading: false, error: null, acting: false, select: noop } as never,
-        taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, taskResultFocus: null,
+        taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, scheduledRequest: 0, taskResultFocus: null,
         threadDrafts: new Map(), pageTitle: "通知与后台", pageDescription: "定时安排与后台提醒。",
         inspectorKey: "settings:notifications", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
         runtime: { openRecord: async () => {}, closeRecord: noop, reloadOpenRecords: async () => {}, refreshThreads: noop, refreshAutomation: noop } as never,
         setDetailsOpen: noop, setMobileDashboard: noop, setSearchOpen: noop, setError: noop,
         setInput: noop, inputRef: { current: null }, openDetails: noop, openSettings: noop, goBack: noop,
-        openTask: noop, composeTask: noop, applyTaskHandoff: noop, continueBrief: noop,
+        openTask: noop, openScheduledTasks: noop, composeTask: noop, applyTaskHandoff: noop, continueBrief: noop,
         selectConversation: async () => {}, newConversation: async () => {},
       }));
 
@@ -948,21 +971,22 @@ describe("personal Today brief, settings routes, spotlight search, header contro
 
     const selectedTaskIds: string[] = [];
     let openedDetail = 0;
+    let openedScheduled = 0;
     const paneTree = DashboardPane({
-      info, busy: false, sending: false, switchingThread: false, detailsOpen: false, detailTab: "home",
+      info, busy: false, sending: false, switchingThread: false, detailsOpen: false, detailTab: "tasks",
       settingsRoute: "home", pageStack: [], initialSettings: false, initialSettingsError: null, searchOpen: false,
       appearance: "light", onAppearance: noop, output: "", showOutput: false, setShowOutput: noop,
       memoryRefresh: 0, contextRefresh: 0, automationRefresh: 0,
       records: { status: "idle" }, recordDetail: { status: "idle" }, traceFocusTool: null,
       briefFeeds: offFeeds,
       workTasks: { tasks: [task], task: null, loading: false, error: null, acting: false, select: (id: string) => selectedTaskIds.push(id) } as never,
-      taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, taskResultFocus: null,
+      taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, scheduledRequest: 0, taskResultFocus: null,
       threadDrafts: new Map(), pageTitle: "", pageDescription: "",
-      inspectorKey: "home", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
+      inspectorKey: "tasks", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
       runtime: { openRecord: async () => {}, closeRecord: noop, reloadOpenRecords: async () => {}, refreshThreads: noop, refreshAutomation: noop } as never,
       setDetailsOpen: noop, setMobileDashboard: noop, setSearchOpen: noop, setError: noop,
       setInput: noop, inputRef: { current: null }, openDetails: noop, openSettings: noop, goBack: noop,
-      openTask: () => { openedDetail += 1; }, composeTask: noop, applyTaskHandoff: noop, continueBrief: noop,
+      openTask: () => { openedDetail += 1; }, openScheduledTasks: () => { openedScheduled += 1; }, composeTask: noop, applyTaskHandoff: noop, continueBrief: noop,
       selectConversation: async () => {}, newConversation: async () => {},
     });
     const findTodayPanel = (node: ReactNode): { props: TodayPanelProps } | null => {
@@ -980,10 +1004,12 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     todayNode!.props.onOpenTask!(uuid);
     assert.deepEqual(selectedTaskIds, [uuid]);
     assert.equal(openedDetail, 1);
+    todayNode!.props.onAutomation();
+    assert.equal(openedScheduled, 1);
 
     const todayHtml = renderToStaticMarkup(createElement(TodayPanel, {
       info, tasks: [task], tasksLoading: false, tasksError: null, feeds: offFeeds,
-      now: new Date("2026-10-08T01:00:00Z"), onContinue: noop, onPomodoro: noop, onAutomation: noop, onOpenTask: noop,
+      now: new Date("2026-10-08T01:00:00Z"), onContinue: noop, onAutomation: noop, onOpenTask: noop,
     }));
     assert.match(todayHtml, /class="today-card-open"[^>]*><span>验收报告<\/span>/);
     assert.equal(todayHtml.includes(uuid), false);

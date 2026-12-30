@@ -247,12 +247,12 @@ export function settledReminderRows(tasks: readonly {
 export interface TasksPageProps {
   tasksEnabled: boolean; tasks: readonly WorkTask[]; openedTask: WorkTask | null; loading: boolean; error: string | null;
   busy: boolean; acting?: boolean; cancelling?: boolean; now?: Date; opening?: boolean; segment: "tasks" | "scheduled";
-  reminders: readonly ScheduledTaskRow[]; reminderOther: number; remindersLoading: boolean; remindersError: string;
+  reminders: readonly ScheduledTaskRow[]; remindersLoading: boolean; remindersError: string;
   openedReminder: ScheduledTaskRow | null; pendingCancel: ScheduledTaskRow | null;
   onSegment: (segment: "tasks" | "scheduled") => void; onOpenTask: (id: string) => void; onOpenReminder: (id: string) => void;
   onBack: () => void; onCreate: (handoff: TaskComposerHandoff) => void; onContinue: (handoff: TaskComposerHandoff) => void;
   onCancelReminder: (row: ScheduledTaskRow) => void; onConfirmCancel: () => void; onDismissCancel: () => void;
-  onOpenArrangements: () => void; advanced: React.ReactNode;
+  scheduledExtras?: React.ReactNode; advanced: React.ReactNode;
 }
 
 export function TasksPage(props: TasksPageProps) {
@@ -308,7 +308,6 @@ function ScheduledTaskList(props: TasksPageProps & { now: Date }) {
       <h2>{group.bucket}</h2>
       {group.items.map((item) => <button type="button" className="task-row" key={`${item.kind}:${item.id}`} disabled={props.cancelling === true} onClick={() => props.onOpenReminder(item.id)}><span>{item.title}</span><small>{item.family === "schedule" ? `${item.kindLabel} · ${item.when} · ${item.status}` : `${item.when} · ${item.status}`}</small></button>)}
     </section>)}
-    {props.reminderOther > 0 ? <p className="task-note">另有 {props.reminderOther} 条其他定时安排。<button type="button" className="ghost" onClick={props.onOpenArrangements}>在「定时安排与订阅」里查看</button></p> : null}
     {empty || props.remindersError ? <section className="task-template-list" aria-label="为你推荐">
       <h2>为你推荐</h2>
       {SCHEDULE_TEMPLATES.map((t) => <div className="task-template" key={t.id}>
@@ -316,6 +315,7 @@ function ScheduledTaskList(props: TasksPageProps & { now: Date }) {
         <button type="button" className="task-template-add" aria-label={`用「${t.title}」开始`} disabled={props.busy} onClick={() => props.onCreate({ ...planTaskCreateHandoff(t.prompt), purpose: "arrangement" })}><Plus size={16} aria-hidden="true" /></button>
       </div>)}
     </section> : null}
+    {props.scheduledExtras ?? null}
   </>;
 }
 
@@ -386,25 +386,26 @@ function ReminderThread({ row, now, busy, cancelling, error, pendingCancel, onBa
 
 export function TasksHome({
   tasksEnabled, tasks, selected, loading, error, busy, acting = false, focused, workspaceReady, refreshToken, identity, formRequest,
-  onSelect, onCreate, onContinue, onOpenArrangements, advancedForm, advancedDetail,
+  scheduledRequest = 0, scheduledExtras, onSelect, onCreate, onContinue, advancedForm, advancedDetail,
 }: {
   tasksEnabled: boolean; tasks: readonly WorkTask[]; selected: WorkTask | null; loading: boolean; error: string | null;
   busy: boolean; acting?: boolean; focused: boolean; workspaceReady: boolean; refreshToken: number; identity: string;
-  formRequest: number; onSelect: (id: string) => void; onCreate: (handoff: TaskComposerHandoff) => void;
-  onContinue: (handoff: TaskComposerHandoff) => void; onOpenArrangements: () => void;
+  formRequest: number; scheduledRequest?: number; scheduledExtras?: React.ReactNode;
+  onSelect: (id: string) => void; onCreate: (handoff: TaskComposerHandoff) => void;
+  onContinue: (handoff: TaskComposerHandoff) => void;
   advancedForm: React.ReactNode; advancedDetail: React.ReactNode;
 }) {
-  const [segment, setSegment] = useState<"tasks" | "scheduled">("tasks");
+  const [segment, setSegment] = useState<"tasks" | "scheduled">(scheduledRequest > 0 ? "scheduled" : "tasks");
   const [openedTaskId, setOpenedTaskId] = useState<string | null>(null);
   const [openedReminderId, setOpenedReminderId] = useState<string | null>(null);
   const [reminders, setReminders] = useState<ScheduledTaskRow[]>([]);
-  const [reminderOther, setReminderOther] = useState(0);
   const [remindersLoading, setRemindersLoading] = useState(false);
   const [remindersError, setRemindersError] = useState("");
   const [pendingCancel, setPendingCancel] = useState<ScheduledTaskRow | null>(null);
   const [working, setWorking] = useState(false);
   const [showForm, setShowForm] = useState(false);
   const seenForm = useRef(0);
+  const seenScheduled = useRef(scheduledRequest);
   const generation = useRef(0);
   const context = useRef(identity);
   context.current = identity;
@@ -432,7 +433,6 @@ export function TasksHome({
     const captured = context.current;
     if (!workspaceReady) {
       setReminders([]);
-      setReminderOther(0);
       setRemindersError("");
       setRemindersLoading(false);
       return;
@@ -444,7 +444,6 @@ export function TasksHome({
       if (captured !== context.current || request !== generation.current) return;
       if (!result.ok) {
         setReminders([]);
-        setReminderOther(0);
         setRemindersError("提醒读取失败，不代表没有提醒。");
         return;
       }
@@ -455,18 +454,27 @@ export function TasksHome({
       const settled = inbox.ok ? settledReminderRows(inbox.value.tasks, clock) : [];
       const seen = new Set(view.rows.map((r) => r.id));
       setReminders([...view.rows, ...settled.filter((r) => !seen.has(r.id))]);
-      setReminderOther(view.other);
       if (!inbox.ok) setRemindersError("提醒结果读取失败，不代表没有结果。");
     } catch {
       if (captured === context.current && request === generation.current) {
         setReminders([]);
-        setReminderOther(0);
         setRemindersError("提醒读取失败，不代表没有提醒。");
       }
     } finally {
       if (captured === context.current && request === generation.current) setRemindersLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (scheduledRequest <= seenScheduled.current) return;
+    seenScheduled.current = scheduledRequest;
+    setSegment("scheduled");
+    setShowForm(false);
+    setOpenedTaskId(null);
+    setOpenedReminderId(null);
+    if (!working) setPendingCancel(null);
+    void reload();
+  }, [scheduledRequest]);
 
   useEffect(() => {
     void reload();
@@ -502,7 +510,7 @@ export function TasksHome({
   </div> : <TasksPage
     tasksEnabled={tasksEnabled} tasks={tasks} openedTask={openedTask} opening={segment === "tasks" && openedTaskId !== null && openedTask === null}
     loading={loading} error={error} busy={busy || working} acting={acting} cancelling={working}
-    segment={segment} reminders={reminders} reminderOther={reminderOther} remindersLoading={remindersLoading} remindersError={remindersError}
+    segment={segment} reminders={reminders} remindersLoading={remindersLoading} remindersError={remindersError}
     openedReminder={reminders.find((r) => r.id === openedReminderId) ?? null} pendingCancel={pendingCancel}
     onSegment={(next) => {
       if (acting || working) return;
@@ -525,6 +533,6 @@ export function TasksHome({
     }}
     onCreate={onCreate} onContinue={onContinue}
     onCancelReminder={setPendingCancel} onConfirmCancel={() => void confirmCancel()} onDismissCancel={() => setPendingCancel(null)}
-    onOpenArrangements={onOpenArrangements} advanced={openedTask ? advancedDetail : null}
+    scheduledExtras={scheduledExtras} advanced={openedTask ? advancedDetail : null}
   />;
 }

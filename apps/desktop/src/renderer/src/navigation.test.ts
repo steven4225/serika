@@ -57,21 +57,19 @@ it("back and Esc climb one level at a time through pages opened inside the pane 
   assert.equal(pageTitle(settingsPage("home")), "设置");
   assert.equal(pageTitle(settingsPage("advanced")), "高级");
   assert.equal(pageTitle(settingsPage("context")), "上下文与压缩");
-  assert.equal(pageTitle(page("reminders")), "提醒");
-  assert.equal(pageTitle(page("arrangements")), "定时安排与订阅");
+  assert.equal(pageTitle(page("tasks")), "任务");
+  assert.equal(pageTitle(page("memory")), "记忆");
   assert.equal(pageTitle(page("records")), "执行记录");
   assert.equal(pageTitle(page("threads")), "全部对话");
 
-  assert.equal(dashboardTabForDetail("pomodoro"), "手札");
-  assert.equal(dashboardTabForDetail("reminders"), "手札");
-  assert.equal(dashboardTabForDetail("arrangements"), "手札");
   assert.equal(dashboardTabForDetail("tasks"), "任务");
   assert.equal(dashboardTabForDetail("memory"), "记忆");
-  for (const detail of ["settings", "modules", "records", "context", "home"]) {
+  for (const detail of ["settings", "modules", "records", "context"]) {
     assert.equal(dashboardTabForDetail(detail), "设置");
   }
-  assert.equal(dashboardTabForDetail("threads"), null);
-  assert.equal(dashboardTabForDetail("persona"), null);
+  for (const removed of ["home", "pomodoro", "reminders", "arrangements", "threads", "persona"]) {
+    assert.equal(dashboardTabForDetail(removed), null);
+  }
 
   let stack = pagesAfterOpen({ stack: [], current: settingsPage("home"), next: settingsPage("advanced"), fresh: false });
   assert.equal(backLabel(stack), "返回设置");
@@ -93,12 +91,12 @@ it("back and Esc climb one level at a time through pages opened inside the pane 
   assert.equal(backLabel(threads), "返回高级");
   assert.deepEqual(backFrom(threads).page, settingsPage("advanced"));
 
-  const arrangements = pagesAfterOpen({ stack: [], current: page("reminders"), next: page("arrangements"), fresh: false });
-  assert.equal(backLabel(arrangements), "返回提醒");
-  const fromArrangements = backFrom(arrangements);
-  assert.deepEqual(fromArrangements.page, page("reminders"));
-  assert.equal(backLabel(fromArrangements.stack), "回到手札");
-  assert.deepEqual(backFrom(fromArrangements.stack), { page: null, stack: [] });
+  const fromTasks = pagesAfterOpen({ stack: [], current: page("tasks"), next: page("records"), fresh: false });
+  assert.equal(backLabel(fromTasks), "返回任务");
+  const backToTasks = backFrom(fromTasks);
+  assert.deepEqual(backToTasks.page, page("tasks"));
+  assert.equal(backLabel(backToTasks.stack), "回到手札");
+  assert.deepEqual(backFrom(backToTasks.stack), { page: null, stack: [] });
 });
 
 it("top-level entries start fresh, and repeated or ancestor opens never grow or cycle the stack", () => {
@@ -112,7 +110,7 @@ it("top-level entries start fresh, and repeated or ancestor opens never grow or 
     stack = pagesAfterOpen({ stack, current: settingsPage("advanced"), next: settingsPage("advanced"), fresh: false });
   }
   assert.deepEqual(stack, deep);
-  stack.push(page("pomodoro"));
+  stack.push(page("tasks"));
   assert.equal(deep.length, 2);
 
   assert.deepEqual(pagesAfterOpen({ stack: deep, current: page("records"), next: settingsPage("home"), fresh: false }), []);
@@ -121,7 +119,7 @@ it("top-level entries start fresh, and repeated or ancestor opens never grow or 
     [settingsPage("home")],
   );
   assert.deepEqual(
-    pagesAfterOpen({ stack: [page("reminders")], current: page("arrangements"), next: { tab: "reminders", route: "general" }, fresh: false }),
+    pagesAfterOpen({ stack: [page("tasks")], current: page("records"), next: { tab: "tasks", route: "general" }, fresh: false }),
     [],
   );
 
