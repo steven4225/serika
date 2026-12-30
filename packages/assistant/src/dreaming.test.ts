@@ -26,7 +26,7 @@ import { createModuleHost, type ToolPermissionFacts } from "./module-host.js";
 import { createReadFileModule } from "./modules/read-file-module.js";
 import { createRecipeModule } from "./modules/recipe-module.js";
 import { createTodoistModule } from "./modules/todoist-module.js";
-import { recipeHash, RecipeStore } from "./recipe-store.js";
+import { RecipeError, recipeHash, RecipeStore } from "./recipe-store.js";
 import { latestOccurrence, nextOccurrence } from "./recurrence.js";
 import { formatOnceWhen, formatReminderConfirmation, reminderConfirmation, reminderConfirmationText, reminderReadback, reminderWhen } from "./reminder-speech.js";
 import { loadScheduledSkillAutomation, prepareScheduledSkillTask } from "./scheduled-skill.js";
@@ -698,6 +698,67 @@ describe("recipe store & end-to-end acceptance", () => {
         } finally { staleHost.dispose(); }
       }
     } finally { host.dispose(); }
+  });
+
+  it("evicts oldest non-active version on 9th save while preserving active rollback target and 32-recipe catalog cap", async () => {
+    const root = await makeDir("serika-rec-rot-"), ws = join(root, "ws"); await mkdir(ws);
+    const file = join(ws, ".runloom/recipes.json");
+    const store = new RecipeStore(ws, file);
+    const versionDef = (n: number) => ({ ...def, command: `printf v${n}` });
+    const hashes: string[] = [];
+
+    for (let i = 1; i <= 8; i++) {
+      const d = versionDef(i);
+      const saved = await store.save(d, { ...proof, toolCallId: `c-${i}` }, i - 1, sig());
+      hashes.push(recipeHash(d));
+      assert.equal(saved.versions.length, i);
+    }
+    const [v1Hash, v2Hash, ...restHashes] = hashes;
+
+    // Roll back activeHash to v1 before saving v9 so v2 (oldest non-active) must be evicted
+    const rolled = await store.change(def.id, 8, "rollback", v1Hash, sig());
+    assert.equal(rolled.activeHash, v1Hash);
+    assert.equal(rolled.revision, 9);
+
+    const v9Def = versionDef(9);
+    const v9Hash = recipeHash(v9Def);
+    const afterV9 = await store.save(v9Def, { ...proof, toolCallId: "c-9" }, 9, sig());
+    assert.equal(afterV9.versions.length, 8);
+    assert.equal(afterV9.activeHash, v9Hash);
+    assert.deepEqual(afterV9.versions.map((v) => v.hash), [v1Hash, ...restHashes, v9Hash]);
+    assert.equal(afterV9.versions.some((v) => v.hash === v2Hash), false);
+
+    // Reopen fresh RecipeStore and verify raw disk JSON matches
+    const reopened = new RecipeStore(ws, file);
+    const diskDoc = JSON.parse(await readFile(file, "utf8")) as { version: number; recipes: { id: string; revision: number; activeHash: string; versions: { hash: string }[] }[] };
+    assert.equal(diskDoc.version, 1);
+    assert.equal(diskDoc.recipes[0]!.versions.length, 8);
+    assert.deepEqual(diskDoc.recipes[0]!.versions.map((v) => v.hash), [v1Hash, ...restHashes, v9Hash]);
+    const listed = await reopened.list(sig());
+    assert.equal(listed[0]!.versions.length, 8);
+    assert.equal(listed[0]!.activeHash, v9Hash);
+
+    // v1 remains in history and can be rolled back to again
+    const rolledAgain = await reopened.change(def.id, 10, "rollback", v1Hash, sig());
+    assert.equal(rolledAgain.activeHash, v1Hash);
+    assert.equal((await new RecipeStore(ws, file).list(sig()))[0]!.activeHash, v1Hash);
+
+    // Negative: 33rd distinct recipe id still strictly rejects with RECIPE_CAPACITY without evicting others
+    const capFile = join(ws, ".runloom/cap-recipes.json");
+    const capStore = new RecipeStore(ws, capFile);
+    const expectedIds: string[] = [];
+    for (let i = 0; i < 32; i++) {
+      const id = `r-${String(i).padStart(2, "0")}`;
+      expectedIds.push(id);
+      await capStore.save({ id, description: `Recipe ${i}`, command: `printf ${i}`, cwd: "." }, proof, 0, sig());
+    }
+    await assert.rejects(
+      capStore.save({ id: "r-32", description: "Recipe 32", command: "printf 32", cwd: "." }, proof, 0, sig()),
+      (err: unknown) => err instanceof RecipeError && err.code === "RECIPE_CAPACITY" && /Recipe catalog is full/.test(err.message),
+    );
+    const capListed = await new RecipeStore(ws, capFile).list(sig());
+    assert.equal(capListed.length, 32);
+    assert.deepEqual(capListed.map((r) => r.id), expectedIds);
   });
 });
 
