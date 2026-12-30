@@ -40,6 +40,7 @@ export function createThreadBackground(
   compactor: ContextCompactor | undefined,
   extraction: MemoryExtraction | undefined,
   dreaming?: DreamingRunner | undefined,
+  onSettled?: () => void,
 ) {
   let generation = 0, closed = false, task: Promise<void> | undefined, abort: AbortController | undefined;
   return {
@@ -58,7 +59,11 @@ export function createThreadBackground(
         if (!signal.signal.aborted && generation === epoch && dreaming) {
           await dreaming.runOnce(signal.signal);
         }
-      })().finally(() => { task = undefined; abort = undefined; });
+      })().finally(() => {
+        task = undefined;
+        abort = undefined;
+        try { onSettled?.(); } catch { /* Coordinator callbacks cannot break background teardown. */ }
+      });
     },
     async pause() {
       generation++;

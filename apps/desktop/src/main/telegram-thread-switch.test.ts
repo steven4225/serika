@@ -196,7 +196,7 @@ it("TG registers bot menu commands without blocking startup when setCommands fai
   } finally { await f.cleanup(); }
 });
 
-it("desktop thread switches seamlessly route subsequent TG messages with a one-time conversation notice", async () => {
+it("desktop thread switches stay decoupled from TG's bound thread and never expose raw UUIDs", async () => {
   const f = await fixture(async n => response(undefined, `回复-${n}`));
   try {
     await f.bind();
@@ -212,15 +212,17 @@ it("desktop thread switches seamlessly route subsequent TG messages with a one-t
 
     await f.gateway.receive(update(3, "/where"));
     assert.equal(f.calls(), 2);
-    assert.equal(f.sent.at(-1), "当前对话：《桌面上刚聊的行程安排》");
+    assert.equal(f.sent.at(-1), "当前对话：《第一条桌面旧话题》");
+    assert.equal(f.sent.at(-1)!.includes(threadA), false, "must not expose raw thread UUID");
     assert.equal(f.sent.at(-1)!.includes(threadB), false, "must not expose raw thread UUID");
 
     await f.gateway.receive(update(4, "手机继续聊刚才那件事"));
     await until(() => f.store.snapshot().deliveries.find(x => x.key === "result:42:4")?.state === "submitted");
-    const firstOnB = f.store.snapshot().inputs.find(x => x.key === "42:4")!;
-    assert.equal(firstOnB.threadId, threadB);
-    assert.equal(f.sent.at(-1), "当前对话：《桌面上刚聊的行程安排》\n\n回复-3");
-    assert.ok((await f.host.channelReceipt(threadB, firstOnB.runId!))?.runId);
+    const firstAfterDeskSwitch = f.store.snapshot().inputs.find(x => x.key === "42:4")!;
+    assert.equal(firstAfterDeskSwitch.threadId, threadA, "Desktop switch must not hijack TG's bound thread");
+    assert.equal(f.host.info().threadId, threadB, "TG message must not switch Desktop view");
+    assert.equal(f.sent.at(-1), "回复-3");
+    assert.ok((await f.host.channelReceipt(threadA, firstAfterDeskSwitch.runId!))?.runId);
 
     await f.gateway.receive(update(5, "同对话第二条不重复提示"));
     await until(() => f.store.snapshot().deliveries.find(x => x.key === "result:42:5")?.state === "submitted");
@@ -228,7 +230,7 @@ it("desktop thread switches seamlessly route subsequent TG messages with a one-t
   } finally { await f.cleanup(); }
 });
 
-it("TG /threads button selection and /new [follow-up] switch threads and sync desktop UI", async () => {
+it("TG /threads button selection and /new [follow-up] switch TG's own thread independently without hijacking Desktop UI", async () => {
   const f = await fixture(async (n, prompt) => response(undefined, prompt?.includes("一步新建问题") ? "一步新建答复" : `模型回复-${n}`));
   try {
     await f.bind();
@@ -237,14 +239,14 @@ it("TG /threads button selection and /new [follow-up] switch threads and sync de
     const threadA = f.host.info().threadId;
 
     await f.gateway.receive(update(3, "/new"));
-    const threadB = f.host.info().threadId;
+    const threadB = f.store.snapshot().owner!.threadId;
     assert.notEqual(threadB, threadA);
+    assert.equal(f.host.info().threadId, threadA, "TG /new must leave Desktop UI on threadA");
     assert.equal(f.sent.at(-1), "已切换到新对话，直接发送内容即可。");
-    assert.ok(f.events.some(event => event.type === "identity-changed" && event.info.threadId === threadB));
-    const countBeforeReuse = f.events.length;
+    assert.equal(f.events.some(event => event.type === "identity-changed" && event.info.threadId === threadB), false);
     await f.gateway.receive(update(4, "新对话"));
-    assert.equal(f.host.info().threadId, threadB, "reuses already-empty new conversation without creating orphan threads");
-    assert.ok(f.events.slice(countBeforeReuse).every(event => event.type !== "identity-changed" || event.info.threadId === threadB));
+    assert.equal(f.store.snapshot().owner!.threadId, threadB, "reuses already-empty new conversation without creating orphan threads");
+    assert.equal(f.host.info().threadId, threadA);
 
     await f.gateway.receive(update(5, "旅行机票预订"));
     await until(() => f.store.snapshot().deliveries.find(x => x.key === "result:42:5")?.state === "submitted");
@@ -256,15 +258,17 @@ it("TG /threads button selection and /new [follow-up] switch threads and sync de
     assert.equal(markup.inline_keyboard.length, 2);
     const targetRow = markup.inline_keyboard.find(row => row[0]!.text.includes("报销单明细确认"))!;
     await f.gateway.receive(callback(7, targetRow[0]!.callback_data, threadsCard.messageId!));
+    assert.equal(f.store.snapshot().owner!.threadId, threadA);
     assert.equal(f.host.info().threadId, threadA);
     assert.equal(f.sent.at(-1), "已切换到《报销单明细确认》。");
     assert.equal((await f.host.telegramStatus()).activeThread?.title, "报销单明细确认");
 
     await f.gateway.receive(update(8, "/new 一步新建问题"));
     await until(() => f.store.snapshot().deliveries.find(x => x.key === "result:42:8")?.state === "submitted");
-    const threadC = f.host.info().threadId;
+    const threadC = f.store.snapshot().owner!.threadId;
     assert.notEqual(threadC, threadA);
     assert.notEqual(threadC, threadB);
+    assert.equal(f.host.info().threadId, threadA, "TG /new follow-up must keep Desktop UI untouched");
     assert.equal(f.sent.at(-1), "一步新建答复");
     assert.equal(f.store.snapshot().inputs.find(x => x.key === "42:8")?.threadId, threadC);
   } finally { await f.cleanup(); }
@@ -352,15 +356,21 @@ it("single-thread telegramAutonomy never expands silently across threads until r
     assert.equal(restartedGateway.status().autonomyEnabled, true);
     assert.equal(restartedGateway.status().autonomyThreadBound, true);
 
+    // Desktop switching to threadB must NOT change TG's bound threadA or its autonomy status.
     await restarted.selectThread(threadB);
+    assert.equal(restartedGateway.status().autonomyEnabled, true);
+    assert.equal(restartedGateway.status().autonomyThreadBound, true);
+
+    // Switching TG itself to threadB must NOT silently expand single-thread autonomy.
+    await restartedGateway.applyNaturalThreadSwitch(threadA, threadB);
     assert.equal(restartedGateway.status().autonomyEnabled, false);
     assert.equal(restartedGateway.status().autonomyThreadBound, true);
     nextWrite = { path: "blocked-b.txt", content: "must-not-write" };
     await restartedGateway.receive(update(20, "在对话B写文件必须确认"));
-    await until(() => !!restarted!.current.snapshot().pendingApproval);
-    assert.equal(restarted.current.snapshot().pendingApproval?.toolName, "write_file");
+    await until(() => !!restarted!.channelSnapshot(threadB).snapshot.pendingApproval);
+    assert.equal(restarted.channelSnapshot(threadB).snapshot.pendingApproval?.toolName, "write_file");
     await restartedGateway.receive(update(21, "停止"));
-    await until(() => restarted!.current.snapshot().state.kind === "idle");
+    await until(() => restarted!.channelSnapshot(threadB).snapshot.state.kind === "idle");
     await assert.rejects(readFile(join(f.workspace, "blocked-b.txt"), "utf8"), { code: "ENOENT" });
 
     // Rejects forged owner identity or stale expectedEnabled before upgrading.
@@ -379,7 +389,7 @@ it("single-thread telegramAutonomy never expands silently across threads until r
     await until(() => store.snapshot().inputs.find(x => x.key === "42:22")?.state === "finished");
     assert.equal(await readFile(join(f.workspace, "scoped-b.txt"), "utf8"), "from-b");
 
-    await restarted.selectThread(threadA);
+    await restartedGateway.applyNaturalThreadSwitch(threadB, threadA);
     nextWrite = { path: "scoped-a.txt", content: "from-a" };
     await restartedGateway.receive(update(23, "切回对话A也免确认"));
     await until(() => store.snapshot().inputs.find(x => x.key === "42:23")?.state === "finished");
@@ -389,9 +399,9 @@ it("single-thread telegramAutonomy never expands silently across threads until r
     fwd.message!.forward_origin = { type: "user" };
     nextWrite = { path: "blocked-fwd.txt", content: "must-not-write" };
     await restartedGateway.receive(fwd);
-    await until(() => !!restarted!.current.snapshot().pendingApproval);
+    await until(() => !!restarted!.channelSnapshot(threadA).snapshot.pendingApproval);
     await restartedGateway.receive(update(25, "停止"));
-    await until(() => restarted!.current.snapshot().state.kind === "idle");
+    await until(() => restarted!.channelSnapshot(threadA).snapshot.state.kind === "idle");
     await assert.rejects(readFile(join(f.workspace, "blocked-fwd.txt"), "utf8"), { code: "ENOENT" });
   } finally { await restartedGateway?.close(); await restarted?.shutdown(); await f.cleanup(); }
 });
@@ -474,13 +484,15 @@ it("TG /new preserves unsent Mac desktop drafts on an empty conversation and ref
     const threadA = f.host.info().threadId;
 
     await f.gateway.receive(update(3, "/new"));
-    const threadEmptyWithDraft = f.host.info().threadId;
+    const threadEmptyWithDraft = f.store.snapshot().owner!.threadId;
     assert.notEqual(threadEmptyWithDraft, threadA);
+    assert.equal(f.host.info().threadId, threadA, "TG /new must leave Desktop on threadA");
 
     const drafts = new ConversationDraftStore(join(f.root, "profile", "desktop"));
+    const threadEmptyMeta = (await f.host.listThreads()).find(x => x.threadId === threadEmptyWithDraft)!;
     const scopeWithDraft = {
       workspaceRoot: f.host.info().workspaceRoot,
-      directory: f.host.info().directory,
+      directory: threadEmptyMeta.transcriptDirectory,
       threadId: threadEmptyWithDraft,
     };
     await drafts.saveDraft(scopeWithDraft, { text: "Mac 上敲了一半还没发的周报草稿", excludeFromMemory: false });
@@ -488,18 +500,18 @@ it("TG /new preserves unsent Mac desktop drafts on an empty conversation and ref
 
     await f.gateway.receive(update(4, "/new 手机端一步新建提问"));
     await until(() => f.store.snapshot().deliveries.find(x => x.key === "result:42:4")?.state === "submitted");
-    const threadFromTg = f.host.info().threadId;
+    const threadFromTg = f.store.snapshot().owner!.threadId;
     assert.notEqual(threadFromTg, threadEmptyWithDraft, "must allocate a fresh Thread rather than hijacking the Mac draft Thread");
     assert.equal((await drafts.load(scopeWithDraft)).draft.text, "Mac 上敲了一半还没发的周报草稿");
     assert.equal((await f.host.listThreads()).find(x => x.threadId === threadEmptyWithDraft)?.messageCount, 0);
 
     await f.gateway.receive(update(5, "/new"));
-    const threadBeforeCorrupt = f.host.info().threadId;
+    const threadBeforeCorrupt = f.store.snapshot().owner!.threadId;
     assert.notEqual(threadBeforeCorrupt, threadFromTg);
     await writeFile(drafts.path, "{corrupt", "utf8");
 
     await f.gateway.receive(update(6, "/new"));
-    const threadAfterCorrupt = f.host.info().threadId;
+    const threadAfterCorrupt = f.store.snapshot().owner!.threadId;
     assert.notEqual(threadAfterCorrupt, threadBeforeCorrupt, "unreadable draft file must conservatively avoid reusing unverified Thread");
     assert.equal(await readFile(drafts.path, "utf8"), "{corrupt", "must not overwrite or reset corrupt draft storage");
   } finally {

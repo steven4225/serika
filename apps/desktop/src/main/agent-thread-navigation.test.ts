@@ -441,23 +441,24 @@ describe("Agent natural-language thread switching across Desktop and Telegram", 
       await assert.rejects(readFile(join(f.workspace, "hold-for-cancel.txt"), "utf8"), { code: "ENOENT" });
       await f.gateway.receive(update(10, "恢复自主执行"));
 
-      // 5) Genuine Telegram natural-language switch ("新开个对话") succeeds after reply completes and syncs Desktop + next TG message!
+      // 5) Genuine Telegram natural-language switch ("新开个对话") succeeds after reply completes, updates TG independently, and leaves Desktop on threadA!
       mode = "create-thread";
       stageStep = 0;
       await f.gateway.receive(update(11, "帮我新开个对话"));
       await until(() =>
         f.store.snapshot().deliveries.find((x) => x.key === "result:42:11")?.state === "submitted" &&
-        f.host.channelSnapshot().snapshot.state.kind === "idle" &&
-        f.host.info().threadId !== threadA);
-      const threadNew = f.host.info().threadId;
+        f.host.channelSnapshot(threadA).snapshot.state.kind === "idle" &&
+        f.store.snapshot().owner?.threadId !== threadA);
+      const threadNew = f.store.snapshot().owner!.threadId;
       assert.notEqual(threadNew, threadA);
+      assert.equal(f.host.info().threadId, threadA, "TG natural-language switch must not hijack Desktop view");
       assert.equal((await f.host.telegramStatus()).activeThread?.threadId, threadNew);
 
       mode = "normal-reply";
       await f.gateway.receive(update(12, "在新对话里发送第一句话"));
       await until(() => f.store.snapshot().deliveries.find((x) => x.key === "result:42:12")?.state === "submitted");
       assert.equal(f.store.snapshot().inputs.find((x) => x.key === "42:12")?.threadId, threadNew);
-      assert.match(f.sent.at(-1)!, /当前对话：《/);
+      assert.equal(f.sent.at(-1), "普通回复。");
     } finally {
       await f.cleanup();
     }
@@ -468,6 +469,7 @@ describe("Agent natural-language thread switching across Desktop and Telegram", 
     let targetId = "";
     let step = 0;
     let lockDesktopDir: (() => Promise<void>) | undefined;
+    let corruptTargetOnSwitch: (() => Promise<void>) | undefined;
     const f = await fixture(async () => {
       if (mode === "double-create") {
         const s = step++;
@@ -478,7 +480,7 @@ describe("Agent natural-language thread switching across Desktop and Telegram", 
       if (mode === "switch-fault") {
         const s = step++;
         if (s === 0) return response({ name: "thread_switch", input: { action: "select", threadId: targetId } }, "", "sf-1");
-        await lockDesktopDir?.();
+        await (corruptTargetOnSwitch ?? lockDesktopDir)?.();
         return response(undefined, "已登记切回原对话。");
       }
       return response(undefined, "常规回复。");
@@ -521,12 +523,19 @@ describe("Agent natural-language thread switching across Desktop and Telegram", 
       assert.equal(f.host.info().threadId, threadB);
       assert.equal(f.sent.length, tgSentBeforeDesktopFault, "Desktop Run switch failure must not spam Telegram");
 
-      // 3) Post-Run applySwitch disk fault on a Telegram Run explicitly notifies Telegram that it remained on threadB (with human-facing title, zero UUID).
+      // 3) Post-Run applySwitch fault on a Telegram Run explicitly notifies Telegram that it remained on threadB (with human-facing title, zero UUID).
+      await f.gateway.applyNaturalThreadSwitch(threadA, threadB);
       mode = "normal";
       await f.gateway.receive(update(3, "先在当前对话同步一次"));
       await until(() => f.store.snapshot().deliveries.find((x) => x.key === "result:42:3")?.state === "submitted");
       assert.equal(f.store.snapshot().owner?.threadId, threadB);
 
+      const targetMeta = (await f.host.listThreads()).find((t) => t.threadId === threadA)!;
+      const targetJsonlPath = join(targetMeta.transcriptDirectory, `${createHash("sha256").update(threadA).digest("hex")}.jsonl`);
+      const origTargetJsonl = await readFile(targetJsonlPath);
+      corruptTargetOnSwitch = async () => {
+        await writeFile(targetJsonlPath, "{corrupt jsonl\n");
+      };
       mode = "switch-fault";
       step = 0;
       try {
@@ -534,10 +543,12 @@ describe("Agent natural-language thread switching across Desktop and Telegram", 
         await until(() =>
           f.store.snapshot().deliveries.find((x) => x.key === "result:42:4")?.state === "submitted" &&
           f.store.snapshot().deliveries.find((x) => x.key === "switch_failed:42:4")?.state === "submitted" &&
-          f.host.channelSnapshot().snapshot.state.kind === "idle");
+          f.host.channelSnapshot(threadB).snapshot.state.kind === "idle");
       } finally {
-        await chmod(desktopDir, 0o700);
+        corruptTargetOnSwitch = undefined;
+        await writeFile(targetJsonlPath, origTargetJsonl);
       }
+      assert.equal(f.store.snapshot().owner?.threadId, threadB);
       assert.equal(f.host.info().threadId, threadB);
       const failureNotice = f.sent.at(-1)!;
       assert.match(failureNotice, /对话切换未完成，当前所在对话：《第二条对话标题内容》/);

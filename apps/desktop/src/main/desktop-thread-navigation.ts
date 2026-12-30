@@ -15,6 +15,7 @@ import type { DesktopThread } from "./desktop-identity.js";
 interface ActiveNavigationRun {
   runId: string;
   source: DesktopThread;
+  origin?: "desktop" | "telegram" | undefined;
   blocked: boolean;
   stagedThreadId?: string | undefined;
   createdThread?: DesktopThread | undefined;
@@ -23,6 +24,7 @@ interface ActiveNavigationRun {
 interface ArmedThreadSwitch {
   runId: string;
   source: DesktopThread;
+  origin?: "desktop" | "telegram" | undefined;
   targetThreadId: string;
 }
 
@@ -42,13 +44,14 @@ export class DesktopThreadNavigation implements ThreadNavigationHost {
 
   constructor(private readonly deps: {
     currentIdentity: () => DesktopThread;
+    currentOrigin?: () => "desktop" | "telegram" | undefined;
     listThreads: (query?: string) => Promise<ThreadSummary[]>;
     createThreadTarget: () => Promise<DesktopThread>;
     isIdle: () => boolean;
     preemptBackground: () => Promise<void>;
     beginSwitchState: () => void;
-    applySwitch: (threadId: string) => Promise<void>;
-    settleWithoutSwitch: (error: string, runId: string) => void;
+    applySwitch: (threadId: string, origin?: "desktop" | "telegram") => Promise<void>;
+    settleWithoutSwitch: (error: string, runId: string, origin?: "desktop" | "telegram") => void;
   }) {}
 
   async withChannelContext<T>(context: { task: boolean; forwarded: boolean }, fn: () => Promise<T>): Promise<T> {
@@ -67,6 +70,7 @@ export class DesktopThreadNavigation implements ThreadNavigationHost {
     this.#active = {
       runId: record.id,
       source: { threadId: source.threadId, transcriptDirectory: source.transcriptDirectory },
+      origin: this.deps.currentOrigin?.(),
       blocked: record.threadId !== source.threadId || channel?.task === true || channel?.forwarded === true,
     };
   }
@@ -210,6 +214,7 @@ export class DesktopThreadNavigation implements ThreadNavigationHost {
           this.#armed = {
             runId: active.runId,
             source: active.source,
+            origin: active.origin,
             targetThreadId: active.stagedThreadId,
           };
         }
@@ -247,21 +252,21 @@ export class DesktopThreadNavigation implements ThreadNavigationHost {
         !receipt.tools.some((item) => item.status === "unknown" || item.status === "started");
       if (!cleanCompletion) {
         this.#preparing = false;
-        this.deps.settleWithoutSwitch("本轮存在结果未知或未完成的操作，已保留在当前对话以便核对。", armed.runId);
+        this.deps.settleWithoutSwitch("本轮存在结果未知或未完成的操作，已保留在当前对话以便核对。", armed.runId, armed.origin);
         return;
       }
       await this.deps.preemptBackground();
       if (this.deps.currentIdentity().threadId !== armed.source.threadId || !this.deps.isIdle()) {
         this.#preparing = false;
-        this.deps.settleWithoutSwitch("会话状态已变化，未自动切换对话。", armed.runId);
+        this.deps.settleWithoutSwitch("会话状态已变化，未自动切换对话。", armed.runId, armed.origin);
         return;
       }
       this.#preparing = false;
-      const transition = this.deps.applySwitch(armed.targetThreadId);
+      const transition = this.deps.applySwitch(armed.targetThreadId, armed.origin);
       await transition;
     } catch (error) {
       this.#preparing = false;
-      this.deps.settleWithoutSwitch(error instanceof Error ? error.message : "对话切换未完成", armed.runId);
+      this.deps.settleWithoutSwitch(error instanceof Error ? error.message : "对话切换未完成", armed.runId, armed.origin);
     }
   }
 }

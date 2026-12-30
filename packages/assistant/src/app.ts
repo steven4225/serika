@@ -112,6 +112,42 @@ export interface ModuleNotification {
   message: string;
 }
 
+export interface SideEffectLease {
+  markDispatched(): void;
+  releaseClean(): void;
+  latchUnknown(): void;
+  releaseUndispatched(): void;
+}
+
+export interface SideEffectAcquireInput {
+  toolName: string;
+  toolCallId: string;
+  input: unknown;
+  threadId: string;
+  runId: string | null;
+  projectDirectory?: string | undefined;
+  workspaceRoot?: string | undefined;
+  signal: AbortSignal;
+}
+
+export type SideEffectAcquireResult =
+  | { allow: true; lease: SideEffectLease }
+  | { allow: false; reason: string };
+
+export interface SideEffectGuard {
+  acquire(input: SideEffectAcquireInput): Promise<SideEffectAcquireResult>;
+}
+
+const SIDE_EFFECT_EXEMPT_TOOLS = new Set([
+  "task_write", "work_task_create", "memory_write", "pomodoro", "recipe_save", "recipe_manage", "thread_switch",
+]);
+
+function isUnknownToolResult(result: unknown): boolean {
+  if (typeof result !== "object" || result === null) return false;
+  const record = result as { outcomeUnknown?: unknown; code?: unknown; error?: { code?: unknown } };
+  return record.outcomeUnknown === true || record.code === "TOOL_OUTCOME_UNKNOWN" || record.error?.code === "TOOL_OUTCOME_UNKNOWN";
+}
+
 export interface RuntimeAppOptions {
   onHomeSnapshot?: (snapshot: HomeSnapshot) => void;
   onModuleNotification?: (notification: ModuleNotification) => void;
@@ -133,6 +169,9 @@ export interface RuntimeAppOptions {
   pomodoroService?: PomodoroService;
   threadNavigation?: ThreadNavigationHost;
   beforePrimaryRunCreate?: (record: RunRecord) => Promise<void>;
+  sideEffectGuard?: SideEffectGuard;
+  wrapBackground?: (bg: ThreadBackground | undefined) => ThreadBackground | undefined;
+  onBackgroundSettled?: () => void;
   demoTools?: boolean;
 }
 
@@ -617,7 +656,47 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
     if (tuiMode) registeredTools.push(statusRegistration);
     commands?.set("capabilities", { name: "capabilities", execute: () => { output.write(`${formatCapabilityStatus(getCapabilities())}\n`); } });
 
-    const tools = new ToolRegistry(registeredTools);
+    const isGuardedTool = (name: string) =>
+      tools.metadata(name)?.idempotent !== true && !SIDE_EFFECT_EXEMPT_TOOLS.has(name);
+    const pendingLeases = new Map<string, { lease: SideEffectLease; cleanup: () => void }>();
+    const releasePendingLeases = () => {
+      for (const entry of pendingLeases.values()) {
+        entry.cleanup();
+        entry.lease.releaseUndispatched();
+      }
+      pendingLeases.clear();
+    };
+    const tools = new ToolRegistry(registeredTools.map(entry => {
+      const origExecute = entry.tool.execute;
+      if (!options.sideEffectGuard || entry.metadata.idempotent === true ||
+          SIDE_EFFECT_EXEMPT_TOOLS.has(entry.metadata.name) || typeof origExecute !== "function") {
+        return entry;
+      }
+      const wrappedExecute = async (args: unknown, opts: { toolCallId: string; abortSignal?: AbortSignal }) => {
+        const pending = pendingLeases.get(opts.toolCallId);
+        pendingLeases.delete(opts.toolCallId);
+        pending?.cleanup();
+        const lease = pending?.lease;
+        lease?.markDispatched();
+        let settled = false;
+        const onAbort = () => { if (!settled) lease?.latchUnknown(); };
+        opts.abortSignal?.addEventListener("abort", onAbort, { once: true });
+        try {
+          const result = await (origExecute as (input: unknown, options: unknown) => Promise<unknown>)(args, opts);
+          settled = true;
+          if (opts.abortSignal?.aborted || isUnknownToolResult(result)) lease?.latchUnknown();
+          else lease?.releaseClean();
+          return result;
+        } catch (error) {
+          settled = true;
+          lease?.latchUnknown();
+          throw error;
+        } finally {
+          opts.abortSignal?.removeEventListener("abort", onAbort);
+        }
+      };
+      return { ...entry, tool: { ...entry.tool, execute: wrappedExecute as typeof origExecute } };
+    }));
     toolRegistry = tools;
     const primaryToolNames = registeredTools.map(({ metadata }) => metadata.name);
     const primaryToolContext = tuiMode && moduleConfig?.contextCompaction.enabled
@@ -881,7 +960,31 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
           return { allow: false, reason: "THREAD_NAVIGATION_FORBIDDEN: 仅本人直接发起的普通前台对话可查找或切换对话；转发消息、工作任务与后台执行不可调用。" };
         }
         const next = extensions.beforeToolExecute ?? (async () => ({ allow: true as const }));
-        return foregroundHerdr ? foregroundHerdr.beforeToolExecute(input, next) : next(input);
+        const decision = await (foregroundHerdr ? foregroundHerdr.beforeToolExecute(input, next) : next(input));
+        if (!decision.allow || !options.sideEffectGuard || !isGuardedTool(input.toolName)) return decision;
+        const acquireSignal = input.steerSignal ? AbortSignal.any([input.signal, input.steerSignal]) : input.signal;
+        const acquired = await options.sideEffectGuard.acquire({
+          toolName: input.toolName, toolCallId: input.toolCallId, input: input.input, threadId,
+          runId: executionRecordAdapter.currentRun()?.runId ?? null,
+          projectDirectory, workspaceRoot, signal: acquireSignal,
+        });
+        if (!acquired.allow) return { allow: false, reason: acquired.reason };
+        const onPreDispatchAbort = () => {
+          const current = pendingLeases.get(input.toolCallId);
+          if (current?.lease === acquired.lease) {
+            pendingLeases.delete(input.toolCallId);
+            current.cleanup();
+            acquired.lease.releaseUndispatched();
+          }
+        };
+        const cleanup = () => acquireSignal.removeEventListener("abort", onPreDispatchAbort);
+        pendingLeases.set(input.toolCallId, { lease: acquired.lease, cleanup });
+        if (acquireSignal.aborted) {
+          onPreDispatchAbort();
+          return { allow: false, reason: "SIDE_EFFECT_CANCELLED: 调用在派发前已取消。" };
+        }
+        acquireSignal.addEventListener("abort", onPreDispatchAbort, { once: true });
+        return decision;
       },
     });
 
@@ -926,7 +1029,11 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
       ...(activateTaskAutomation ? { activateTaskAutomation } : {}),
       ...(memoryStore ? { memoryStore } : {}),
       ...(memoryExtraction ? { memoryExtraction } : {}),
-      background: createThreadBackground(contextCompactor, memoryExtraction, dreamingRunner),
+      ...(() => {
+        const rawBg = createThreadBackground(contextCompactor, memoryExtraction, dreamingRunner, options.onBackgroundSettled);
+        const bg = options.wrapBackground ? options.wrapBackground(rawBg) : rawBg;
+        return bg ? { background: bg } : {};
+      })(),
       projectExecutionRuns: runs => transcript.filterRuns(runs),
       desktopAutonomyEnabled, telegramAutonomyEnabled,
       ...(foregroundHerdr ? { foregroundHerdr } : {}),
@@ -946,6 +1053,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
         return autonomous;
       },
       endForegroundExecution: async () => {
+        releasePendingLeases();
         foregroundHerdr?.end();
         taskTrust.noteRunEnd(taskTrust.scopeKey());
         await seatbeltRunner?.settle();
@@ -957,6 +1065,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
       registerNotificationRedraw: redraw => { redrawAfterModuleNotification = redraw; },
       subscribeShellProgress: listener => { shellProgressListeners.add(listener); return () => { shellProgressListeners.delete(listener); }; },
       dispose: () => {
+        releasePendingLeases();
         foregroundHerdr?.end();
         redrawAfterModuleNotification = undefined;
         shellProgressListeners.clear();
