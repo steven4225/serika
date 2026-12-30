@@ -413,6 +413,43 @@ describe("Issue #195: structured context framing, summary categorization & emerg
     assert.equal(projectText.includes("proj-internal-999"), false);
     assert.match(projectText, /"name":"demo"/);
 
+    // taskEnabled: false omits task_write instructions while keeping local offset time, receivedAt, and Host-selected project.
+    const disabledTaskCtx = await createTaskTimeSource(
+      { id: "proj-internal-999", name: "demo", directory: "/tmp/demo", kind: "folder" },
+      { taskEnabled: false },
+    ).collect({
+      messages: [],
+      signal: new AbortController().signal,
+      primary: true,
+      now: new Date("2026-12-20T06:00:00.000Z"),
+      timeZone: "Asia/Shanghai",
+      user: { id: "u-recv", role: "user", parts: [], metadata: { receivedAt: "2026-12-20T05:55:00.000Z" } },
+      query: "",
+    });
+    const disabledMsg = disabledTaskCtx.messages?.["task-time"];
+    assert.equal(disabledMsg?.id, "runloom-task-instructions");
+    assert.equal(disabledMsg?.role, "assistant");
+    const disabledTimeText = disabledMsg?.parts[0]?.type === "text" ? disabledMsg.parts[0].text : "";
+    assert.equal(disabledTimeText, "Current local time: 2026-12-20T14:00+08:00 (Asia/Shanghai). Current user message received at: 2026-12-20T13:55+08:00.");
+    assert.equal(disabledTimeText.includes("task_write"), false);
+    assert.equal(disabledMsg?.parts[1]?.type === "text" ? disabledMsg.parts[1].text : "", projectText);
+
+    const enabledTaskCtx = await createTaskTimeSource(
+      { id: "proj-internal-999", name: "demo", directory: "/tmp/demo", kind: "folder" },
+      { taskEnabled: true },
+    ).collect({
+      messages: [],
+      signal: new AbortController().signal,
+      primary: true,
+      now: new Date("2026-12-20T06:00:00.000Z"),
+      timeZone: "Asia/Shanghai",
+      user: undefined,
+      query: "",
+    });
+    const enabledTimeText = enabledTaskCtx.messages?.["task-time"]?.parts[0]?.type === "text" ? enabledTaskCtx.messages["task-time"].parts[0].text : "";
+    assert.match(enabledTimeText, /task_write/);
+    assert.match(enabledTimeText, /2026-12-20T14:00\+08:00/);
+
     // Foreground task reference & synchronous emergency floor preserve preceding pure-text assistant options reply
     const uOrig: UIMessage = { id: "u-orig", role: "user", parts: [{ type: "text", text: "选 1" }] };
     const steerMsg: UIMessage = { id: "u-steer", role: "user", metadata: { source: "steer" }, parts: [{ type: "text", text: "补充：标题用中文" }] };

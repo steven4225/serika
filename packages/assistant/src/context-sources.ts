@@ -3,17 +3,29 @@ import type { UIMessage } from "ai";
 import type { ReferenceSource } from "./context-assembler.js";
 import type { DreamingService } from "./dreaming.js";
 import { createForegroundTaskReference } from "./foreground-autonomy.js";
-import { buildTaskContextMessage } from "./task-instructions.js";
+import { buildTaskContextMessage, formatLocalTaskTime } from "./task-instructions.js";
 
 /** Current time/time zone and the message's receive time, for task scheduling. */
-export function createTaskTimeSource(project: Project | null = null): ReferenceSource {
+export function createTaskTimeSource(project: Project | null = null, options: { taskEnabled?: boolean } = {}): ReferenceSource {
+  const taskEnabled = options.taskEnabled ?? true;
   return {
     name: "task-time",
     slots: ["task-time"],
     collect: ({ now, timeZone, user }) => {
-      const message = buildTaskContextMessage({ now, timeZone,
-      ...(typeof (user?.metadata as Record<string, unknown> | undefined)?.receivedAt === "string"
-        ? { receivedAt: (user!.metadata as { receivedAt: string }).receivedAt } : {}) });
+      const receivedAt = typeof (user?.metadata as Record<string, unknown> | undefined)?.receivedAt === "string"
+        ? (user!.metadata as { receivedAt: string }).receivedAt
+        : undefined;
+      const message: UIMessage = taskEnabled
+        ? buildTaskContextMessage({ now, timeZone, ...(receivedAt ? { receivedAt } : {}) })
+        : {
+            id: "runloom-task-instructions",
+            role: "assistant",
+            parts: [{
+              type: "text",
+              text: "Current local time: " + formatLocalTaskTime(now, timeZone) + " (" + timeZone + ")." +
+                (receivedAt ? " Current user message received at: " + formatLocalTaskTime(new Date(receivedAt), timeZone) + "." : ""),
+            }],
+          };
       message.parts.push({ type: "text", text: "Host-selected project: " + JSON.stringify(project ? { name: project.name, directory: project.directory, kind: project.kind } : null) });
       return { messages: { "task-time": message } };
     },

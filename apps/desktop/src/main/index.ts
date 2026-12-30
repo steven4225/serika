@@ -140,7 +140,7 @@ function createDesktopSmokeModel() {
         const failed = results.some((r) => r.type === "tool-result" && (r.output.type === "error-text" || r.output.type === "error-json" ||
           (r.output.type === "json" && typeof r.output.value === "object" && r.output.value !== null && "ok" in r.output.value && r.output.value.ok === false)));
         const names = results.flatMap((result) => (result.type === "tool-result" ? [result.toolName] : []));
-        if (!failed && (tools?.some((tool) => tool.name === "herdr_pi_discover") ?? false) === names.includes("herdr_pi_discover")) {
+        if (!failed && !(tools?.some((tool) => tool.name === "herdr_pi_discover") ?? false)) {
           throw new Error("Smoke Pi discovery contract does not match Run adoption");
         }
         if (failed) piAnswer = "S2_PI_STOPPED";

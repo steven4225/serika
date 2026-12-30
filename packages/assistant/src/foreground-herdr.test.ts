@@ -166,12 +166,13 @@ else {if(a[3]==='prompt')writeFileSync(${JSON.stringify(join(directory, "answer.
       modules: { "read-file": { enabled: true }, terminal: { enabled: true, ...(targetCfg ? { target: targetCfg } : {}) } },
     }));
     const plan = opts.calls.length && opts.calls[0]?.name !== "herdr_pi_discover" ? [{ name: "herdr_pi_discover", input: {} }, ...opts.calls] : opts.calls;
-    let step = 0; const contracts: string[][] = [];
+    let step = 0; const contracts: string[][] = []; const systems: string[] = [];
     const app = await createRuntimeApp({
       cwd: root, env: { HOME: home, PATH: bin }, directory: join(root, "tr"), output: new PassThrough(),
       assistant: { configPath, threadId: "thread", dataDirectory: join(root, "data") }, desktopAutonomyHost: { home }, authorizeTelegramAutonomy: () => true, modelAlias: "scripted",
       model: new MockLanguageModelV3({ doStream: async (req) => {
         contracts.push((req.tools ?? []).map((t) => t.name));
+        systems.push(req.prompt.filter((m) => m.role === "system").map((m) => typeof m.content === "string" ? m.content : JSON.stringify(m.content)).join("\n"));
         const idx = step++;
         await opts.onReq?.(idx);
         const c = plan[idx];
@@ -186,7 +187,7 @@ else {if(a[3]==='prompt')writeFileSync(${JSON.stringify(join(directory, "answer.
       try { const s = await controller.run(text, opts.source === "telegram" ? { source: "telegram" } : { desktopEntry: true }); assert.ok(s.ok); await done; return s.runId; }
       finally { clearInterval(keep); }
     };
-    return { root, directory, app, controller, calls, run, set, contracts };
+    return { root, directory, app, controller, calls, run, set, contracts, systems };
   }
 
   const promptCall = { name: "herdr_pi_control", input: { action: "prompt", text: "sum 15" } };
@@ -205,8 +206,11 @@ else {if(a[3]==='prompt')writeFileSync(${JSON.stringify(join(directory, "answer.
     try {
       const id = await f.run();
       assert.equal(choices, 1); assert.equal(approvals, 1);
-      assert.ok(f.contracts[0]!.includes("herdr_pi_discover"));
-      assert.ok(f.contracts.slice(1).every((n) => !n.includes("herdr_pi_discover")));
+      assert.ok(f.contracts.length > 2);
+      assert.ok(f.contracts.every((n) => n.includes("herdr_pi_discover")));
+      // Step 1 appends post-discover host-selection feedback at the tail via loop.ts; the entire system prefix stays byte-identical on every step.
+      assert.ok(f.systems[1]!.startsWith(f.systems[0]! + "\n\nCurrent Run Pi target after host selection: "));
+      assert.ok(f.systems.slice(2).every((s) => s === f.systems[0]), "system prefix must remain byte-for-byte stable across adoption steps");
       const rec = await f.controller.runs.get(id);
       assert.equal(rec?.tools[1]?.startedAt, null);
       assert.match(rec?.tools[1]?.errorPreview ?? "", /HERDR_TARGET_ALREADY_ADOPTED/);

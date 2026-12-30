@@ -67,7 +67,7 @@ import { createWebModule } from "./modules/web-module.js";
 import { createComputerModule } from "./modules/computer-module.js";
 import { createThreadNavigationModule, type ThreadNavigationHost } from "./modules/thread-navigation-module.js";
 import { assembleMcp } from "./modules/mcp-module.js";
-import { capabilityStatus, formatCapabilityStatus, formatCapabilitySummary, scrubCapabilityTools, type CapabilityStatus } from "./capability-status.js";
+import { capabilityStatus, formatCapabilityStatus, formatCapabilitySummary, type CapabilityStatus } from "./capability-status.js";
 import { RecipeStore, resolveRecipeWorkspace } from "./recipe-store.js";
 import { createRecipeModule } from "./modules/recipe-module.js";
 import { createTaskStore } from "./task-store.js";
@@ -238,12 +238,6 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
     currentRun.ordinaryUser !== undefined &&
     (currentRun.foreground?.entry === "desktop" || currentRun.foreground?.entry === "telegram") &&
     options.threadNavigation?.canNavigate() === true;
-  const visibleToolNames = (names: readonly string[]) => names.filter(name =>
-    name === "work_task_create"
-      ? (currentRun.workTask === undefined && currentRun.ordinaryUser !== undefined)
-      : name === "thread_list" || name === "thread_switch"
-        ? threadNavAllowed()
-        : true);
   const taskTrust = createTaskTrust();
   const foregroundHerdr = moduleConfig?.enabled.terminal && options.desktopAutonomyHost && projectDirectory
     ? new ForegroundHerdrTargets({
@@ -579,7 +573,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
         ? instructionsFor({ autonomous: true, entry: currentRun.foreground?.entry }) + "\n" + AUTONOMOUS_INSTRUCTIONS
         : baseInstructions) +
         (currentRun.foreground ? "\n" + FOREGROUND_INSTRUCTIONS : "") +
-        (status ? "\n\n" + formatCapabilitySummary(status, visibleToolNames(foregroundHerdr?.availableTools(status.tools) ?? status.tools)) : "");
+        (status ? "\n\n" + formatCapabilitySummary(status) : "");
     };
     const checklistSources = async (): Promise<CompactionChecklistSources> => ({
       workTask: currentRun.workTask,
@@ -612,10 +606,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
       tool: tool({
         description: "Read current host-registered tools and static capability/permission mode. No service probes, process/app inspection, credentials, installation or writes. Service/OS permission health remains not_checked.",
         inputSchema: z.object({}).strict(),
-        execute: async () => {
-          const status = getCapabilities();
-          return scrubCapabilityTools(status, visibleToolNames(foregroundHerdr?.availableTools(status.tools) ?? status.tools));
-        },
+        execute: async () => getCapabilities(),
       }),
     };
     if (tuiMode) registeredTools.push(statusRegistration);
@@ -699,7 +690,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
     const buildReferencePrefix = createReferenceAssembler([
       createLearnedSkillSource({ dreaming, threadId }),
       createMemoryReferenceSource({ store: memoryStore, threadId, projectId: project?.id ?? null }),
-      createTaskTimeSource(project),
+      createTaskTimeSource(project, { taskEnabled }),
       createWorkTaskSource(() => currentRun.workTaskMessage),
       createForegroundTaskSource(() => currentRun.foreground?.request),
     ], project?.id ?? null);
@@ -796,7 +787,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
           rollbackReferences = undefined;
           const learned = prepared.find(message => message.id === "learned-skills")?.metadata as { skills: LearnedSkillReferenceSnapshot["skills"] } | undefined;
           learnedSkillReference = learned && currentUser ? { messageId: currentUser.id, skills: learned.skills } : null;
-          return foregroundHerdr?.projectModelContext(prepared, getCapabilities()) ?? prepared;
+          return prepared;
         } finally {
           lastPreparationSource = preparationSource;
         }
@@ -850,11 +841,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
           return definition && agentId === PRIMARY_AGENT_ID ? {
             ...definition,
             get instructions() { return primaryInstructions(); },
-            get tools() {
-              const names = visibleToolNames(autonomousRun() ? autonomousToolNames : definition.tools);
-              return foregroundHerdr?.availableTools(names) ?? names;
-            },
-            get unavailableToolFeedback() { return foregroundHerdr?.unavailableToolFeedback(); },
+            get tools() { return autonomousRun() ? autonomousToolNames : definition.tools; },
             ...(autonomousRun() ? { limits: { ...definition.limits, maxSteps: AUTONOMOUS_MAX_STEPS, totalTimeoutMs: AUTONOMOUS_TOTAL_TIMEOUT_MS } } : {}),
           } : definition;
         },
@@ -881,11 +868,16 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
         },
         beforeRunFinish: createWorkTaskFinishCheck({ workspaceRoot, executionRecords, workTasks, toolMetadata, resolveRecipeCommand }),
       } : {}),
-      ...(extensions.beforeToolExecute ? {
-        beforeToolExecute: foregroundHerdr
-          ? input => foregroundHerdr.beforeToolExecute(input, extensions.beforeToolExecute!)
-          : extensions.beforeToolExecute,
-      } : {}),
+      beforeToolExecute: async input => {
+        if (input.toolName === "work_task_create" && !(currentRun.workTask === undefined && currentRun.ordinaryUser !== undefined)) {
+          return { allow: false, reason: "WORK_TASK_ORDINARY_CHAT_ONLY: 只有普通对话可以保存工作任务；工作任务执行中或后台运行不可调用，未保存，也未开始。" };
+        }
+        if ((input.toolName === "thread_list" || input.toolName === "thread_switch") && !threadNavAllowed()) {
+          return { allow: false, reason: "THREAD_NAVIGATION_FORBIDDEN: 仅本人直接发起的普通前台对话可查找或切换对话；转发消息、工作任务与后台执行不可调用。" };
+        }
+        const next = extensions.beforeToolExecute ?? (async () => ({ allow: true as const }));
+        return foregroundHerdr ? foregroundHerdr.beforeToolExecute(input, next) : next(input);
+      },
     });
 
     return {
