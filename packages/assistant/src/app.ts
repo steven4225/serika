@@ -226,8 +226,13 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
   });
   const desktopAutonomyEnabled = options.desktopAutonomyHost !== undefined &&
     moduleConfig?.desktopAutonomy?.directory === projectDirectory && projectDirectory !== undefined && !moduleConfig?.shellSandbox;
-  const telegramAutonomyEnabled = () => !!moduleConfig?.telegramAutonomy && !moduleConfig.shellSandbox &&
-    options.authorizeTelegramAutonomy?.(moduleConfig.telegramAutonomy) === true;
+  const telegramAutonomyGrants = [
+    ...(moduleConfig?.telegramAutonomy ? [moduleConfig.telegramAutonomy] : []),
+    ...(moduleConfig?.telegramAutonomyBindings ?? []),
+  ];
+  const hasTelegramAutonomyConfig = telegramAutonomyGrants.length > 0;
+  const telegramAutonomyEnabled = () => hasTelegramAutonomyConfig && !moduleConfig?.shellSandbox &&
+    telegramAutonomyGrants.some(grant => options.authorizeTelegramAutonomy?.(grant) === true);
 
   const currentRun: RunState = {
     foreground: undefined, workTaskMessage: undefined, workTask: undefined, memorySource: undefined,
@@ -349,7 +354,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
     ? createDirectoryTaskReadApproval(projectDirectory, PRIMARY_AGENT_ID)
     : undefined;
   const seatbeltRunner = options.desktopAutonomyHost && !moduleConfig?.shellSandbox &&
-    (desktopAutonomyEnabled || (moduleConfig?.telegramAutonomy && options.authorizeTelegramAutonomy))
+    (desktopAutonomyEnabled || (hasTelegramAutonomyConfig && options.authorizeTelegramAutonomy))
     ? new SeatbeltShellRunner({
         home: resolve(cwd, options.desktopAutonomyHost.home),
         directories: directoryAccess,
@@ -369,7 +374,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
     directories: directoryAccess,
     ...(shellSandbox === undefined ? {} : { sandbox: shellSandbox }),
     ...(seatbeltRunner ? { seatbelt: { active: seatbeltRun, runner: seatbeltRunner } } : {}),
-    timeoutMs: !moduleConfig.shellSandbox && (desktopAutonomyEnabled || (moduleConfig.telegramAutonomy && options.authorizeTelegramAutonomy))
+    timeoutMs: !moduleConfig.shellSandbox && (desktopAutonomyEnabled || (hasTelegramAutonomyConfig && options.authorizeTelegramAutonomy))
       ? AUTONOMOUS_SHELL_TIMEOUT_MS
       : moduleConfig.shellTimeoutMs,
     commandTimeoutMs: () => autonomousRun() ? AUTONOMOUS_SHELL_TIMEOUT_MS : moduleConfig.shellTimeoutMs,
@@ -933,7 +938,10 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
         }
         const autonomous = entry === "desktop"
           ? desktopAutonomyEnabled
-          : entry === "telegram" && (!moduleConfig?.telegramAutonomy?.threadId || moduleConfig.telegramAutonomy.threadId === threadId) && telegramAutonomyEnabled();
+          : entry === "telegram" && !moduleConfig?.shellSandbox &&
+            telegramAutonomyGrants.some(grant =>
+              (!grant.threadId || grant.threadId === threadId) &&
+              options.authorizeTelegramAutonomy?.(grant) === true);
         currentRun.foreground = { entry, autonomous, ...(request ? { request: structuredClone(request) } : {}) };
         return autonomous;
       },

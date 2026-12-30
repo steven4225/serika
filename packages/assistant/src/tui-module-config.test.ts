@@ -10,7 +10,7 @@ import { createRuntimeApp } from "./app.js";
 import { createAssistantController } from "./assistant-controller.js";
 import { createDemoModel } from "./demo-model.js";
 import { resolveAssistantModel } from "./model-config.js";
-import { parseTuiModuleConfig, readTuiModuleConfig } from "./tui-module-config.js";
+import { resolveTuiModuleConfig, parseTuiModuleConfig, readTuiModuleConfig } from "./tui-module-config.js";
 
 const dirs: string[] = [];
 afterEach(async () => { await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true }))); });
@@ -247,6 +247,111 @@ describe("tui module config model routing & vision attachment gate", () => {
       } finally {
         await controller.shutdown();
       }
+    }
+  });
+});
+
+describe("telegramAutonomy per-binding grants", () => {
+  it("parses messageThreadId and telegramAutonomyBindings, activates only matching projectDirectory, and rejects duplicate bindings", async () => {
+    const root = await makeDir("serika-tg-autonomy-");
+    const ws = join(root, "ws");
+    const otherWs = join(root, "other-ws");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(ws, { recursive: true });
+    await mkdir(otherWs, { recursive: true });
+    const cfgPath = join(root, "config.json");
+
+    // Valid legacy single grant + multi-binding array (only matching projectDirectory activates)
+    await writeFile(cfgPath, JSON.stringify({
+      version: 2,
+      projectDirectory: ws,
+      authorizedDirectories: [{ path: ws, access: "readwrite" }],
+      modules: {},
+      telegramAutonomy: { authorizedDirectory: ws, botId: 1, userId: 42, chatId: 42 },
+      telegramAutonomyBindings: [
+        { authorizedDirectory: ws, botId: 1, userId: 42, chatId: 42, messageThreadId: 101 },
+        { authorizedDirectory: ws, botId: 2, userId: 42, chatId: 42, messageThreadId: null },
+        { authorizedDirectory: otherWs, botId: 3, userId: 42, chatId: 42, messageThreadId: 202 },
+      ],
+    }));
+    const resolved = await resolveTuiModuleConfig({ configPath: cfgPath }, { cwd: root });
+    assert.deepEqual(resolved.telegramAutonomy, { directory: ws, botId: 1, userId: 42, chatId: 42 });
+    assert.deepEqual(resolved.telegramAutonomyBindings, [
+      { directory: ws, botId: 1, userId: 42, chatId: 42, messageThreadId: 101 },
+      { directory: ws, botId: 2, userId: 42, chatId: 42, messageThreadId: null },
+    ]);
+
+    // Duplicate (botId, chatId, messageThreadId ?? null) where omitted and null collide MUST be rejected
+    assert.throws(() => parseTuiModuleConfig({
+      version: 2,
+      modules: {},
+      telegramAutonomyBindings: [
+        { authorizedDirectory: ws, botId: 1, userId: 42, chatId: 42 },
+        { authorizedDirectory: ws, botId: 1, userId: 42, chatId: 42, messageThreadId: null },
+      ],
+    }), /Invalid TUI config schema/);
+
+    // Duplicate positive messageThreadId MUST be rejected
+    assert.throws(() => parseTuiModuleConfig({
+      version: 2,
+      modules: {},
+      telegramAutonomyBindings: [
+        { authorizedDirectory: ws, botId: 1, userId: 42, chatId: 42, messageThreadId: 101 },
+        { authorizedDirectory: ws, botId: 1, userId: 42, chatId: 42, messageThreadId: 101 },
+      ],
+    }), /Invalid TUI config schema/);
+
+    // Non-positive messageThreadId MUST be rejected
+    assert.throws(() => parseTuiModuleConfig({
+      version: 2,
+      modules: {},
+      telegramAutonomy: { authorizedDirectory: ws, botId: 1, userId: 42, chatId: 42, messageThreadId: 0 },
+    }), /Invalid TUI config schema/);
+  });
+
+  it("never widens main private chat telegramAutonomy to Topic 101 or Bot 2 inside createRuntimeApp", async () => {
+    const root = await makeDir("serika-tg-app-autonomy-");
+    const ws = join(root, "ws");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(ws, { recursive: true });
+    const cfgPath = join(root, "config.json");
+    await writeFile(cfgPath, JSON.stringify({
+      version: 2,
+      projectDirectory: ws,
+      authorizedDirectories: [{ path: ws, access: "readwrite" }],
+      modules: { shell: { enabled: true } },
+      telegramAutonomy: { authorizedDirectory: ws, botId: 1, userId: 42, chatId: 42 },
+    }));
+
+    let activeInbound: { botId: number; messageThreadId: number | null } = { botId: 1, messageThreadId: null };
+    const app = await createRuntimeApp({
+      directory: join(root, "tr"),
+      assistant: { dataDirectory: join(root, "data"), threadId: "t-main", configPath: cfgPath },
+      modelAlias: "scripted",
+      model: textModel("ok"),
+      output: new PassThrough(),
+      cwd: root,
+      desktopAutonomyHost: { home: root },
+      authorizeTelegramAutonomy: (grant) =>
+        activeInbound.botId === grant.botId &&
+        activeInbound.messageThreadId === (grant.messageThreadId ?? null),
+    });
+    try {
+      // Main chat (botId=1, messageThreadId=null): allowed
+      assert.equal(app.beginForegroundExecution!("telegram"), true);
+      await app.endForegroundExecution!();
+
+      // Same chat, Topic 101: DENIED
+      activeInbound = { botId: 1, messageThreadId: 101 };
+      assert.equal(app.beginForegroundExecution!("telegram"), false);
+      await app.endForegroundExecution!();
+
+      // Different Bot (botId=2), main chat: DENIED
+      activeInbound = { botId: 2, messageThreadId: null };
+      assert.equal(app.beginForegroundExecution!("telegram"), false);
+      await app.endForegroundExecution!();
+    } finally {
+      app.dispose();
     }
   });
 });
