@@ -136,7 +136,7 @@ describe("MCP status, execution timelines, model usage, and split-pane layout", 
     assert.equal(dashboardTabForDetail("memory"), "记忆");
     assert.equal(dashboardTabForDetail("records"), "设置");
     const recordsStack = pagesAfterOpen({ stack: [], current: { tab: "settings", route: "advanced" }, next: { tab: "records", route: "general" }, fresh: false });
-    assert.equal(backLabel(recordsStack), "返回高级与诊断");
+    assert.equal(backLabel(recordsStack), "返回诊断与数据");
     assert.deepEqual(backFrom(recordsStack).page, { tab: "settings", route: "advanced" });
     assert.equal(SETTINGS_ROUTES.includes("advanced"), true);
   });

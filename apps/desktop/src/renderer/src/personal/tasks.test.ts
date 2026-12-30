@@ -31,6 +31,7 @@ import {
   SETTINGS_ROUTES,
   SettingsFrame,
   SettingsGeneral,
+  SettingsNotifications,
   matchGlobalShortcut,
   settingsCopy,
   settingsRefreshNeedsRemount,
@@ -252,11 +253,11 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     const settingsHtml = renderToStaticMarkup(createElement(SettingsFrame, { route: "general", back: { label: backLabel([]), onBack: noop }, onSelectRoute: noop }, createElement("p", null, "通用详情")));
     assert.match(settingsHtml, /aria-label="回到手札"/);
     assert.match(settingsHtml, /aria-label="设置分类"/);
-    for (const label of ["通用与工作区", "能力与通道", "记忆与技能", "高级与诊断"]) {
+    for (const label of ["常规", "能力与通道", "诊断与数据"]) {
       assert.match(settingsHtml, new RegExp(`>${label}</button>`));
     }
-    assert.match(settingsHtml, /aria-current="page">通用与工作区<\/button>/);
-    assert.equal(SETTINGS_ROUTES.length, 4);
+    assert.match(settingsHtml, /aria-current="page">常规<\/button>/);
+    assert.equal(SETTINGS_ROUTES.length, 3);
     const flatStack = pagesAfterOpen({ stack: [], current: { tab: "settings", route: "general" }, next: { tab: "settings", route: "capabilities" }, fresh: false });
     assert.equal(backLabel([]), "回到手札");
     assert.equal(backLabel(flatStack), "回到手札");
@@ -378,22 +379,31 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     assert.equal(clip[0]?.name, "pasted-2026-12-02T08-30-00-1.png");
   });
 
-  it("consolidates settings into four flat routes, keeps shortcuts in General and version/backup in Advanced, and derives truthful connection status across normal and adversarial inputs", () => {
-    assert.deepEqual(SETTINGS_ROUTES, ["general", "capabilities", "memory", "advanced"]);
-    for (const removed of ["home", "connectors", "devices", "shell", "skills", "channels", "files", "notifications", "context", "shortcuts", "about"]) {
+  it("consolidates settings into three short routes, keeps shortcuts folded in General, merges background services, embeds MemorySetup in Memory, and inlines capabilities without duplicate cards", () => {
+    assert.deepEqual(SETTINGS_ROUTES, ["general", "capabilities", "advanced"]);
+    for (const removed of ["home", "memory", "connectors", "devices", "shell", "skills", "channels", "files", "notifications", "context", "shortcuts", "about"]) {
       assert.equal((SETTINGS_ROUTES as readonly string[]).includes(removed), false);
     }
-    assert.equal(settingsCopy("general").description, "外观、主对话模型预设、项目与授权目录、通知及快捷键。");
-    assert.equal(settingsCopy("advanced").description, "上下文与压缩、执行记录、数据位置、版本与备份。");
+    assert.equal(settingsCopy("general").description, "外观、模型、工作区目录与后台服务。");
+    assert.equal(settingsCopy("capabilities").description, "Telegram 通道、模块能力开关与按需扩展配置。");
+    assert.equal(settingsCopy("advanced").description, "上下文用量、执行记录、版本与数据备份。");
 
     const generalHtml = renderToStaticMarkup(
       createElement(SettingsGeneral, { info: null, appearance: "light", busy: false, onAppearance: noop }),
     );
-    assert.match(generalHtml, /<h2 class="settings-section">快捷键<\/h2>[\s\S]*aria-label="快捷键"/);
+    assert.match(generalHtml, /<details class="setting-block setting-fold"><summary>键盘快捷键速查<\/summary>[\s\S]*aria-label="快捷键"/);
     for (const item of ["⌘K 或 Ctrl+K", "Shift + Enter", "⌥Space", "返回上一级", "收起/展开侧栏", "⌘/Ctrl+B", "新建对话（空闲时）", "⌘/Ctrl+N", "打开设置", "⌘/Ctrl+,"]) {
       assert.equal(generalHtml.includes(item), true);
     }
     assert.equal(generalHtml.includes("未配置快捷键"), false);
+
+    const unifiedServicesHtml = renderToStaticMarkup(createElement(SettingsNotifications, { enabled: true, busy: false }));
+    assert.equal((unifiedServicesHtml.match(/aria-label="后台与通知"/g) ?? []).length, 1);
+    assert.equal((unifiedServicesHtml.match(/>刷新状态<\/button>/g) ?? []).length, 1);
+    for (const rowTitle of ["系统通知", "后台到期提醒", "常驻助手"]) {
+      assert.equal(unifiedServicesHtml.includes(`<strong>${rowTitle}</strong>`), true);
+    }
+    assert.doesNotMatch(unifiedServicesHtml, /aria-label="系统通知"|aria-label="后台提醒"|aria-label="退出桌面后继续工作"/);
 
     const baseInfo: AppInfo = {
       threadId: "thread_settings_check",
@@ -429,7 +439,7 @@ describe("personal Today brief, settings routes, spotlight search, header contro
       briefFeeds: offFeeds,
       workTasks: { tasks: [], task: null, loading: false, error: null, acting: false, select: noop } as never,
       taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, scheduledRequest: 0, taskResultFocus: null,
-      threadDrafts: new Map(), pageTitle: "高级与诊断", pageDescription: "上下文与压缩、执行记录、数据位置、版本与备份。",
+      threadDrafts: new Map(), pageTitle: "诊断与数据", pageDescription: settingsCopy("advanced").description,
       inspectorKey: "settings:advanced", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
       runtime: { openRecord: async () => {}, closeRecord: noop, reloadOpenRecords: async () => {}, refreshThreads: noop, refreshAutomation: noop } as never,
       setDetailsOpen: noop, setMobileDashboard: noop, setSearchOpen: noop, setError: noop,
@@ -437,8 +447,10 @@ describe("personal Today brief, settings routes, spotlight search, header contro
       openTask: noop, openScheduledTasks: noop, composeTask: noop, applyTaskHandoff: noop, continueBrief: noop,
       selectConversation: async () => {}, newConversation: async () => {},
     }));
-    assert.match(advancedHtml, /上下文与压缩、执行记录、数据位置、版本与备份。/);
+    assert.match(advancedHtml, /上下文用量、执行记录、版本与数据备份。/);
     assert.match(advancedHtml, /<h2 class="settings-section">版本与备份<\/h2>[\s\S]*aria-label="当前版本"[\s\S]*aria-label="数据备份与恢复"/);
+    assert.match(advancedHtml, /<details class="setting-block setting-fold"><summary>本地数据与配置路径<\/summary>/);
+    assert.doesNotMatch(advancedHtml, /<strong>全部对话<\/strong>|命令与诊断|\/skills|aria-label="数据与配置位置"/);
 
     // Null/loading and non-connection routes
     assert.equal(settingsRowStatus("connectors", null), null);
@@ -583,7 +595,7 @@ describe("personal Today brief, settings routes, spotlight search, header contro
       "状态未确认",
     );
 
-    // Capabilities route renders truthful connection summary card
+    // Capabilities route orders Telegram first, removes duplicate summary card, and inlines configured MCP & enabled computer only
     const capabilitiesInfo: AppInfo = {
       ...baseInfo,
       capabilities: {
@@ -598,35 +610,100 @@ describe("personal Today brief, settings routes, spotlight search, header contro
       computer: { enabled: true, allowedBundleIds: ["com.apple.TextEdit", "com.apple.Notes"] },
       modules: [{ id: "todoist", enabled: true }, { id: "computer", enabled: true }],
     };
+    const disabledCapabilitiesInfo: AppInfo = {
+      ...baseInfo,
+      capabilities: {
+        modules: [],
+        mcp: { state: "unsupported_dynamic_registration", note: "static" },
+        shell: { warning: "" },
+      } as unknown as CapabilityStatus,
+      computer: { enabled: false, allowedBundleIds: [] },
+      modules: [{ id: "todoist", enabled: false }, { id: "computer", enabled: false }],
+    };
+    const renderCapPane = (targetInfo: AppInfo) => renderToStaticMarkup(createElement(DashboardPane, {
+      info: targetInfo, busy: false, sending: false, switchingThread: false, detailsOpen: true, detailTab: "settings",
+      settingsRoute: "capabilities", pageStack: [], initialSettings: false, initialSettingsError: null, searchOpen: false,
+      appearance: "light", onAppearance: noop, output: "", showOutput: false, setShowOutput: noop,
+      memoryRefresh: 0, contextRefresh: 0, automationRefresh: 0,
+      records: { status: "idle" }, recordDetail: { status: "idle" }, traceFocusTool: null,
+      briefFeeds: offFeeds,
+      workTasks: { tasks: [], task: null, loading: false, error: null, acting: false, select: noop } as never,
+      taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, scheduledRequest: 0, taskResultFocus: null,
+      threadDrafts: new Map(), pageTitle: "能力与通道", pageDescription: settingsCopy("capabilities").description,
+      inspectorKey: "settings:capabilities", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
+      runtime: { openRecord: async () => {}, closeRecord: noop, reloadOpenRecords: async () => {}, refreshThreads: noop, refreshAutomation: noop } as never,
+      setDetailsOpen: noop, setMobileDashboard: noop, setSearchOpen: noop, setError: noop,
+      setInput: noop, inputRef: { current: null }, openDetails: noop, openSettings: noop, goBack: noop,
+      openTask: noop, openScheduledTasks: noop, composeTask: noop, applyTaskHandoff: noop, continueBrief: noop,
+      selectConversation: async () => {}, newConversation: async () => {},
+    }));
     const prevWin = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const forbid = async () => { throw new Error("render must not invoke IPC"); };
     Object.defineProperty(globalThis, "window", {
       configurable: true,
-      value: { runloom: {} },
+      value: {
+        runloom: {
+          telegramStatus: forbid,
+          getComputerConnection: forbid,
+          findComputerDrivers: forbid,
+          checkComputerConnection: forbid,
+          saveComputerConnection: forbid,
+        },
+      },
     });
-    let capabilitiesSummaryHtml: string;
+    let capabilitiesHtml: string;
+    let disabledCapabilitiesHtml: string;
     try {
-      capabilitiesSummaryHtml = renderToStaticMarkup(createElement(DashboardPane, {
-        info: capabilitiesInfo, busy: false, sending: false, switchingThread: false, detailsOpen: true, detailTab: "settings",
-        settingsRoute: "capabilities", pageStack: [], initialSettings: false, initialSettingsError: null, searchOpen: false,
-        appearance: "light", onAppearance: noop, output: "", showOutput: false, setShowOutput: noop,
-        memoryRefresh: 0, contextRefresh: 0, automationRefresh: 0,
-        records: { status: "idle" }, recordDetail: { status: "idle" }, traceFocusTool: null,
-        briefFeeds: offFeeds,
-        workTasks: { tasks: [], task: null, loading: false, error: null, acting: false, select: noop } as never,
-        taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, scheduledRequest: 0, taskResultFocus: null,
-        threadDrafts: new Map(), pageTitle: "能力与通道", pageDescription: settingsCopy("capabilities").description,
-        inspectorKey: "settings:capabilities", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
-        runtime: { openRecord: async () => {}, closeRecord: noop, reloadOpenRecords: async () => {}, refreshThreads: noop, refreshAutomation: noop } as never,
-        setDetailsOpen: noop, setMobileDashboard: noop, setSearchOpen: noop, setError: noop,
-        setInput: noop, inputRef: { current: null }, openDetails: noop, openSettings: noop, goBack: noop,
-        openTask: noop, openScheduledTasks: noop, composeTask: noop, applyTaskHandoff: noop, continueBrief: noop,
-        selectConversation: async () => {}, newConversation: async () => {},
-      }));
+      capabilitiesHtml = renderCapPane(capabilitiesInfo);
+      disabledCapabilitiesHtml = renderCapPane(disabledCapabilitiesInfo);
     } finally {
       if (prevWin) Object.defineProperty(globalThis, "window", prevWin);
       else Reflect.deleteProperty(globalThis, "window");
     }
-    assert.match(capabilitiesSummaryHtml, /aria-label="连接状态摘要"[\s\S]*Todoist 已开启 · MCP 已启用 1\/1[\s\S]*已启用 · 允许控制 2 个应用/);
+    assert.doesNotMatch(capabilitiesHtml, /aria-label="连接状态摘要"/);
+    const capStart = capabilitiesHtml.indexOf('<section class="capability-page" aria-label="能力开关">');
+    const capEnd = capabilitiesHtml.indexOf('<details class="setting-block setting-fold">', capStart);
+    assert.ok(capStart >= 0 && capEnd > capStart);
+    const capSection = capabilitiesHtml.slice(capStart, capEnd);
+    assert.doesNotMatch(capSection, /capability-technical/);
+    assert.ok(capabilitiesHtml.indexOf('aria-label="Telegram 私聊入口"') >= 0);
+    assert.ok(capabilitiesHtml.indexOf('aria-label="Telegram 私聊入口"') < capabilitiesHtml.indexOf('aria-label="能力开关"'));
+    assert.match(capabilitiesHtml, /aria-label="静态 MCP 扩展"[\s\S]*mcp_docs__search/);
+    assert.match(capabilitiesHtml, /aria-label="电脑控制连接"/);
+    assert.match(capabilitiesHtml, /<details class="setting-block setting-fold"><summary>技能、命令配方与经验方法<\/summary>/);
+    assert.doesNotMatch(disabledCapabilitiesHtml, /aria-label="连接状态摘要"|aria-label="电脑控制连接"|aria-label="静态 MCP 扩展"/);
+    assert.match(disabledCapabilitiesHtml, /静态 MCP 扩展[\s\S]*未配置（由外部可信配置只读加载）/);
+    assert.doesNotMatch(disabledCapabilitiesHtml, /class="capability-status"/);
+
+    // SettingsGeneral renders compact 主对话模型 row with ModelPresetBadge when info has presets
+    const generalWithModelHtml = renderToStaticMarkup(createElement(SettingsGeneral, {
+      info: {
+        ...baseInfo,
+        models: {
+          activePreset: "cc",
+          presets: [{ id: "cc", label: "主力", provider: "command-code", modelId: "secret-model-id", contextWindowTokens: 128_000, thinking: "high", credential: "present" }],
+        },
+      },
+      appearance: "dark",
+      busy: false,
+      onAppearance: noop,
+    }));
+    assert.match(generalWithModelHtml, /<strong>主对话模型<\/strong>[\s\S]*128K 窗口 · 思考：高[\s\S]*aria-label="主对话模型预设"/);
+    assert.equal(generalWithModelHtml.includes("secret-model-id"), false);
+
+    // MemoryPanel embeds MemorySetup only when memorySetupNeeded(info) is true
+    const setupNeededHtml = renderToStaticMarkup(createElement(MemoryPanel, {
+      info: { ...baseInfo, configPath: "/config/serika.json", memory: { enabled: true, autoConsolidate: false } },
+      busy: false, memory: { enabled: true, autoConsolidate: false }, temporaryThread: false,
+      libraryAvailable: true, controllerIdle: true, refreshToken: 0,
+    }));
+    assert.match(setupNeededHtml, /aria-label="日用记忆设置"/);
+    const setupDoneHtml = renderToStaticMarkup(createElement(MemoryPanel, {
+      info: { ...baseInfo, configPath: "/config/serika.json", memory: { enabled: true, autoConsolidate: true } },
+      busy: false, memory: { enabled: true, autoConsolidate: true }, temporaryThread: false,
+      libraryAvailable: true, controllerIdle: true, refreshToken: 0,
+    }));
+    assert.doesNotMatch(setupDoneHtml, /aria-label="日用记忆设置"/);
   });
 
   it("mounts a single unified CapabilitiesPanel on the capabilities settings route and handles module boundary cases", () => {

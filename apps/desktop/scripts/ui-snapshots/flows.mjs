@@ -222,7 +222,7 @@ await scenario("records", async ({ p, shot, send }) => {
   await p.waitForTimeout(1500);
   await p.locator(`button[aria-label="设置"]`).first().click({ timeout: 2000 });
   await p.waitForTimeout(500);
-  await p.locator("button", { hasText: "高级与诊断" }).first().click({ timeout: 2000 });
+  await p.locator("button", { hasText: "诊断与数据" }).first().click({ timeout: 2000 });
   await p.waitForTimeout(600);
   await shot("advanced");
   const rec = p.locator("button", { hasText: "执行记录" }).first();
