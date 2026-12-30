@@ -147,7 +147,7 @@ export async function resolveDesktopIdentity(options: IdentityOptions & { env: N
 }
 
 const readHistory = createThreadTranscriptReader();
-type SummaryProjection = Pick<ThreadSummary, "title" | "messageCount" | "preview" | "matchesQuery" | "savedAt" | "error">;
+type SummaryProjection = Pick<ThreadSummary, "title" | "messageCount" | "preview" | "matchesQuery" | "matchedMessageId" | "savedAt" | "error">;
 const summaries = new Map<string, { stamp: string; value: SummaryProjection }>();
 const fileStamp = (s: Awaited<ReturnType<typeof lstat>>) => `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
 const compact = (text: string) => text.replace(/\s+/g, " ").trim();
@@ -166,18 +166,24 @@ export async function inspectThread(thread: DesktopThread, query = ""): Promise<
     }
     const transcript = await readHistory(path, thread.threadId, { companions: true });
     const messages = excludedTranscriptView(transcript.messages, transcriptExclusions(transcript.companions, thread.threadId)) as Array<{
-      role: string; parts: Array<{ type: string; text?: string }>; metadata?: { source?: string };
+      id?: string; role: string; parts: Array<{ type: string; text?: string }>; metadata?: { source?: string };
     }>;
     if (messages.some((m) => !["user", "assistant", "system"].includes(m.role) || !Array.isArray(m.parts))) {
       throw new Error("Invalid committed messages");
     }
     let background = false;
-    const conversation: Array<{ role: string; text: string }> = [];
+    const conversation: Array<{ id?: string; role: string; text: string }> = [];
     for (const message of messages) {
       if (message.role === "user") background = message.metadata?.source === "auto-consolidation";
       if (background || message.role === "system") continue;
       const text = message.parts.flatMap((p) => (p.type === "text" && typeof p.text === "string" ? [p.text] : [])).join(" ");
-      if (text.trim()) conversation.push({ role: message.role, text });
+      if (text.trim()) {
+        conversation.push({
+          ...(typeof message.id === "string" && message.id.trim().length > 0 ? { id: message.id } : {}),
+          role: message.role,
+          text,
+        });
+      }
     }
     const title = compact(conversation.find((m) => m.role === "user")?.text.split("\n").find((l) => l.trim()) ?? "").slice(0, 48) || "新对话";
     const matched = query ? [...conversation].reverse().find((m) => m.text.toLocaleLowerCase().includes(query.toLocaleLowerCase())) : undefined;
@@ -187,6 +193,7 @@ export async function inspectThread(thread: DesktopThread, query = ""): Promise<
     const preview = `${start ? "…" : ""}${previewText.slice(start, start + 160)}${previewText.length > start + 160 ? "…" : ""}`;
     const value: SummaryProjection = {
       title, messageCount: messages.length, preview, matchesQuery: !query || !!matched,
+      ...(query && matched?.id ? { matchedMessageId: matched.id } : {}),
       savedAt: stat.mtime.toISOString(), ...(transcript.incompleteTail ? { error: "末尾有未完成记录；这里只展示最近完整快照" } : {}),
     };
     if (fileStamp(await lstat(path)) === fileStamp(stat)) {

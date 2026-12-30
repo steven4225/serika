@@ -35,7 +35,7 @@ import {
   safeStartupError,
   withDesktopTimeouts,
 } from "./desktop-config.js";
-import { createDesktopThread, listDesktopThreads, registerDesktopThread, resolveDesktopIdentity, selectDesktopThread } from "./desktop-identity.js";
+import { createDesktopThread, inspectThread, listDesktopThreads, registerDesktopThread, resolveDesktopIdentity, selectDesktopThread } from "./desktop-identity.js";
 import { DesktopRuntime } from "./desktop-runtime.js";
 import { registerForwardedIpc } from "./renderer-security.js";
 import { resolveResidentPaths, type ResidentServiceState } from "./resident-service.js";
@@ -709,6 +709,113 @@ describe("DesktopRuntime, foreground autonomy, project/home isolation, and Runti
         await assert.rejects(new TelegramStore(tgStore.path, join(root, "other-home")).load(), /状态无效/);
       } finally {
         await owner.shutdown();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("returns matchedMessageId from inspectThread/listThreads and lists workspace work tasks safely", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "serika-e1-suite-")));
+    try {
+      const histDir = join(root, "transcripts");
+      await mkdir(histDir, { recursive: true });
+      const transcript = new JsonlAgentStore({ directory: histDir });
+      await transcript.save("th-msg", [
+        { id: "msg-alpha", role: "user", parts: [{ type: "text", text: "第一条包含香蕉的消息" }] },
+        { id: "msg-beta", role: "assistant", parts: [{ type: "text", text: "第二条回复包含香蕉" }] },
+      ]);
+      const hit = await inspectThread({ threadId: "th-msg", transcriptDirectory: histDir }, "香蕉");
+      assert.equal(hit.matchesQuery, true);
+      assert.equal(hit.matchedMessageId, "msg-beta");
+      const miss = await inspectThread({ threadId: "th-msg", transcriptDirectory: histDir }, "苹果");
+      assert.equal(miss.matchesQuery, false);
+      assert.equal(miss.matchedMessageId, undefined);
+      const empty = await inspectThread({ threadId: "th-msg", transcriptDirectory: histDir });
+      assert.equal(empty.matchedMessageId, undefined);
+
+      const wsDir = join(root, "workspace");
+      await mkdir(wsDir, { recursive: true });
+      const cfgPath = join(root, "config.json");
+      await writeFile(cfgPath, `${JSON.stringify(defaultDesktopConfig(wsDir))}\n`);
+      const makeTaskBridge = async (threadId: string) => {
+        const send = () => {};
+        const output = new TeeOutput(send);
+        const app = await createRuntimeApp({
+          directory: join(root, "t", threadId),
+          assistant: { dataDirectory: join(root, "data"), threadId, configPath: cfgPath },
+          modelAlias: "mock", model: createDemoModel(), output, env: {}, cwd: root,
+        });
+        const controller = createAssistantController(app);
+        output.attach(controller);
+        return new RuntimeBridge(app, controller, { modelAlias: "mock", temporaryThread: false, temporaryDirectory: false }, output, send);
+      };
+      const b1 = await makeTaskBridge("thread-one");
+      const b2 = await makeTaskBridge("thread-two");
+      const humanAcceptance = [{ id: "human", description: "核对结果", method: "human" as const, verification: { kind: "human" as const }, required: true }];
+      try {
+        const t1 = await b1.createWorkTask({ goal: "第一个对话任务", acceptance: humanAcceptance });
+        const t2 = await b2.createWorkTask({ goal: "第二个对话任务", acceptance: humanAcceptance });
+        assert.equal(t1.ok && t2.ok, true);
+        if (!t1.ok || !t2.ok) return;
+        const threadOnly = await b1.listWorkTasks();
+        assert.equal(threadOnly.ok, true);
+        if (threadOnly.ok) assert.deepEqual(threadOnly.value.map((t) => t.id), [t1.value.id]);
+        const explicitThread = await b1.listWorkTasks({ scope: "thread" });
+        assert.equal(explicitThread.ok, true);
+        if (explicitThread.ok) assert.deepEqual(explicitThread.value.map((t) => t.id), [t1.value.id]);
+        const all = await b1.listWorkTasks({ scope: "workspace" });
+        assert.equal(all.ok, true);
+        if (all.ok) assert.deepEqual(new Set(all.value.map((t) => t.id)), new Set([t1.value.id, t2.value.id]));
+        for (const bad of [{ scope: "all" as never }, null as never, [] as never]) {
+          const res = await b1.listWorkTasks(bad);
+          assert.equal(!res.ok && res.error.code, "WORK_TASK_INVALID_INPUT");
+        }
+      } finally {
+        await b1.shutdown();
+        await b2.shutdown();
+      }
+      assert.equal(IPC_FORWARDS.current.listWorkTasks, 1);
+
+      const noWsCfg = join(root, "no-ws.json");
+      await writeFile(noWsCfg, `${JSON.stringify(defaultDesktopConfig())}\n`);
+      const noWsApp = await createRuntimeApp({
+        directory: join(root, "t", "no-ws"),
+        assistant: { dataDirectory: join(root, "no-ws-data"), threadId: "no-ws-thread", configPath: noWsCfg },
+        modelAlias: "mock", model: createDemoModel(), output: new TeeOutput(() => {}), env: {}, cwd: root,
+      });
+      const noWsCtrl = createAssistantController(noWsApp);
+      const noWsBridge = new RuntimeBridge(noWsApp, noWsCtrl, { modelAlias: "mock", temporaryThread: false, temporaryDirectory: false }, new TeeOutput(() => {}), () => {});
+      try {
+        const wsMissing = await noWsBridge.listWorkTasks({ scope: "workspace" });
+        assert.equal(!wsMissing.ok && wsMissing.error.code, "WORK_TASK_INVALID_STATE");
+      } finally {
+        await noWsBridge.shutdown();
+      }
+
+      const hostHome = join(root, "host-home");
+      await mkdir(hostHome, { recursive: true });
+      const host = await DesktopRuntime.create({
+        applicationHome: hostHome, cwd: root,
+        env: { RUNLOOM_CONFIG: cfgPath, RUNLOOM_MODEL: "mock" },
+        modelAlias: "mock", model: createDemoModel(), send: () => {},
+      });
+      try {
+        const activeId = host.info().threadId;
+        const activeDir = host.info().directory;
+        await new JsonlAgentStore({ directory: activeDir }).save(activeId, [
+          { id: "msg-rt-1", role: "user", parts: [{ type: "text", text: "这里有樱桃记录" }] },
+        ]);
+        const created = await host.current.createWorkTask({ goal: "只匹配任务目标芒果", acceptance: humanAcceptance });
+        assert.equal(created.ok, true);
+        const msgHit = (await host.listThreads("樱桃")).find((x) => x.threadId === activeId);
+        assert.equal(msgHit?.matchesQuery, true);
+        assert.equal(msgHit?.matchedMessageId, "msg-rt-1");
+        const taskOnlyHit = (await host.listThreads("芒果")).find((x) => x.threadId === activeId);
+        assert.equal(taskOnlyHit?.matchesQuery, true);
+        assert.equal(taskOnlyHit?.matchedMessageId, undefined);
+      } finally {
+        await host.shutdown();
       }
     } finally {
       await rm(root, { recursive: true, force: true });

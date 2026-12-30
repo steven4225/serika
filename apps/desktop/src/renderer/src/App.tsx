@@ -25,14 +25,14 @@ import {
 import {
   AttachmentChooser, AttachmentPreview, clipboardImageFiles, ErrorBanner, mergeChatAttachments,
   PersonalBackToBottom, PersonalConversation, PersonalPromptEditor, PersonalPromptOptions,
-  readAttachmentFiles, useChatAttachments,
+  readAttachmentFiles, useChatAttachments, type MessageFocusTarget,
 } from "./personal/conversation.js";
 import { HerdrSelectionCard, matchGlobalShortcut, ModelPresetBadge, settingsRouteForInitial, type GlobalShortcutAction, type SettingsRoute } from "./personal/settings.js";
 export { matchGlobalShortcut } from "./personal/settings.js";
 import { nextComposerText, nextTaskInstruction, type TaskComposerHandoff } from "./personal/tasks-page.js";
 import {
   clampChatFraction, ConversationSwitcher,
-  SearchOverlay, useSplitLayout, useTodayBriefFeeds, WorkspaceContextStrip,
+  SearchOverlay, useSplitLayout, useTodayBriefFeeds, useWorkspaceWorkTasks, WorkspaceContextStrip,
 } from "./personal/today.js";
 import { type DesktopLayout } from "./ui-kit/layout.js";
 import { CurrentTask, SavedTaskNotice, taskActions, taskSelectionKey, unreconciledRuns, useWorkTasks } from "./work-tasks.js";
@@ -43,6 +43,7 @@ export function App(_props: { initialLayout?: DesktopLayout } = {}) {
   const [initialSettings, setInitialSettings] = useState<false | "modules" | "context" | "directories" | "models">(false);
   const [initialSettingsError, setInitialSettingsError] = useState<string | null>(null);
   const drafts = useRef(new Map<string, ConversationDraft>());
+  const [focusTarget, setFocusTarget] = useState<MessageFocusTarget | null>(null);
   const [appearance, setAppearance] = useState<"dark" | "light">(
     () => localStorage.getItem("serika:personal-appearance") === "dark" ? "dark" : "light",
   );
@@ -60,27 +61,15 @@ export function App(_props: { initialLayout?: DesktopLayout } = {}) {
   return <div className={`serika-personal-shell personal-theme-${appearance}`}>
     <div data-desktop-window-frame="true">
       <div style={{ position: "relative", flex: 1, minHeight: 0, width: "100%" }}>
-        <AssistantPage
-          key={identityGeneration}
-          drafts={drafts.current}
-          initialSettings={initialSettings}
-          initialSettingsError={initialSettingsError}
-          appearance={appearance}
-          onAppearance={toggleAppearance}
-        />
+        <AssistantPage key={identityGeneration} drafts={drafts.current} initialSettings={initialSettings} initialSettingsError={initialSettingsError} appearance={appearance} onAppearance={toggleAppearance} focusTarget={focusTarget} setFocusTarget={setFocusTarget} />
       </div>
     </div>
   </div>;
 }
 
-function AssistantPage({
-  drafts, initialSettings = false, initialSettingsError = null, appearance, onAppearance,
-}: {
-  drafts: Map<string, ConversationDraft>;
-  initialSettings?: false | "modules" | "context" | "directories" | "models";
-  initialSettingsError?: string | null;
-  appearance: "dark" | "light";
-  onAppearance: () => void;
+function AssistantPage({ drafts, initialSettings = false, initialSettingsError = null, appearance, onAppearance, focusTarget, setFocusTarget }: {
+  drafts: Map<string, ConversationDraft>; initialSettings?: false | "modules" | "context" | "directories" | "models"; initialSettingsError?: string | null;
+  appearance: "dark" | "light"; onAppearance: () => void; focusTarget: MessageFocusTarget | null; setFocusTarget: (v: MessageFocusTarget | null | ((p: MessageFocusTarget | null) => MessageFocusTarget | null)) => void;
 }) {
   const [runtime] = useState(() => createRuntimeStore({ bridge: () => window.runloom }));
   const {
@@ -125,13 +114,15 @@ function AssistantPage({
   const [pageStack, setPageStack] = useState<PersonalPage[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const briefFeeds = useTodayBriefFeeds(info?.workspaceRoot != null, automationRefresh, info?.workspaceRoot);
+  const workspaceTasks = useWorkspaceWorkTasks(info?.workTasks === true && !!info.workspaceRoot, taskRefresh, info?.workspaceRoot);
   const [sending, setSending] = useState(false);
   const sendInFlight = useRef(false);
   const conversationEnd = useRef<HTMLDivElement | null>(null);
   const conversationScroll = useRef<HTMLDivElement | null>(null);
   const inspectorScroll = useRef<HTMLDivElement | null>(null);
   const inspectorPositions = useRef(new Map<string, number>());
-  const followConversation = useRef(true);
+  const followConversation = useRef(!focusTarget);
+  const clearFocusTarget = useCallback(() => setFocusTarget(null), [setFocusTarget]);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const [unreadOutput, setUnreadOutput] = useState(false);
   const [awayFromLatest, setAwayFromLatest] = useState(false);
@@ -205,7 +196,7 @@ function AssistantPage({
   useConversationDraftPersistence(conversationDraft, info, drafts, creatingTask);
   const { briefHold, setBriefNonce } = useBriefContinue({
     info, draftReady: draftReady && !initializing, workTasks, uncertainSteer,
-    setError, setDetailsOpen, setMobileDashboard, setTaskComposerId, setInput, inputRef,
+    setError, setDetailsOpen, setMobileDashboard, setTaskComposerId, setInput, inputRef, onOpenTask: () => { setTaskFocused(true); openDetails("tasks"); },
   });
 
   useEffect(() => info ? runtime.readThreads(info, state.kind === "idle") : undefined, [runtime, info, state.kind, threadsRefresh]);
@@ -631,7 +622,8 @@ function AssistantPage({
                 <PersonalConversation
                   rows={rows} onRestoreSteer={restoreSteer} workspaceRoot={info?.workspaceRoot ?? undefined}
                   running={activePrimary} streaming={live.streaming} waitingForApproval={approval !== null || herdrSelection !== null}
-                  waitLabel={waitLabel} onTrace={(runId, toolCallId) => {
+                  waitLabel={waitLabel} focusTarget={focusTarget} currentThreadId={info?.threadId} switchingThread={switchingThread || initializing}
+                  historyBefore={historyBefore} historyLoading={historyLoading} onLoadOlder={loadOlderHistory} onTargetSettled={clearFocusTarget} onTrace={(runId, toolCallId) => {
                     openDetails("records");
                     void openRecord(runId, toolCallId).catch(() => setError("执行追踪读取失败"));
                   }}
@@ -748,7 +740,7 @@ function AssistantPage({
     <DashboardPane {...{
       info, busy, sending, switchingThread, detailsOpen, detailTab, settingsRoute, pageStack,
       initialSettings, initialSettingsError, searchOpen, appearance, onAppearance,
-      output, showOutput, setShowOutput, memoryRefresh, contextRefresh, automationRefresh,
+      output, showOutput, setShowOutput, memoryRefresh, contextRefresh, workspaceTasks, automationRefresh,
       records, recordDetail, traceFocusTool, briefFeeds, workTasks,
       taskDraft, taskFocused, setTaskFocused, createTaskRequest, scheduledRequest, taskResultFocus,
       threadDrafts, pageTitle, pageDescription, inspectorKey, inspectorScroll, inspectorPositions,
@@ -756,8 +748,9 @@ function AssistantPage({
       setInput, inputRef, openDetails, openSettings, goBack, openTask, openScheduledTasks,
       composeTask, applyTaskHandoff, continueBrief, selectConversation, newConversation,
     }} />
-    {searchOpen ? <SearchOverlay drafts={threadDrafts} busy={busy || switchingThread} currentThreadId={info?.threadId} onClose={() => setSearchOpen(false)} onOpenThread={(id) => {
+    {searchOpen ? <SearchOverlay drafts={threadDrafts} busy={busy || switchingThread} currentThreadId={info?.threadId} onClose={() => setSearchOpen(false)} onOpenThread={(id, messageId) => {
       setSearchOpen(false);
+      if (messageId) { followConversation.current = false; setDetailsOpen(false); setMobileDashboard(false); setFocusTarget((p) => ({ threadId: id, messageId, sequence: (p?.sequence ?? 0) + 1 })); }
       void selectConversation(id);
     }} /> : null}
   </div>;

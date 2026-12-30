@@ -785,6 +785,7 @@ button.chip { font-size: 12px; padding: 5px 9px; border-color: var(--line); }
 .personal-settings .telegram-autonomy > button { align-self: flex-start; }
 
 .personal-layout .personal-turn { display: flex; flex-direction: column; align-items: stretch; gap: 16px; min-width: 0; }
+.personal-layout .personal-turn.is-search-target { border-radius: 16px; background: var(--accent-soft); box-shadow: 0 0 0 6px var(--accent-soft); transition: background 0.35s ease, box-shadow 0.35s ease; }
 .personal-layout .personal-assistant-row { display: flex; align-items: flex-start; gap: 10px; max-width: 100%; min-width: 0; }
 .personal-layout .personal-assistant-row > .serika-mark { margin-top: 2px; }
 .personal-layout .personal-turn + .personal-turn { margin-top: 24px; }

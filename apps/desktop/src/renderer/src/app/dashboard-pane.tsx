@@ -12,7 +12,7 @@ import {
 } from "../personal/settings.js";
 import { TasksHome, ThreadsPanel, type TaskComposerHandoff } from "../personal/tasks-page.js";
 import { backLabel, dashboardTabForDetail, type DetailTab, type PersonalPage } from "../navigation.js";
-import { PageHeader, TodayPanel, type TodayBriefFeeds } from "../personal/today.js";
+import { PageHeader, TodayPanel, type TodayBriefFeeds, type WorkspaceWorkTasksState } from "../personal/today.js";
 import { RecordsPanel, type RecordDetailState, type RecordsState } from "../records.js";
 import { AutomationPanel, PomodoroCapsule, RssPanel, SkillsPanel } from "../skills-panel.js";
 import { TaskInbox, WorkTasksPanel, type useWorkTasks } from "../work-tasks.js";
@@ -46,6 +46,7 @@ export interface DashboardPaneProps {
   readonly setShowOutput: (fn: (v: boolean) => boolean) => void;
   readonly memoryRefresh: number;
   readonly contextRefresh: number;
+  readonly workspaceTasks?: WorkspaceWorkTasksState | null;
   readonly automationRefresh: number;
   readonly records: RecordsState;
   readonly recordDetail: RecordDetailState;
@@ -85,6 +86,9 @@ export interface DashboardPaneProps {
 
 export function DashboardPane(p: DashboardPaneProps) {
   const { info, busy, sending, switchingThread, detailsOpen, detailTab, settingsRoute, workTasks, runtime, setError, recordDetail } = p;
+  const todayTasks = p.workspaceTasks?.tasks ?? workTasks.tasks;
+  const todayTasksLoading = p.workspaceTasks ? p.workspaceTasks.loading : workTasks.loading;
+  const todayTasksError = p.workspaceTasks ? p.workspaceTasks.error : workTasks.error;
   const openRun = (runId: string, errText?: string) => {
     p.openDetails("records");
     const promise = runtime.openRecord(runId);
@@ -115,11 +119,16 @@ export function DashboardPane(p: DashboardPaneProps) {
     </header>
     <div className="personal-today-scroll" hidden={detailsOpen}>
       <TodayPanel
-        info={info} tasks={workTasks.tasks} tasksLoading={workTasks.loading} tasksError={workTasks.error}
+        info={info} tasks={todayTasks} tasksLoading={todayTasksLoading} tasksError={todayTasksError}
         feeds={p.briefFeeds} continueDisabled={sending || switchingThread || info === null}
         onContinue={p.continueBrief} onBackgroundSettings={() => p.openSettings("general")}
         onAutomation={p.openScheduledTasks}
         onOpenTask={(taskId) => {
+          const task = todayTasks.find((t) => t.id === taskId);
+          if (task && info && task.threadId !== info.threadId) {
+            p.continueBrief({ kind: "task", threadId: task.threadId, taskId: task.id, compose: false, draft: "", openTask: true });
+            return;
+          }
           workTasks.select(taskId);
           p.openTask();
         }}

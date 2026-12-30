@@ -315,7 +315,21 @@ export class RuntimeBridge {
     return toGetRunResponse(await wrapExecutionQuery((): Promise<ExecutionRunRecord | null> => this.#controller.runs.get(runId)));
   }
 
-  listWorkTasks(): Promise<WorkTaskResult<WorkTask[]>> { return this.#controller.workTasks.list(); }
+  listWorkTasks(options?: { scope?: "thread" | "workspace" }): Promise<WorkTaskResult<WorkTask[]>> {
+    if (options !== undefined) {
+      if (typeof options !== "object" || options === null || Array.isArray(options) ||
+        (options.scope !== undefined && options.scope !== "thread" && options.scope !== "workspace")) {
+        return Promise.resolve({ ok: false, error: { code: "WORK_TASK_INVALID_INPUT", message: "Invalid work task list scope" } });
+      }
+      if (options.scope === "workspace") {
+        if (!this.#app.workTasks) {
+          return Promise.resolve({ ok: false, error: { code: "WORK_TASK_INVALID_STATE", message: "WorkTask requires a configured workspace" } });
+        }
+        return this.#app.workTasks.list({ limit: 100 });
+      }
+    }
+    return this.#controller.workTasks.list();
+  }
 
   async threadActivity(thread: DesktopThread) {
     const tasks = await this.#app.workTasks?.list({ threadId: thread.threadId, limit: 100 });
