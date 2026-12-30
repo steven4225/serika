@@ -102,7 +102,11 @@ export class RecipeStore {
         doc.recipes.push(entry);
       } else entry.revision++;
       if (!entry.versions.some(v => v.hash === hash)) {
-        if (entry.versions.length >= 8) fail("RECIPE_CAPACITY", "Recipe version history is full; no history was discarded");
+        while (entry.versions.length >= 8) {
+          const evictIndex = entry.versions.findIndex(v => v.hash !== entry.activeHash);
+          if (evictIndex < 0) fail("RECIPE_CAPACITY", "Recipe version history is full; no history was discarded");
+          entry.versions.splice(evictIndex, 1);
+        }
         entry.versions.push({ ...definition, hash, tested });
       }
       entry.activeHash = hash; entry.enabled = true;
