@@ -2,6 +2,7 @@ import type {
   AutomationOverview, AutomationScheduleAction, PomodoroStatus, RecipeChange,
   RecipeEntry, RssAction, RssInbox, RssView, ScheduleSkillInput, SkillSummary,
 } from "@serika/assistant";
+import { Timer } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
 import { humanFacingTitle, type RendererApi, type RssWorkerResponse } from "../../shared/ui-contract.js";
 import { submitCreation } from "./creation-operation.js";
@@ -419,22 +420,45 @@ export function RssPanel({ enabled, busy, showInbox = true }: { enabled: boolean
         }}>标为已读</button>
       </details>)}
       {inbox?.truncated ? <p className="hint">只显示最近 5 条未确认结果；标为已读后刷新可看更早记录。</p> : null}
-    </> : <p className="hint">资讯结果与提醒、日报统一显示在「提醒」页的刚刚触发。</p>}
+    </> : <p className="hint">资讯结果与提醒、日报统一显示在「刚刚触发」。</p>}
   </section>;
 }
 
 export const validPomodoroMinutes = (value: string): boolean => /^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= 180;
 
-export function PomodoroPanel({ enabled, output }: { enabled: boolean; busy?: boolean; output: string }) {
+export function formatPomodoroRemaining(endsAt: string, now: number): { seconds: number; label: string } {
+  const endMs = Date.parse(endsAt);
+  if (!Number.isFinite(endMs)) return { seconds: 0, label: "--:--" };
+  const seconds = Math.max(0, Math.ceil((endMs - now) / 1000));
+  return {
+    seconds,
+    label: `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`,
+  };
+}
+
+export function PomodoroCapsule({
+  enabled,
+  output = "",
+  defaultOpen = false,
+  initialStatus = null,
+}: {
+  enabled: boolean;
+  busy?: boolean;
+  output?: string;
+  defaultOpen?: boolean;
+  initialStatus?: PomodoroStatus | null;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
   const [minutes, setMinutes] = useState("25");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [status, setStatus] = useState<PomodoroStatus | null>(null);
+  const [status, setStatus] = useState<PomodoroStatus | null>(initialStatus);
   const [notice, setNotice] = useState("");
   const [now, setNow] = useState(Date.now);
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const inFlight = useRef(false);
   const revision = useRef(0);
-  const wasRunning = useRef(false);
+  const wasRunning = useRef(initialStatus?.state === "running");
 
   useEffect(() => {
     if (!enabled || !window.runloom.pomodoro) return;
@@ -469,6 +493,25 @@ export function PomodoroPanel({ enabled, output }: { enabled: boolean; busy?: bo
     };
   }, [enabled, output]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(event.target as Node)) setOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open]);
+
   async function command(action: "start" | "cancel") {
     if (inFlight.current || !enabled) return;
     inFlight.current = true;
@@ -481,7 +524,15 @@ export function PomodoroPanel({ enabled, output }: { enabled: boolean; busy?: bo
       wasRunning.current = result.status.state === "running";
       setStatus(result.status);
       setNow(Date.now());
-      setNotice(result.outcome === "cancelled" ? "已取消计时" : result.outcome === "not_running" ? "当前没有计时" : result.outcome === "already_running" ? "正在专注，原计时保持不变" : "已开始专注");
+      setNotice(
+        result.outcome === "cancelled"
+          ? "已取消计时"
+          : result.outcome === "not_running"
+            ? "当前没有计时"
+            : result.outcome === "already_running"
+              ? "正在专注，原计时保持不变"
+              : "已开始专注",
+      );
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "操作结果未确认，请稍后查看状态。");
       setStatus(null);
@@ -491,33 +542,73 @@ export function PomodoroPanel({ enabled, output }: { enabled: boolean; busy?: bo
     }
   }
 
-  const remaining = status?.state === "running" ? Math.max(0, Math.ceil((Date.parse(status.endsAt) - now) / 1000)) : 0;
-  return <section className="focus-page">
-    <div className="focus-intro"><h2>留一段时间，只做一件事。</h2><p>设置时长，开始专注。</p></div>
-    {!enabled ? <p role="status">番茄钟未启用，请在设置中开启。</p> : <>
-      <div className="focus-clock" role="timer" aria-label="剩余专注时间">
-        {status?.state === "running" ? `${String(Math.floor(remaining / 60)).padStart(2, "0")}:${String(remaining % 60).padStart(2, "0")}` : status ? "准备好了吗？" : "正在读取…"}
+  if (!enabled) return null;
+  const running = status?.state === "running";
+  const remaining = running ? formatPomodoroRemaining(status.endsAt, now) : { seconds: 0, label: "" };
+
+  return <div className="pomodoro-capsule" ref={rootRef}>
+    {running ? (
+      <button
+        type="button"
+        className="pomodoro-capsule-trigger is-running"
+        role="timer"
+        aria-label="剩余专注时间"
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        title="查看或取消番茄钟"
+        onClick={() => setOpen((value) => !value)}
+      >
+        <Timer size={14} aria-hidden="true" />
+        <span>{remaining.label}</span>
+      </button>
+    ) : (
+      <button
+        type="button"
+        className="personal-circle"
+        aria-label="番茄钟"
+        title="番茄钟"
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        onClick={() => setOpen((value) => !value)}
+      >
+        <Timer size={18} aria-hidden="true" />
+      </button>
+    )}
+    {open ? <div className="pomodoro-capsule-popover" role="dialog" aria-label="番茄钟">
+      <div className="pomodoro-capsule-head">
+        <strong>番茄钟</strong>
+        <span role="status">{running ? (remaining.seconds > 0 ? "专注中" : "正在确认计时结束…") : notice || (status ? "当前没有计时" : "正在读取…")}</span>
       </div>
-      <p role="status">{status?.state === "running" ? (remaining > 0 ? "专注中" : "正在确认计时结束…") : notice || "当前没有计时"}</p>
-      <form className="focus-controls" onSubmit={(e) => {
-        e.preventDefault();
-        if (validPomodoroMinutes(minutes)) void command("start");
-      }}>
-        <label htmlFor="focus-minutes">专注时长</label>
-        <div className="focus-duration">
-          <input id="focus-minutes" type="number" min="1" max="180" value={minutes} disabled={pending || status?.state === "running"} onChange={(e) => setMinutes(e.target.value)} />
-          <span>分钟</span>
+      {running ? (
+        <div className="pomodoro-capsule-actions">
+          <button type="button" className="ghost" disabled={pending} onClick={() => void command("cancel")}>取消计时</button>
         </div>
-        <div className="focus-actions">
-          {status?.state === "running"
-            ? <button type="button" className="ghost" disabled={pending} onClick={() => void command("cancel")}>取消计时</button>
-            : <button type="submit" disabled={pending || !status || !validPomodoroMinutes(minutes)}>开始专注</button>}
-        </div>
-      </form>
-      <details className="focus-help"><summary>退出应用后会怎样？</summary><p>开启常驻模式后，退出桌面仍可计时。未开启时，完整退出应用会结束计时。常驻服务退出或异常停止后，计时不会恢复。</p></details>
-    </>}
-    {error ? <p role="alert" className="error">{error}</p> : null}
-  </section>;
+      ) : (
+        <form className="pomodoro-capsule-form" onSubmit={(e) => {
+          e.preventDefault();
+          if (validPomodoroMinutes(minutes)) void command("start");
+        }}>
+          <label htmlFor="focus-minutes">专注时长</label>
+          <div className="pomodoro-capsule-duration">
+            <input
+              id="focus-minutes"
+              type="number"
+              min="1"
+              max="180"
+              value={minutes}
+              disabled={pending}
+              onChange={(e) => setMinutes(e.target.value)}
+            />
+            <span>分钟</span>
+          </div>
+          <div className="pomodoro-capsule-actions">
+            <button type="submit" className="btn-primary" disabled={pending || !status || !validPomodoroMinutes(minutes)}>开始专注</button>
+          </div>
+        </form>
+      )}
+      {error ? <p role="alert" className="error pomodoro-capsule-error">{error}</p> : null}
+    </div> : null}
+  </div>;
 }
 
 type DreamOverview = Extract<Awaited<ReturnType<RendererApi["getDreamingOverview"]>>, { ok: true }>["value"];

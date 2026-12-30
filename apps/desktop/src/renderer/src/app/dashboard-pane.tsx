@@ -14,20 +14,16 @@ import { TasksHome, ThreadsPanel, type TaskComposerHandoff } from "../personal/t
 import { backLabel, dashboardTabForDetail, type DetailTab, type PersonalPage } from "../navigation.js";
 import { PageHeader, TodayPanel, type TodayBriefFeeds } from "../personal/today.js";
 import { RecordsPanel, type RecordDetailState, type RecordsState } from "../records.js";
-import { AutomationPanel, PomodoroPanel, RssPanel, SkillsPanel } from "../skills-panel.js";
-import { RemindersPanel, TaskInbox, WorkTasksPanel, type useWorkTasks } from "../work-tasks.js";
+import { AutomationPanel, PomodoroCapsule, RssPanel, SkillsPanel } from "../skills-panel.js";
+import { TaskInbox, WorkTasksPanel, type useWorkTasks } from "../work-tasks.js";
 
 export type { DetailTab };
 
 export const PAGE_DESCRIPTIONS: Record<DetailTab, string> = {
   threads: "继续之前的对话，或开始一段新对话。",
   tasks: "把需要执行和验收的事放在这里；普通聊天不用创建任务。",
-  reminders: "查看已经设好的提醒，以及刚刚触发的结果。",
-  arrangements: "按时间执行的安排和订阅来源；排期不等于已经执行。",
-  home: "查看保存的进度、订阅和当前配置。提醒列表在「提醒」。",
   records: "核对每次执行的工具结果，区分完成、失败和未知效果。",
   memory: "已经记住的偏好、项目和工作。",
-  pomodoro: "专注计时，直接操作，不必发消息。",
   settings: "外观、偏好和应用信息",
 };
 
@@ -60,6 +56,7 @@ export interface DashboardPaneProps {
   readonly taskFocused: boolean;
   readonly setTaskFocused: (v: boolean) => void;
   readonly createTaskRequest: number;
+  readonly scheduledRequest: number;
   readonly taskResultFocus: { taskId: string; workspaceRoot: string; sequence: number } | null;
   readonly threadDrafts: Map<string, string>;
   readonly pageTitle: string;
@@ -78,6 +75,7 @@ export interface DashboardPaneProps {
   readonly openSettings: (route: SettingsRoute, fresh?: boolean) => void;
   readonly goBack: () => void;
   readonly openTask: () => void;
+  readonly openScheduledTasks: () => void;
   readonly composeTask: () => void;
   readonly applyTaskHandoff: (handoff: TaskComposerHandoff) => void;
   readonly continueBrief: (target: BriefContinueTarget) => void;
@@ -110,6 +108,7 @@ export function DashboardPane(p: DashboardPaneProps) {
         }}>{tab}</button>)}
       </nav>
       <div className="personal-dashboard-actions">
+        {info?.pomodoroControls === true && info.commands.includes("pomodoro") ? <PomodoroCapsule enabled busy={busy} output={p.output} /> : null}
         <button type="button" className="personal-circle" aria-label="搜索" title="搜索" aria-expanded={p.searchOpen} onClick={() => p.setSearchOpen(true)}><Search size={18} /></button>
         <button type="button" className="personal-circle" aria-label="设置" title="设置" aria-current={detailsOpen && dashboardTabForDetail(detailTab) === "设置" ? "page" : undefined} onClick={() => p.openSettings("home", true)}><Settings2 size={18} /></button>
       </div>
@@ -119,7 +118,7 @@ export function DashboardPane(p: DashboardPaneProps) {
         info={info} tasks={workTasks.tasks} tasksLoading={workTasks.loading} tasksError={workTasks.error}
         feeds={p.briefFeeds} continueDisabled={sending || switchingThread || info === null}
         onContinue={p.continueBrief} onBackgroundSettings={() => p.openSettings("notifications")}
-        onPomodoro={() => p.openDetails("pomodoro")} onAutomation={() => p.openDetails("reminders")}
+        onAutomation={p.openScheduledTasks}
         onOpenTask={(taskId) => {
           workTasks.select(taskId);
           p.openTask();
@@ -136,10 +135,17 @@ export function DashboardPane(p: DashboardPaneProps) {
           <TasksHome
             tasksEnabled={info?.workTasks === true} tasks={workTasks.tasks} selected={workTasks.task} loading={workTasks.loading} error={workTasks.error}
             busy={busy || sending || switchingThread || workTasks.acting} acting={workTasks.acting} focused={p.taskFocused} workspaceReady={!!info?.workspaceRoot}
-            refreshToken={p.automationRefresh} identity={`${info?.configPath ?? ""}:${info?.workspaceRoot ?? ""}`} formRequest={p.createTaskRequest}
+            refreshToken={p.automationRefresh} identity={`${info?.configPath ?? ""}:${info?.workspaceRoot ?? ""}`} formRequest={p.createTaskRequest} scheduledRequest={p.scheduledRequest}
             onSelect={workTasks.select} onCreate={(handoff) => {
               if (handoff.purpose === "arrangement" || handoff.mode === "chat") void p.newConversation(handoff.text);
-            }} onContinue={p.applyTaskHandoff} onOpenArrangements={() => p.openDetails("arrangements")}
+            }} onContinue={p.applyTaskHandoff}
+            scheduledExtras={info ? <>
+              <TaskInbox key={`${info.configPath}:${info.workspaceRoot}`} enabled={!!info.workspaceRoot} canAcknowledge={info.modules?.some((m) => m.id === "task" && m.enabled) === true} busy={busy} onResultsRead={() => runtime.refreshAutomation()} onResultOpened={(task) => {
+                if (info.workspaceRoot) createTaskNoticeDismissals(window.localStorage, info.workspaceRoot).dismiss(task);
+              }} focus={p.taskResultFocus?.workspaceRoot === info.workspaceRoot ? p.taskResultFocus : null} />
+              <AutomationPanel busy={busy} identity={`${info.workspaceRoot}:${info.threadId}`} refreshSequence={p.automationRefresh} onRun={(runId) => openRun(runId)} />
+              <RssPanel key={info.workspaceRoot ?? "no-workspace"} showInbox={false} enabled={!!info.workspaceRoot && info.modules?.some((m) => m.id === "task" && m.enabled) === true} busy={busy} />
+            </> : null}
             advancedForm={<WorkTasksPanel view={workTasks} createRequest={p.createTaskRequest} initialGoal={p.taskDraft} focused={false} onCompose={p.composeTask} onCreated={() => {
               p.setDetailsOpen(false);
               p.setMobileDashboard(false);
@@ -147,19 +153,6 @@ export function DashboardPane(p: DashboardPaneProps) {
             }} onRun={(runId) => openRun(runId, "执行回执读取失败")} />}
             advancedDetail={<WorkTasksPanel view={workTasks} focused={true} onCompose={p.composeTask} onRun={(runId) => openRun(runId, "执行回执读取失败")} />}
           />
-        </div>
-        <div hidden={detailTab !== "arrangements"}>
-          {detailTab === "arrangements" && info ? <>
-            <AutomationPanel busy={busy} identity={`${info.workspaceRoot}:${info.threadId}`} refreshSequence={p.automationRefresh} onRun={(runId) => openRun(runId)} />
-            <RssPanel key={info.workspaceRoot ?? "no-workspace"} showInbox={false} enabled={!!info.workspaceRoot && info.modules?.some((m) => m.id === "task" && m.enabled) === true} busy={busy} />
-          </> : null}
-        </div>
-        <div hidden={detailTab !== "reminders"}>
-          <RemindersPanel enabled={!!info?.workspaceRoot} busy={busy} identity={`${info?.configPath ?? ""}:${info?.workspaceRoot ?? ""}`} refreshSequence={p.automationRefresh} />
-          {info ? <RowGroup><NavigationRow title="定时安排与订阅" description="按时间执行的安排、订阅来源和后台登记状态。" onOpen={() => p.openDetails("arrangements")} /></RowGroup> : null}
-          <TaskInbox key={`${info?.configPath}:${info?.workspaceRoot}`} enabled={!!info?.workspaceRoot} canAcknowledge={info?.modules?.some((m) => m.id === "task" && m.enabled) === true} busy={busy} onResultsRead={() => runtime.refreshAutomation()} onResultOpened={(task) => {
-            if (info?.workspaceRoot) createTaskNoticeDismissals(window.localStorage, info.workspaceRoot).dismiss(task);
-          }} focus={p.taskResultFocus?.workspaceRoot === info?.workspaceRoot ? p.taskResultFocus : null} />
         </div>
         <div hidden={detailTab !== "settings"}>
           <SettingsFrame route={settingsRoute} back={{ label: backLabel(p.pageStack), onBack: p.goBack }}>
@@ -207,7 +200,6 @@ export function DashboardPane(p: DashboardPaneProps) {
         <div hidden={detailTab !== "memory"}>
           {info ? <MemoryPanel key={`${info.workspaceRoot}:${info.threadId}`} memory={info.memory} temporaryThread={info.temporaryThread} libraryAvailable={info.memoryLibrary === true} onManage={() => p.openSettings("memory")} threadId={info.threadId} controllerIdle={!busy} refreshToken={p.memoryRefresh} /> : null}
         </div>
-        <div hidden={detailTab !== "pomodoro"}>{info ? (info.pomodoroControls === true ? <PomodoroPanel enabled={info.commands.includes("pomodoro")} busy={busy} output={p.output} /> : <p role="status">需要更新 Serika 后才能使用番茄钟。</p>) : null}</div>
       </div>
     </section>
   </section>;

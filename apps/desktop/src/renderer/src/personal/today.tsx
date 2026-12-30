@@ -783,7 +783,7 @@ export function useTodayBriefFeeds(enabled: boolean, refreshToken: number, works
 export interface TodayPanelProps {
   info: AppInfo | null; tasks: readonly WorkTask[]; tasksLoading: boolean; tasksError: string | null;
   feeds?: TodayBriefFeeds; now?: Date; continueDisabled?: boolean;
-  onContinue: (target: BriefAction["target"]) => void; onPomodoro: () => void; onAutomation: () => void;
+  onContinue: (target: BriefAction["target"]) => void; onAutomation: () => void;
   onBackgroundSettings?: (() => void) | undefined;
   onOpenTask?: ((taskId: string) => void) | undefined;
 }
@@ -838,7 +838,6 @@ export function TodayPanel(props: TodayPanelProps) {
     })}
     <div className="today-quiet-links">
       <button type="button" className="personal-entry-card" onClick={props.onAutomation}><EntryCardContent title="查看我的提醒" description="查看提醒安排和已经收到的结果。" /></button>
-      <button type="button" className="personal-entry-card" onClick={props.onPomodoro}><EntryCardContent title="打开番茄钟" description="开始专注计时，或查看当前进度。" /></button>
     </div>
   </div>;
 }

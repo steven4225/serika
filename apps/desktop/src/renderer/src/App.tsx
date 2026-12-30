@@ -110,12 +110,13 @@ function AssistantPage({
   const [showOutput, setShowOutput] = useState(false);
   const [creatingTask, setCreatingTask] = useState(false);
   const [createTaskRequest, setCreateTaskRequest] = useState(0);
+  const [scheduledRequest, setScheduledRequest] = useState(0);
   const [taskDraft, setTaskDraft] = useState("");
   const [taskFocused, setTaskFocused] = useState(false);
   const [switchingThread, setSwitchingThread] = useState(false);
   const threadSwitchInFlight = useRef(false);
   const [detailsOpen, setDetailsOpen] = useState(!!initialSettings);
-  const [detailTab, setDetailTab] = useState<DetailTab>(initialSettings ? "settings" : "home");
+  const [detailTab, setDetailTab] = useState<DetailTab>(initialSettings ? "settings" : "tasks");
   const [settingsRoute, setSettingsRoute] = useState<SettingsRoute>(settingsRouteForInitial(initialSettings));
   const [pageStack, setPageStack] = useState<PersonalPage[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -185,7 +186,8 @@ function AssistantPage({
       },
       openTaskResult: (route) => {
         setTaskResultFocus((previous) => ({ ...route, sequence: (previous?.sequence ?? 0) + 1 }));
-        setDetailTab("reminders"); setPageStack([]); setDetailsOpen(true); setMobileDashboard(true);
+        setTaskFocused(false); setScheduledRequest((v) => v + 1);
+        setDetailTab("tasks"); setPageStack([]); setDetailsOpen(true); setMobileDashboard(true);
       },
       settleSentAttachments,
     });
@@ -464,6 +466,7 @@ function AssistantPage({
     setTaskFocused(true);
     openDetails("tasks");
   };
+  const openScheduledTasks = () => { setTaskFocused(false); setScheduledRequest((v) => v + 1); openDetails("tasks"); };
   const composeTask = () => {
     if (!workTasks.task || !taskActions(workTasks.task).run || workTasks.locked) return;
     setTaskComposerId(workTasks.task.id);
@@ -591,7 +594,7 @@ function AssistantPage({
         const workspaceRoot = info.workspaceRoot;
         if (!workspaceRoot) return;
         setTaskResultFocus((previous) => ({ taskId, workspaceRoot, sequence: (previous?.sequence ?? 0) + 1 }));
-        openDetails("reminders");
+        openScheduledTasks();
       }} /> : null}
       {info && attention === "none" ? <MemoryConsolidationNotice key={`${info.workspaceRoot}:${info.threadId}`} enabled={info.memory.enabled} busy={busy} quiet={true} running={state.kind === "running" && state.phase === "consolidation"} refreshToken={memoryRefresh} onOpen={() => openDetails("memory")} /> : null}
       <div className="attention-region" hidden={attention === "none"}>
@@ -743,10 +746,10 @@ function AssistantPage({
       initialSettings, initialSettingsError, searchOpen, appearance, onAppearance,
       output, showOutput, setShowOutput, memoryRefresh, contextRefresh, automationRefresh,
       records, recordDetail, traceFocusTool, briefFeeds, workTasks,
-      taskDraft, taskFocused, setTaskFocused, createTaskRequest, taskResultFocus,
+      taskDraft, taskFocused, setTaskFocused, createTaskRequest, scheduledRequest, taskResultFocus,
       threadDrafts, pageTitle, pageDescription, inspectorKey, inspectorScroll, inspectorPositions,
       runtime, setDetailsOpen, setMobileDashboard, setSearchOpen, setError,
-      setInput, inputRef, openDetails, openSettings, goBack, openTask,
+      setInput, inputRef, openDetails, openSettings, goBack, openTask, openScheduledTasks,
       composeTask, applyTaskHandoff, continueBrief, selectConversation, newConversation,
     }} />
     {searchOpen ? <SearchOverlay drafts={threadDrafts} busy={busy || switchingThread} currentThreadId={info?.threadId} onClose={() => setSearchOpen(false)} onOpenThread={(id) => {
