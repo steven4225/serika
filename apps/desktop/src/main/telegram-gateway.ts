@@ -100,7 +100,16 @@ type Host = Pick<
   | "channelScheduledTasks"
   | "current"
   | "setAuthorizedDirectories"
->;
+> & Partial<Pick<
+  DesktopRuntime,
+  | "channelCanStartRun"
+  | "isWorkspaceIdle"
+  | "channelConfirm"
+  | "channelCancel"
+  | "channelSteer"
+  | "channelSelectHerdrTarget"
+  | "clearUnknownLockForRun"
+>>;
 
 const TELEGRAM_COMMANDS = [
   { command: "new", description: "新建对话（可接内容直接发送）" },
@@ -156,7 +165,8 @@ export class TelegramGateway {
     this.#directoryAuthorization = new TelegramDirectoryAuthorization({
       current: () => {
         const current = this.host.channelSnapshot();
-        return { data: this.store.snapshot(), info: current.info, idle: current.snapshot.state.kind === "idle" };
+        const idle = this.host.isWorkspaceIdle ? this.host.isWorkspaceIdle() : current.snapshot.state.kind === "idle";
+        return { data: this.store.snapshot(), info: current.info, idle };
       },
       now: this.now,
       save: (input) => this.host.setAuthorizedDirectories(input),
@@ -170,21 +180,29 @@ export class TelegramGateway {
         return running && owner && selection ? { runId: running.source.runId!, owner, selection } : undefined;
       },
       now: this.now,
-      choose: (input) => this.host.current.selectHerdrTarget(input),
+      choose: (input) => {
+        const running = this.#ownedRunning();
+        return running && this.host.channelSelectHerdrTarget
+          ? this.host.channelSelectHerdrTarget(running.threadId, input)
+          : this.host.current.selectHerdrTarget(input);
+      },
       send: (key, chatId, text, keyboard) => this.#reply(key, chatId, text, keyboard),
     });
-    this.#remove = host.channelSubscribe((message) => {
-      if (message.type === "approval-cleared" && this.#approval?.approvalId === message.approvalId) {
+    this.#remove = host.channelSubscribe((message, msgThreadId) => {
+      if (message.type === "approval-cleared" && this.#approval?.approvalId === message.approvalId &&
+        (msgThreadId === undefined || msgThreadId === this.#approval.threadId)) {
         this.#approval = undefined;
         this.#queue(() => this.#discardStaleApprovals());
       }
-      if (message.type === "herdr-selection-cleared") {
+      if (message.type === "herdr-selection-cleared" &&
+        (msgThreadId === undefined || msgThreadId === this.#ownedRunning()?.threadId)) {
         this.#herdrSelection.clear(message.selectionId);
         this.#queue(() => this.#discardStaleApprovals());
       }
       const snap = this.store.snapshot();
       const source = this.#activeKey && snap.enabled ? snap.inputs.find((item) => item.key === this.#activeKey) : undefined;
-      if (!source?.runId) return;
+      const sourceThreadId = source && snap.owner ? this.#sourceThreadId(source, snap.owner) : undefined;
+      if (!source?.runId || (msgThreadId !== undefined && msgThreadId !== sourceThreadId)) return;
       if (message.type === "shell-progress" && message.phase === "primary" && message.runId === source.runId && snap.owner) {
         this.#sendTyping(snap.owner.chatId);
       }
@@ -257,8 +275,28 @@ export class TelegramGateway {
     });
   }
 
-  #activeThreadId() { return this.host.channelSnapshot().info.threadId; }
+  #activeThreadId() { return this.store.snapshot().owner?.threadId ?? this.host.channelSnapshot().info.threadId; }
+  #isThreadIdle(threadId = this.#activeThreadId()) {
+    return !this.#activeKey && this.host.channelSnapshot(threadId).snapshot.state.kind === "idle";
+  }
   #sourceThreadId(source: TelegramInbound, owner: NonNullable<TelegramStatus["owner"]>) { return source.threadId ?? owner.threadId; }
+
+  async applyNaturalThreadSwitch(sourceThreadId: string, targetThreadId: string): Promise<void> {
+    const threads = await this.refreshThreadTitles();
+    const target = threads?.find((item) => item.threadId === targetThreadId);
+    if (!target || target.error) throw new Error("目标对话在当前工作区不可用或记录损坏，未切换对话。");
+    await this.host.channelSelectThread(targetThreadId);
+    await this.store.update((data) => {
+      if (data.owner && data.owner.threadId === sourceThreadId) data.owner.threadId = targetThreadId;
+      for (const binding of data.bindings ?? []) {
+        if (binding.threadId === sourceThreadId && binding.chatId === data.owner?.chatId && binding.botId === data.botId) {
+          binding.threadId = targetThreadId;
+        }
+      }
+    });
+    this.#clearThreadScopedPermits();
+    await this.#discardStaleApprovals();
+  }
   #clearThreadScopedPermits() {
     this.#approval = undefined;
     this.#taskProposal = undefined;
@@ -628,7 +666,8 @@ export class TelegramGateway {
     const source = data.inputs.find((x) => x.key === input.key);
     const current = this.host.channelSnapshot();
     const sourceThreadId = source && owner ? this.#sourceThreadId(source, owner) : undefined;
-    if (!source || source.state !== "unknown" || !owner || !sourceThreadId || current.info.threadId !== sourceThreadId || current.snapshot.state.kind !== "idle") {
+    if (!source || source.state !== "unknown" || !owner || !sourceThreadId || current.info.threadId !== sourceThreadId ||
+      this.host.channelSnapshot(sourceThreadId).snapshot.state.kind !== "idle") {
       throw new Error("请先在桌面打开 Telegram 对话（本记录所属对话）并完成回执核对，空闲时再报告观察");
     }
     if (source.taskId) {
@@ -643,6 +682,9 @@ export class TelegramGateway {
       saved.state = "reviewed";
       saved.reviewReport = input.note.trim();
     });
+    if (source.runId && !this.store.snapshot().inputs.some((x) => x.state === "unknown" && x.runId === source.runId)) {
+      await this.host.clearUnknownLockForRun?.(source.runId);
+    }
     await this.#discardStaleApprovals();
     return this.status();
   }
@@ -703,7 +745,7 @@ export class TelegramGateway {
     if (this.#settings) throw new Error("Telegram 设置正在应用");
     this.#settings = true;
     try {
-      const activeThreadId = this.#activeThreadId();
+      const activeThreadId = this.host.channelSnapshot().info.threadId;
       await this.store.update((data) => {
         if (data.owner) throw new Error("已有账号绑定");
         data.owner = { ...pairing.proposed!, threadId: activeThreadId };
@@ -891,11 +933,12 @@ export class TelegramGateway {
   #ownedRunning() {
     const data = this.store.snapshot();
     const source = data.inputs.find((x) => x.key === this.#activeKey);
-    const current = this.host.channelSnapshot();
     const expectedThread = data.owner && source ? this.#sourceThreadId(source, data.owner) : undefined;
-    return source?.state === "bound" && source.runId && expectedThread && current.info.threadId === expectedThread &&
+    if (!source || source.state !== "bound" || !source.runId || !expectedThread) return undefined;
+    const current = this.host.channelSnapshot(expectedThread);
+    return current.info.threadId === expectedThread &&
       current.snapshot.state.kind === "running" && current.snapshot.state.phase === "primary" && current.snapshot.state.runId === source.runId
-      ? { source, current }
+      ? { source, current, threadId: expectedThread }
       : undefined;
   }
 
@@ -910,7 +953,7 @@ export class TelegramGateway {
       activeThreadId: this.#activeThreadId(),
       now: this.now(),
       requireIdle,
-      isIdle: !this.#activeKey && this.host.channelSnapshot().snapshot.state.kind === "idle",
+      isIdle: this.#isThreadIdle(),
     });
   }
 
@@ -918,7 +961,7 @@ export class TelegramGateway {
     const selection = this.#threadSelection;
     const owner = this.store.snapshot().owner;
     return selection && owner && selection.expires > this.now() && owner.chatId === selection.chatId &&
-      owner.userId === selection.userId && !this.#activeKey && this.host.channelSnapshot().snapshot.state.kind === "idle"
+      owner.userId === selection.userId && this.#isThreadIdle()
       ? selection
       : undefined;
   }
@@ -1045,18 +1088,24 @@ export class TelegramGateway {
         const pending = this.#liveApproval();
         const valid = !!pending && pending.code === approval[2]!.toUpperCase() && this.#validCallbackCard(input, `approval:${pending.approvalId}:${pending.code}`);
         if (valid) this.#approval = undefined;
-        const accepted = valid && this.host.current.confirm({ approvalId: pending!.approvalId, decision: approval[1] === "允许" ? "allow" : "deny" }).accepted;
+        const accepted = valid && (this.host.channelConfirm
+          ? this.host.channelConfirm(pending!.threadId, { approvalId: pending!.approvalId, decision: approval[1] === "允许" ? "allow" : "deny" })
+          : this.host.current.confirm({ approvalId: pending!.approvalId, decision: approval[1] === "允许" ? "allow" : "deny" })
+        ).accepted;
         return reject(accepted ? "已处理这一次确认。批准范围以卡片说明为准，执行结果请看回执。" : "确认已过期、已处理或不属于当前执行；没有批准任何操作。发送 /confirm 获取当前确认的新短码。");
       }
       if (/^(允许|拒绝)(?:[\s:：A-Za-z0-9]|$)/.test(text)) return reject("请点当前确认下的按钮，或完整发送“允许 短码 / 拒绝 短码”；发送 /confirm 可刷新确认。");
       if (["停", "停下", "停止", "stop"].includes(text.replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu, "").toLowerCase())) {
         const running = this.#ownedRunning();
         this.#pausing = true;
-        await Promise.all([this.setAutonomyPaused(true), running ? this.host.current.cancel() : Promise.resolve()]);
+        await Promise.all([
+          this.setAutonomyPaused(true),
+          running ? (this.host.channelCancel ? this.host.channelCancel(running.threadId) : this.host.current.cancel()) : Promise.resolve(),
+        ]);
         return reject("已暂停这个私聊的免确认，并请求停止当前执行。已经发生的操作不会撤销；实际结果见回执。发送“恢复自主执行”可恢复原有授权。");
       }
       if (text === "恢复自主执行" || text === "/autonomy_resume") {
-        if (this.host.channelSnapshot().snapshot.state.kind !== "idle") return reject("请等待当前执行结束后再恢复自主执行。");
+        if (!this.#isThreadIdle()) return reject("请等待当前执行结束后再恢复自主执行。");
         await this.setAutonomyPaused(false);
         return reject((this.host.channelTelegramAutonomyEnabled()
           ? "已恢复这个私聊的原有自主授权：文件和 Seatbelt 内命令免逐条确认，其他操作仍需确认。"
@@ -1110,15 +1159,22 @@ export class TelegramGateway {
           if (extra && extra.length > 1800) return reject("核对备注过长（最多 1800 字），未更改待核对记录。");
           const report = extra ? `手机端确认（已知晓结果未知，不自动重做旧操作）：${extra}` : "手机端确认：已知晓结果未知，不自动重做旧操作，继续新对话";
           this.#unknownReview = undefined;
+          const reviewedRunIds = new Set<string>();
           await this.store.update((data) => {
             for (const key of permit.keys) {
               const target = data.inputs.find((x) => x.key === key);
               if (!target || target.state !== "unknown") throw new Error("待核对记录已变化");
               target.state = "reviewed";
               target.reviewReport = report;
+              if (target.runId) reviewedRunIds.add(target.runId);
             }
             data.inputs.find((x) => x.key === input.key)!.state = "finished";
           });
+          for (const runId of reviewedRunIds) {
+            if (!this.store.snapshot().inputs.some((x) => x.state === "unknown" && x.runId === runId)) {
+              await this.host.clearUnknownLockForRun?.(runId);
+            }
+          }
           await this.#discardStaleApprovals();
           await this.#reply(`input:${input.key}`, owner.chatId, `已记录人工核对备注（共 ${permit.keys.length} 条未知记录标记为已核对；底层未知回执保留原样，不会自动重做旧操作）。现在可以继续发送新消息。`);
           return;
@@ -1126,7 +1182,9 @@ export class TelegramGateway {
         if (/^(?:任务[:：]|\/task\s)/.test(text)) {
           const taskGoal = text.replace(/^(?:任务[:：]|\/task\s)/, "").trim();
           if (!taskGoal || taskGoal.length > 8000) return reject("请用 1–8000 字说明任务目标。");
-          if (this.#activeKey || this.host.channelSnapshot().snapshot.state.kind !== "idle") return reject("助手正在处理，请结束后再交办；没有排队或启动任务。");
+          if (!this.#isThreadIdle() || this.host.channelCanStartRun?.(this.#activeThreadId()) === false) {
+            return reject("助手正在处理，请结束后再交办；没有排队或启动任务。");
+          }
           const unknownInputs = this.store.snapshot().inputs.filter((x) => x.state === "unknown");
           if (unknownInputs.length > 0) return this.#promptUnknownReview(input, owner.chatId, unknownInputs);
           const proposal = this.#newOwnerPermit(owner, { goal: taskGoal });
@@ -1179,10 +1237,10 @@ export class TelegramGateway {
         }
       }
     }
-    if (!input.forwarded && !media && !task && this.#livePendingTaskReturn() && !this.#activeKey && this.host.channelSnapshot().snapshot.state.kind === "idle") {
+    if (!input.forwarded && !media && !task && this.#livePendingTaskReturn() && this.#isThreadIdle()) {
       return this.#handleWorkTaskInstruction({ input, owner, text, explicit: false, reject });
     }
-    if (this.#activeKey || this.host.channelSnapshot().snapshot.state.kind !== "idle") {
+    if (!this.#isThreadIdle() || this.host.channelCanStartRun?.(this.#activeThreadId()) === false) {
       if (media) return reject("助手正在处理其他消息；附件未下载、未排队，也未启动新一轮。");
       const running = !input.forwarded && !task ? this.#ownedRunning() : undefined;
       return running ? this.#acceptCorrection({ input, source: running.source, text }) : reject("助手正在启动、收尾或处理其他消息；本条补充未接收、未排队，也未启动新一轮。");
@@ -1301,7 +1359,7 @@ export class TelegramGateway {
       return { handled: true };
     }
     if (text === "/threads" || text === "切换对话") {
-      if (this.#activeKey || this.host.channelSnapshot().snapshot.state.kind !== "idle") {
+      if (!this.#isThreadIdle()) {
         await reject("助手正在处理，请结束后再切换对话。");
         return { handled: true };
       }
@@ -1357,7 +1415,7 @@ export class TelegramGateway {
         await reject("序号超出当前列表范围，未切换对话。");
         return { handled: true };
       }
-      if (this.#activeKey || this.host.channelSnapshot().snapshot.state.kind !== "idle") {
+      if (!this.#isThreadIdle()) {
         await reject("助手正在处理，请结束后再切换对话。");
         return { handled: true };
       }
@@ -1394,7 +1452,7 @@ export class TelegramGateway {
     }
     const newMatch = /^(?:\/new(?:\s+([\s\S]+))?|新对话)$/.exec(text);
     if (newMatch) {
-      if (this.#activeKey || this.host.channelSnapshot().snapshot.state.kind !== "idle") {
+      if (!this.#isThreadIdle()) {
         await reject("助手正在处理，请结束后再新建对话。");
         return { handled: true };
       }
@@ -1405,7 +1463,7 @@ export class TelegramGateway {
       }
       let nextId: string;
       try {
-        nextId = await this.host.channelCreateAndSelectThread();
+        nextId = await this.host.channelCreateAndSelectThread(this.#activeThreadId());
       } catch {
         await reject("当前无法新建或切换对话，请稍后再试。");
         return { handled: true };
@@ -1442,7 +1500,9 @@ export class TelegramGateway {
     let state: TelegramInbound["state"] = "unknown";
     let notice: string | undefined;
     try {
-      const result = await this.host.current.steer({ id: steerId, expectedRunId: source.runId!, text });
+      const result = this.host.channelSteer
+        ? await this.host.channelSteer(sourceThreadId, { id: steerId, expectedRunId: source.runId!, text })
+        : await this.host.current.steer({ id: steerId, expectedRunId: source.runId!, text });
       if (result.ok) {
         state = "finished";
         if (result.steer.status === "not_applied") notice = "本轮未应用这条补充；请查看桌面执行记录。";
@@ -1575,10 +1635,13 @@ export class TelegramGateway {
     if (!permit || !this.#validWorkTaskCallback(input, permit)) {
       return reject("任务操作已过期、已处理或来源卡片不匹配；未修改任务。");
     }
-    if (this.#activeKey || this.host.channelSnapshot().snapshot.state.kind !== "idle") {
+    if (!this.#isThreadIdle()) {
       return reject("助手正在处理，请结束后再操作任务；未修改任务。");
     }
     if (action === "继续任务") {
+      if (this.host.channelCanStartRun?.(permit.threadId) === false) {
+        return reject("助手正在处理，请结束后再操作任务；未修改任务。");
+      }
       const unknownInputs = this.store.snapshot().inputs.filter((x) => x.state === "unknown");
       if (unknownInputs.length > 0) return this.#promptUnknownReview(input, owner.chatId, unknownInputs);
       this.#dropWorkTaskPermitsForTask(permit.taskId);
@@ -1653,7 +1716,7 @@ export class TelegramGateway {
     reject: (reason: string) => Promise<void>;
   }) {
     if (!text || text.length > 8000) return reject("请用 1–8000 字说明续做要求。");
-    if (this.#activeKey || this.host.channelSnapshot().snapshot.state.kind !== "idle") {
+    if (!this.#isThreadIdle() || this.host.channelCanStartRun?.(this.#activeThreadId()) === false) {
       return reject("助手正在处理，请结束后再续做任务；未排队或修改任务。");
     }
     const unknownInputs = this.store.snapshot().inputs.filter((x) => x.state === "unknown");

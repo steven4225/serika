@@ -10,8 +10,9 @@ import type { RunRecord } from "@serika/core";
 import type { LanguageModel } from "ai";
 import {
   MAX_CONVERSATION_DRAFT_BYTES, telegramUnavailable,
-  type AppInfo, type ComputerConnectionInput, type DirectorySettingsInput,
-  type HerdrTargetInput, type ModelPresetSelectionInput, type TelegramAutonomySettingInput,
+  type AppInfo, type ComputerConnectionInput, type ConfirmInput, type DirectorySettingsInput,
+  type HerdrTargetInput, type MainToRenderer, type ModelPresetSelectionInput,
+  type TelegramAutonomySettingInput, type UiSnapshot,
 } from "../shared/ui-contract.js";
 import { exportBackup } from "./backup.js";
 import { readLoadedBuild } from "./build-identity.js";
@@ -42,6 +43,11 @@ import {
 import { RuntimeBridge, TeeOutput, type Send } from "./runtime-bridge.js";
 import { DesktopThreadNavigation } from "./desktop-thread-navigation.js";
 import type { TelegramGateway } from "./telegram-gateway.js";
+import { WorkspaceExecutionCoordinator } from "./workspace-side-effect-mutex.js";
+
+export const MAX_POOLED_BRIDGES = 4;
+
+export type ChannelSend = (message: MainToRenderer, threadId?: string) => void;
 
 interface Options {
   applicationHome: string; cwd: string; env: NodeJS.ProcessEnv; modelAlias: string; modelId?: string;
@@ -49,10 +55,40 @@ interface Options {
   taskAutomation?: TaskAutomationHost; pomodoroService?: PomodoroService;
 }
 
+interface BridgeSlot {
+  identity: DesktopIdentityResolution;
+  bridge: RuntimeBridge;
+  threadNavigation: DesktopThreadNavigation;
+  sourceBarrier: ((record: RunRecord) => Promise<void>) | undefined;
+  inUseCount: number;
+  lastUsedAt: number;
+  evicting: boolean;
+}
+
+function emptyIdleSnapshot(canSubmit: boolean): UiSnapshot {
+  return {
+    state: { kind: "idle" },
+    canSubmit,
+    canSteer: false,
+    steers: [],
+    pendingApproval: null,
+    pendingHerdrSelection: null,
+    recentOutput: "",
+    outputTruncated: false,
+    toolActivity: [],
+    lastPrimaryResult: null,
+    resultTextTruncated: false,
+    shellProgress: [],
+  };
+}
+
 export class DesktopRuntime {
   #options: Options;
-  #identity!: DesktopIdentityResolution;
-  #bridge!: RuntimeBridge;
+  #desktopIdentity!: DesktopIdentityResolution;
+  #slots = new Map<string, BridgeSlot>();
+  #creatingSlots = new Map<string, Promise<BridgeSlot>>();
+  #coordinator = new WorkspaceExecutionCoordinator();
+  #useSeq = 0;
   #changing = false;
   #transition: Promise<void> | undefined;
   #shutdown: Promise<void> | undefined;
@@ -62,45 +98,11 @@ export class DesktopRuntime {
   #pomodoroService: PomodoroService;
   #telegram: TelegramGateway | undefined;
   #telegramFailure: string | undefined;
-  #sourceBarrier: ((record: RunRecord) => Promise<void>) | undefined;
-  #threadNavigation: DesktopThreadNavigation;
-  #channelListeners = new Set<Send>();
-  #send: Send = (message) => {
-    if (this.#threadNavigation.interceptBridgeMessage(message)) return;
-    this.#broadcast(message);
-  };
-  #broadcast: Send = (message) => {
-    for (const listener of this.#channelListeners) listener(message);
-    this.#options.send(message);
-  };
+  #channelListeners = new Set<ChannelSend>();
 
   private constructor(options: Options) {
     this.#options = options;
     this.#pomodoroService = options.pomodoroService ?? createPomodoroService();
-    this.#threadNavigation = new DesktopThreadNavigation({
-      currentIdentity: () => ({ threadId: this.#identity.threadId, transcriptDirectory: this.#identity.transcriptDirectory }),
-      listThreads: (query) => this.listThreads(query),
-      createThreadTarget: () => createDesktopThread(this.#scope()),
-      isIdle: () => this.#available && !this.#changing && this.#bridge.snapshot().state.kind === "idle",
-      preemptBackground: async () => {
-        const s = this.#available ? this.#bridge.snapshot().state : undefined;
-        if (s?.kind !== "running" || !s.background) return;
-        await this.#bridge.cancel();
-        const deadline = Date.now() + 5_000;
-        while (this.#available && this.#bridge.snapshot().state.kind !== "idle" && Date.now() < deadline) {
-          await new Promise((done) => setTimeout(done, 5));
-        }
-      },
-      beginSwitchState: () => {
-        this.#broadcast({ type: "state", state: { kind: "command", name: "thread-switch" } });
-      },
-      applySwitch: (threadId) => this.selectThread(threadId),
-      settleWithoutSwitch: (error, runId) => {
-        this.#broadcast({ type: "error", message: error });
-        this.#telegram?.notifyThreadSwitchFailed(runId);
-        if (this.#available) this.#broadcast({ type: "state", state: this.#bridge.snapshot().state });
-      },
-    });
   }
 
   static async create(options: Options): Promise<DesktopRuntime> {
@@ -111,9 +113,11 @@ export class DesktopRuntime {
     try {
       const config = await resolveDesktopConfig(options);
       const modules = await resolveTuiModuleConfig({ dataDirectory: dataDir, configPath: config.configPath }, { cwd: options.cwd });
-      host.#identity = await resolveDesktopIdentity({ ...options, configPath: modules.configPath!, workspaceRoot: modules.workspaceRoot });
-      host.#bridge = await host.#make(host.#identity);
-      host.#lastInfo = host.#bridge.info();
+      const identity = await resolveDesktopIdentity({ ...options, configPath: modules.configPath!, workspaceRoot: modules.workspaceRoot });
+      host.#desktopIdentity = identity;
+      const slot = await host.#createSlot(identity);
+      host.#slots.set(identity.threadId, slot);
+      host.#lastInfo = slot.bridge.info();
       return host;
     } catch (error) {
       host.#pomodoroService.dispose();
@@ -127,10 +131,29 @@ export class DesktopRuntime {
     return this.#telegram;
   }
 
+  #desktopSlot(): BridgeSlot | undefined {
+    return this.#slots.get(this.#desktopIdentity.threadId);
+  }
+
+  #anySlot(): BridgeSlot | undefined {
+    return this.#desktopSlot() ?? this.#slots.values().next().value;
+  }
+
+  #broadcast(threadId: string, message: MainToRenderer): void {
+    for (const listener of this.#channelListeners) listener(message, threadId);
+    if (threadId === this.#desktopIdentity.threadId) {
+      this.#options.send(message);
+    } else if (message.type === "work-task-updated" || message.type === "memory-updated") {
+      this.#options.send(message);
+    }
+  }
+
   get current(): RuntimeBridge {
-    if (this.#changing || this.#threadNavigation.isPreparingSwitch()) throw new Error("正在切换会话，请稍候");
-    if (!this.#available) throw new Error(this.#recoveryError ?? "助手连接未恢复，请重新连接");
-    return this.#bridge;
+    const slot = this.#desktopSlot();
+    if (this.#changing || slot?.threadNavigation.isPreparingSwitch()) throw new Error("正在切换会话，请稍候");
+    if (!this.#available || !slot) throw new Error(this.#recoveryError ?? "助手连接未恢复，请重新连接");
+    slot.lastUsedAt = ++this.#useSeq;
+    return slot.bridge;
   }
 
   get recoveryError() { return this.#recoveryError; }
@@ -148,19 +171,28 @@ export class DesktopRuntime {
   telegramFailed() {
     this.#telegramFailure = "Telegram 配置或记录无法读取，未接收消息。桌面助手仍可使用；请检查可信环境文件和通道状态文件后重启。不会重建绑定或重做执行。";
   }
-  channelTelegramAutonomyEnabled() { return this.#available && this.#bridge.telegramAutonomyEnabled(); }
-  channelTelegramAutonomyThreadBound() { return this.#available && this.#bridge.telegramAutonomyThreadBound(); }
+  channelTelegramAutonomyEnabled() {
+    const slot = this.#desktopSlot();
+    return this.#available && !!slot && slot.bridge.telegramAutonomyEnabled();
+  }
+  channelTelegramAutonomyThreadBound() {
+    const slot = this.#desktopSlot();
+    return this.#available && !!slot && slot.bridge.telegramAutonomyThreadBound();
+  }
 
   async setTelegramAutonomyEnabled(input: TelegramAutonomySettingInput) {
     await this.#replaceConfig(async () => {
       const binding = this.#telegram?.autonomyBinding();
-      if (!binding || binding.directory !== this.#bridge.info().projectDirectory) throw new Error("请先连接并核对当前工作区的 Telegram 私聊绑定");
+      const slot = this.#desktopSlot();
+      if (!slot || !binding || binding.directory !== slot.bridge.info().projectDirectory) {
+        throw new Error("请先连接并核对当前工作区的 Telegram 私聊绑定");
+      }
       return changeTelegramAutonomySetting({
-        configPath: this.#identity.configPath, input, cwd: this.#options.cwd, binding,
+        configPath: this.#desktopIdentity.configPath, input, cwd: this.#options.cwd, binding,
         state: {
-          enabled: this.#bridge.telegramAutonomyEnabled(),
+          enabled: slot.bridge.telegramAutonomyEnabled(),
           paused: this.#telegram?.autonomyPaused === true,
-          activeThreadId: this.#identity.threadId,
+          activeThreadId: this.#telegram?.status().owner?.threadId ?? this.#desktopIdentity.threadId,
           ownerThreadId: this.#telegram?.status().owner?.threadId,
         },
       });
@@ -177,20 +209,98 @@ export class DesktopRuntime {
   retryTelegramDelivery(key: string) { return this.#requireTelegram().retryDelivery(key); }
   resolveTelegramDelivery(input: { key: string; action: "cancel" | "review"; note?: string }) { return this.#requireTelegram().resolveDelivery(input); }
 
-  channelSubscribe(listener: Send) {
+  #telegramHasUnknownRun(runId: string): boolean {
+    return this.#telegram?.store.snapshot().inputs.some((item) => item.state === "unknown" && item.runId === runId) === true;
+  }
+
+  async clearUnknownLockForRun(runId: string): Promise<boolean> {
+    const slot = this.#anySlot();
+    if (slot) {
+      const tasks = await slot.bridge.listWorkTasks({ scope: "workspace" });
+      if (tasks.ok) {
+        if (tasks.value.some((task) => task.effectReviewRequired && task.runIds.includes(runId))) return false;
+      } else if (tasks.error.code !== "WORK_TASK_INVALID_STATE") {
+        return false;
+      }
+    }
+    return this.#coordinator.clearUnknownForRun(runId);
+  }
+
+  channelSubscribe(listener: ChannelSend) {
     this.#channelListeners.add(listener);
     return () => {
       this.#channelListeners.delete(listener);
     };
   }
-  channelSnapshot() {
-    const snapshot = this.#bridge.snapshot();
-    const switching = this.#changing || this.#threadNavigation.isSwitching();
+
+  channelCanStartRun(threadId?: string): boolean {
+    if (!this.#available || this.#changing) return false;
+    return this.#coordinator.canStartForegroundRun(threadId ?? this.#desktopIdentity.threadId);
+  }
+
+  isWorkspaceIdle(): boolean {
+    if (!this.#available || this.#changing || this.#coordinator.hasActiveForegroundRuns()) return false;
+    for (const slot of this.#slots.values()) {
+      if (slot.bridge.snapshot().state.kind !== "idle" || slot.threadNavigation.isSwitching()) return false;
+    }
+    return true;
+  }
+
+  channelSnapshot(threadId?: string) {
+    const targetId = threadId ?? this.#desktopIdentity.threadId;
+    if (targetId === this.#desktopIdentity.threadId) {
+      const slot = this.#desktopSlot();
+      const snapshot = slot ? slot.bridge.snapshot() : emptyIdleSnapshot(false);
+      const switching = this.#changing || slot?.threadNavigation.isSwitching() === true;
+      return {
+        info: this.info(),
+        snapshot: switching ? { ...snapshot, state: { kind: "command" as const, name: "thread-switch" } } : snapshot,
+      };
+    }
+    const pooled = this.#slots.get(targetId);
+    if (pooled) {
+      pooled.lastUsedAt = ++this.#useSeq;
+      const snapshot = pooled.bridge.snapshot();
+      const switching = this.#changing || pooled.threadNavigation.isSwitching();
+      return {
+        info: { ...this.info(), threadId: targetId, directory: pooled.identity.transcriptDirectory },
+        snapshot: switching ? { ...snapshot, state: { kind: "command" as const, name: "thread-switch" } } : snapshot,
+      };
+    }
     return {
-      info: this.info(),
-      snapshot: switching ? { ...snapshot, state: { kind: "command" as const, name: "thread-switch" } } : snapshot,
+      info: { ...this.info(), threadId: targetId },
+      snapshot: emptyIdleSnapshot(this.#available && !this.#changing),
     };
   }
+
+  channelConfirm(threadId: string, input: ConfirmInput) {
+    const slot = this.#slots.get(threadId);
+    if (!slot) return { accepted: false };
+    slot.lastUsedAt = ++this.#useSeq;
+    return slot.bridge.confirm(input);
+  }
+
+  channelCancel(threadId: string): Promise<void> {
+    const slot = this.#slots.get(threadId);
+    if (!slot) return Promise.resolve();
+    slot.lastUsedAt = ++this.#useSeq;
+    return slot.bridge.cancel();
+  }
+
+  channelSteer(threadId: string, input: Parameters<RuntimeBridge["steer"]>[0]): ReturnType<RuntimeBridge["steer"]> {
+    const slot = this.#slots.get(threadId);
+    if (!slot) return Promise.resolve({ ok: false, reason: "stale" });
+    slot.lastUsedAt = ++this.#useSeq;
+    return slot.bridge.steer(input);
+  }
+
+  channelSelectHerdrTarget(threadId: string, input: Parameters<RuntimeBridge["selectHerdrTarget"]>[0]) {
+    const slot = this.#slots.get(threadId);
+    if (!slot) return { accepted: false };
+    slot.lastUsedAt = ++this.#useSeq;
+    return slot.bridge.selectHerdrTarget(input);
+  }
+
   #channelTaskStore() { return createTaskStore(assistantDataPaths(this.#dataDir()).tasks); }
   channelScheduledTask(id: string) { return this.#channelTaskStore().get(id); }
   async channelRecurringTask(id: string) {
@@ -202,25 +312,69 @@ export class DesktopRuntime {
     if (!this.#available) throw new Error(this.#recoveryError ?? "助手连接未恢复，请重新连接");
     return this.listThreads();
   }
-  channelSelectThread(threadId: string) { return this.selectThread(threadId); }
-  async channelCreateAndSelectThread() { await this.createThread(); return this.info().threadId; }
+
+  async #resolveRegisteredIdentity(threadId: string): Promise<DesktopIdentityResolution> {
+    const thread = (await listDesktopThreads(this.#scope())).find((item) => item.threadId === threadId);
+    if (!thread) throw new Error("Telegram 对话未登记到当前工作区");
+    return {
+      version: 1,
+      configPath: this.#desktopIdentity.configPath,
+      workspaceRoot: this.#desktopIdentity.workspaceRoot,
+      threadId: thread.threadId,
+      transcriptDirectory: thread.transcriptDirectory,
+      identitySource: "saved",
+    };
+  }
+
+  async channelSelectThread(threadId: string): Promise<void> {
+    const identity = await this.#resolveRegisteredIdentity(threadId);
+    const inspected = await this.#inspect(identity);
+    if (inspected.error) throw new Error("目标对话记录不可读或损坏");
+  }
+
+  async channelCreateAndSelectThread(currentTgThreadId?: string): Promise<string> {
+    const candidateId = currentTgThreadId ?? this.#telegram?.status().owner?.threadId;
+    if (candidateId) {
+      const threads = await listDesktopThreads(this.#scope());
+      const existing = threads.find((item) => item.threadId === candidateId);
+      if (existing) {
+        const identity: DesktopIdentityResolution = {
+          version: 1,
+          configPath: this.#desktopIdentity.configPath,
+          workspaceRoot: this.#desktopIdentity.workspaceRoot,
+          ...existing,
+          identitySource: "saved",
+        };
+        if ((await this.#inspect(identity)).emptyVerified && !(await this.#hasSavedDraft(identity))) {
+          return identity.threadId;
+        }
+      }
+    }
+    const created = await createDesktopThread(this.#scope());
+    return created.threadId;
+  }
+
   async channelCreateThread() {
-    this.#assertIdle();
+    this.#assertDesktopIdle();
     return createDesktopThread(this.#scope());
   }
+
   async channelReceipt(threadId: string, runId: string) {
     const thread = (await listDesktopThreads(this.#scope())).find((item) => item.threadId === threadId);
     if (!thread) throw new Error("Telegram 对话未登记到当前工作区");
     return new ExecutionRecordStore(thread.transcriptDirectory).getRun(threadId, runId);
   }
+
   async channelWorkTask(threadId: string, taskId: string): Promise<WorkTaskResult<WorkTask>> {
     const thread = (await listDesktopThreads(this.#scope())).find((item) => item.threadId === threadId);
     if (!thread) throw new Error("Telegram 对话未登记到当前工作区");
-    if (!this.#available || this.#changing) {
+    const slot = this.#slots.get(threadId) ?? this.#anySlot();
+    if (!this.#available || this.#changing || !slot) {
       return { ok: false, error: { code: "WORK_TASK_INVALID_STATE", message: "助手连接未恢复，请稍候" } };
     }
-    return this.#bridge.getWorkTaskForChannel(threadId, taskId);
+    return slot.bridge.getWorkTaskForChannel(threadId, taskId);
   }
+
   async channelWorkTaskDecision(
     threadId: string,
     input: { taskId: string; expectedRevision: number; action: "accept" | "request_changes" },
@@ -234,69 +388,68 @@ export class DesktopRuntime {
     ) {
       return { ok: false, error: { code: "WORK_TASK_INVALID_INPUT", message: "Invalid work task decision input" } };
     }
-    let result: WorkTaskResult<WorkTask> = { ok: false, error: { code: "WORK_TASK_INVALID_STATE", message: "Work task decision did not run" } };
-    await this.#replace(() => selectDesktopThread(this.#scope(), threadId), true, undefined, async () => {
-      result = await this.#bridge.decideWorkTaskFromChannel(input);
-    });
-    return result;
+    if (!this.#available || this.#changing) {
+      return { ok: false, error: { code: "WORK_TASK_INVALID_STATE", message: "助手连接未恢复，请稍候" } };
+    }
+    const identity = await this.#resolveRegisteredIdentity(threadId);
+    return this.#withSlot(identity, (slot) => slot.bridge.decideWorkTaskFromChannel(input));
   }
+
   async channelResumeWorkTask(
     threadId: string,
     input: { taskId: string; expectedRevision: number; instruction?: string },
     bind: (record: RunRecord, taskId: string) => Promise<void>,
   ) {
-    let response: Awaited<ReturnType<RuntimeBridge["run"]>> = { ok: false, reason: "starting" };
-    await this.#replace(() => selectDesktopThread(this.#scope(), threadId), true, undefined, async () => {
-      await this.#threadNavigation.withChannelContext({ task: true, forwarded: false }, async () => {
-        this.#sourceBarrier = (record) => bind(record, input.taskId);
+    if (!this.#available || this.#changing) return { ok: false as const, reason: "starting" as const };
+    const identity = await this.#resolveRegisteredIdentity(threadId);
+    return this.#withSlot(identity, (slot) =>
+      slot.threadNavigation.withChannelContext({ task: true, forwarded: false }, async () => {
+        slot.sourceBarrier = (record) => bind(record, input.taskId);
         try {
-          response = await this.#bridge.runWorkTaskFromChannel({
+          return await slot.bridge.runWorkTaskFromChannel({
             id: input.taskId,
             expectedRevision: input.expectedRevision,
             ...(input.instruction !== undefined ? { instruction: input.instruction } : {}),
           });
         } finally {
-          this.#sourceBarrier = undefined;
+          slot.sourceBarrier = undefined;
         }
-      });
-    });
-    return response;
+      }));
   }
+
   async channelRun(
     threadId: string, text: string, task: boolean,
     bind: (record: RunRecord, taskId: string | null) => Promise<void>,
     options?: { receivedAt?: string; memoryConsolidation?: "exclude"; forwarded?: true; attachments?: readonly ChatAttachment[] },
   ) {
-    let response: Awaited<ReturnType<RuntimeBridge["run"]>> = { ok: false, reason: "starting" };
-    await this.#replace(() => selectDesktopThread(this.#scope(), threadId), true, undefined, async () => {
-      await this.#threadNavigation.withChannelContext({ task, forwarded: options?.forwarded === true }, async () => {
+    if (!this.#available || this.#changing) return { ok: false as const, reason: "starting" as const };
+    const identity = await this.#resolveRegisteredIdentity(threadId);
+    return this.#withSlot(identity, (slot) =>
+      slot.threadNavigation.withChannelContext({ task, forwarded: options?.forwarded === true }, async () => {
         let taskId: string | null = null;
-        this.#sourceBarrier = (record) => bind(record, taskId);
+        slot.sourceBarrier = (record) => bind(record, taskId);
         try {
           if (task) {
             if (options?.attachments?.length) throw new Error("创建工作任务暂不支持附件，请仅发送纯文本目标");
-            const created = await this.#bridge.createWorkTask({
+            const created = await slot.bridge.createWorkTask({
               goal: text,
               acceptance: [{ id: "user-quality", description: "用户确认任务结果符合需求", required: true, method: "human", verification: { kind: "human" } }],
             });
             if (!created.ok) throw new Error("工作任务未能保存，未启动执行");
             taskId = created.value.id;
-            response = await this.#bridge.runWorkTaskFromChannel({ id: taskId, expectedRevision: created.value.revision });
-          } else {
-            const attachments = validateChatAttachments(options?.attachments);
-            const runOptions = {
-              ...(options?.receivedAt ? { receivedAt: options.receivedAt } : {}),
-              ...(options?.memoryConsolidation ? { memoryConsolidation: options.memoryConsolidation } : {}),
-              ...(attachments.length ? { attachments } : {}),
-            };
-            response = await this.#bridge.runFromChannel(text, runOptions);
+            return await slot.bridge.runWorkTaskFromChannel({ id: taskId, expectedRevision: created.value.revision });
           }
+          const attachments = validateChatAttachments(options?.attachments);
+          const runOptions = {
+            ...(options?.receivedAt ? { receivedAt: options.receivedAt } : {}),
+            ...(options?.memoryConsolidation ? { memoryConsolidation: options.memoryConsolidation } : {}),
+            ...(attachments.length ? { attachments } : {}),
+          };
+          return await slot.bridge.runFromChannel(text, runOptions);
         } finally {
-          this.#sourceBarrier = undefined;
+          slot.sourceBarrier = undefined;
         }
-      });
-    });
-    return response;
+      }));
   }
 
   pomodoro(action: unknown, minutes?: unknown) {
@@ -312,20 +465,91 @@ export class DesktopRuntime {
 
   getLifecycleStatus() { return { pomodoroRunning: this.#pomodoroService.status().status.state === "running" }; }
   info(): AppInfo {
-    const info = this.#available ? this.#bridge.info() : this.#lastInfo;
+    const slot = this.#desktopSlot();
+    const info = this.#available && slot ? slot.bridge.info() : this.#lastInfo;
     return {
       ...info, attachments: true, pomodoroControls: true, memoryLibrary: true, build: readLoadedBuild(),
       ...(this.#recoveryError ? { runtimeRecovery: { state: "failed" as const, message: this.#recoveryError } } : {}),
     };
   }
 
-  #scope() { return { ...this.#options, configPath: this.#identity.configPath, workspaceRoot: this.#identity.workspaceRoot }; }
-  #assertIdle() {
-    if (!this.#available) throw new Error(this.#recoveryError ?? "助手连接未恢复，请重新连接");
-    if (this.#changing || this.#bridge.snapshot().state.kind !== "idle") throw new Error("请先等待当前执行或整理结束，再切换会话");
+  #scope() { return { ...this.#options, configPath: this.#desktopIdentity.configPath, workspaceRoot: this.#desktopIdentity.workspaceRoot }; }
+
+  #assertDesktopIdle() {
+    const slot = this.#desktopSlot();
+    if (!this.#available || !slot) throw new Error(this.#recoveryError ?? "助手连接未恢复，请重新连接");
+    if (this.#changing || slot.threadNavigation.isPreparingSwitch() || slot.bridge.snapshot().state.kind !== "idle") {
+      throw new Error("请先等待当前执行或整理结束，再切换会话");
+    }
   }
 
-  async #make(identity: DesktopIdentityResolution): Promise<RuntimeBridge> {
+  #assertAllIdle() {
+    if (!this.#available || !this.#desktopSlot()) throw new Error(this.#recoveryError ?? "助手连接未恢复，请重新连接");
+    if (this.#changing || this.#coordinator.hasActiveForegroundRuns()) {
+      throw new Error("请先等待当前执行或整理结束，再切换会话");
+    }
+    for (const slot of this.#slots.values()) {
+      if (slot.threadNavigation.isSwitching() || slot.bridge.snapshot().state.kind !== "idle") {
+        throw new Error("请先等待所有对话执行或整理结束，再修改全局设置");
+      }
+    }
+  }
+
+  #isSlotPinned(slot: BridgeSlot): boolean {
+    if (slot.identity.threadId === this.#desktopIdentity.threadId) return true;
+    if (slot.evicting || slot.inUseCount > 0 || slot.threadNavigation.isSwitching()) return true;
+    const snap = slot.bridge.snapshot();
+    return snap.state.kind !== "idle" || snap.pendingApproval !== null || snap.pendingHerdrSelection !== null;
+  }
+
+  async #evictIfNeeded(): Promise<void> {
+    const victims: BridgeSlot[] = [];
+    while (this.#slots.size > MAX_POOLED_BRIDGES) {
+      let oldest: BridgeSlot | undefined;
+      for (const slot of this.#slots.values()) {
+        if (this.#isSlotPinned(slot)) continue;
+        if (!oldest || slot.lastUsedAt < oldest.lastUsedAt) oldest = slot;
+      }
+      if (!oldest) break;
+      oldest.evicting = true;
+      this.#slots.delete(oldest.identity.threadId);
+      victims.push(oldest);
+    }
+    await Promise.allSettled(victims.map((slot) => slot.bridge.shutdown()));
+  }
+
+  async #getOrCreateSlot(identity: DesktopIdentityResolution): Promise<BridgeSlot> {
+    const existing = this.#slots.get(identity.threadId);
+    if (existing) {
+      existing.lastUsedAt = ++this.#useSeq;
+      return existing;
+    }
+    const inflight = this.#creatingSlots.get(identity.threadId);
+    if (inflight) return inflight;
+    const promise = this.#createSlot(identity).then(async (slot) => {
+      this.#slots.set(identity.threadId, slot);
+      await this.#evictIfNeeded();
+      return slot;
+    }).finally(() => {
+      this.#creatingSlots.delete(identity.threadId);
+    });
+    this.#creatingSlots.set(identity.threadId, promise);
+    return promise;
+  }
+
+  async #withSlot<T>(identity: DesktopIdentityResolution, fn: (slot: BridgeSlot) => Promise<T>): Promise<T> {
+    const slot = await this.#getOrCreateSlot(identity);
+    slot.inUseCount += 1;
+    slot.lastUsedAt = ++this.#useSeq;
+    try {
+      return await fn(slot);
+    } finally {
+      slot.inUseCount -= 1;
+      void this.#evictIfNeeded();
+    }
+  }
+
+  async #createSlot(identity: DesktopIdentityResolution): Promise<BridgeSlot> {
     const dataDirectory = this.#dataDir();
     const config = await resolveTuiModuleConfig({ dataDirectory, configPath: identity.configPath }, { cwd: this.#options.cwd });
     if (config.workspaceRoot !== identity.workspaceRoot) throw new Error("配置工作区已变化，请恢复原工作区配置后重新连接；不会混入其他工作区");
@@ -336,7 +560,58 @@ export class DesktopRuntime {
         })
       : { modelAlias: this.#options.modelAlias, modelId: this.#options.modelId, model: this.#options.model, backgroundModel: undefined as LanguageModel | undefined, thinking: "off" as const };
     const inspectedModels = inspectModelPresets(config.models, this.#options.env);
-    const output = new TeeOutput(this.#send);
+
+    let slot!: BridgeSlot;
+    const sendForSlot: Send = (message) => {
+      if (slot) slot.lastUsedAt = ++this.#useSeq;
+      if (slot?.threadNavigation.interceptBridgeMessage(message)) return;
+      this.#broadcast(identity.threadId, message);
+    };
+    const threadNavigation = new DesktopThreadNavigation({
+      currentIdentity: () => ({ threadId: identity.threadId, transcriptDirectory: identity.transcriptDirectory }),
+      currentOrigin: () => slot?.bridge.activeOrigin,
+      listThreads: (query) => this.listThreads(query),
+      createThreadTarget: () => createDesktopThread(this.#scope()),
+      isIdle: () => this.#available && !this.#changing && !!slot && slot.bridge.snapshot().state.kind === "idle",
+      preemptBackground: async () => {
+        const s = this.#available && slot ? slot.bridge.snapshot().state : undefined;
+        if (s?.kind !== "running" || !s.background) return;
+        await slot.bridge.cancel();
+        const deadline = Date.now() + 5_000;
+        while (this.#available && slot.bridge.snapshot().state.kind !== "idle" && Date.now() < deadline) {
+          await new Promise((done) => setTimeout(done, 5));
+        }
+      },
+      beginSwitchState: () => {
+        this.#broadcast(identity.threadId, { type: "state", state: { kind: "command", name: "thread-switch" } });
+      },
+      applySwitch: async (targetThreadId, origin) => {
+        if (origin === "telegram") {
+          try {
+            if (!this.#telegram) throw new Error("Telegram 通道未连接，无法切换对话");
+            await this.#telegram.applyNaturalThreadSwitch(identity.threadId, targetThreadId);
+          } finally {
+            if (this.#available && slot && identity.threadId === this.#desktopIdentity.threadId) {
+              this.#broadcast(identity.threadId, { type: "state", state: slot.bridge.snapshot().state });
+            }
+          }
+        } else {
+          await this.selectThread(targetThreadId);
+        }
+      },
+      settleWithoutSwitch: (error, runId, origin) => {
+        if (origin === "telegram") {
+          this.#telegram?.notifyThreadSwitchFailed(runId);
+        } else {
+          this.#broadcast(identity.threadId, { type: "error", message: error });
+        }
+        if (this.#available && slot) {
+          this.#broadcast(identity.threadId, { type: "state", state: slot.bridge.snapshot().state });
+        }
+      },
+    });
+
+    const output = new TeeOutput(sendForSlot);
     const app = await createRuntimeApp({
       directory: identity.transcriptDirectory,
       assistant: { threadId: identity.threadId, configPath: identity.configPath, dataDirectory },
@@ -344,15 +619,18 @@ export class DesktopRuntime {
       ...(selectedModel.backgroundModel ? { backgroundModel: selectedModel.backgroundModel } : {}),
       output, env: this.#options.env, cwd: this.#options.cwd,
       project: await selectProject({ dataDirectory, defaultDirectory: config.configuredProjectDirectory }),
-      pomodoroService: this.#pomodoroService, threadNavigation: this.#threadNavigation, allowDirectoryTaskReads: true,
+      pomodoroService: this.#pomodoroService, threadNavigation, allowDirectoryTaskReads: true,
       desktopAutonomyHost: { home: this.#options.applicationHome },
       onHomeSnapshot: (snapshot) => output.homeSnapshot(snapshot),
       onModuleNotification: (notification) => output.moduleNotification(notification),
       authorizeTelegramAutonomy: (grant) => this.#telegram?.matchesAutonomyGrant(grant) === true,
       beforePrimaryRunCreate: async (record) => {
-        this.#threadNavigation.onPrimaryRunCreate(record);
-        await this.#sourceBarrier?.(record);
+        threadNavigation.onPrimaryRunCreate(record);
+        await slot?.sourceBarrier?.(record);
       },
+      sideEffectGuard: this.#coordinator,
+      wrapBackground: (bg) => this.#coordinator.wrapThreadBackground(identity.threadId, bg),
+      onBackgroundSettled: () => this.#coordinator.notifyBackgroundSettled(identity.threadId),
       afterTaskArrangementSaved: (saved) => this.#telegram?.arrangementSaved(saved) ?? Promise.resolve(),
       taskArrangementDestination: () => this.#telegram?.arrangementDestination() ?? null,
       ...(this.#options.taskAutomation ? { taskAutomation: this.#options.taskAutomation } : {}),
@@ -365,14 +643,48 @@ export class DesktopRuntime {
     output.attach(controller);
     try {
       await controller.runs.list();
-      return new RuntimeBridge(app, controller, {
+      const bridge = new RuntimeBridge(app, controller, {
         modelAlias: selectedModel.modelAlias,
         ...(selectedModel.modelId === undefined ? {} : { modelId: selectedModel.modelId }),
         ...(selectedModel.thinking !== "off" ? { thinking: selectedModel.thinking } : {}),
         ...(inspectedModels === undefined ? {} : { models: inspectedModels }),
         temporaryThread: false, temporaryDirectory: false, identitySource: identity.identitySource,
         entryMode: this.#options.env.RUNLOOM_DESKTOP_TEST === "1" ? "test" : "daily",
-      }, output, this.#send);
+      }, output, sendForSlot, {
+        acquireForeground: async () => {
+          const acquired = await this.#coordinator.tryAcquireForegroundRun(identity.threadId);
+          return acquired.ok ? acquired : { ok: false, reason: "busy" };
+        },
+        onForegroundEnded: () => {
+          void this.#evictIfNeeded();
+        },
+        onTaskReconciled: (task) => {
+          if (task.effectReviewRequired) return;
+          for (const runId of task.runIds) {
+            if (!this.#telegramHasUnknownRun(runId)) this.#coordinator.clearUnknownForRun(runId);
+          }
+        },
+        onGetRun: (runId, run) => {
+          if (
+            identity.threadId === this.#desktopIdentity.threadId &&
+            run !== null && !run.workTaskId &&
+            slot?.bridge.snapshot().state.kind === "idle" &&
+            !this.#telegramHasUnknownRun(runId)
+          ) {
+            this.#coordinator.clearUnknownForRun(runId);
+          }
+        },
+      });
+      slot = {
+        identity,
+        bridge,
+        threadNavigation,
+        sourceBarrier: undefined,
+        inUseCount: 0,
+        lastUsedAt: ++this.#useSeq,
+        evicting: false,
+      };
+      return slot;
     } catch (error) {
       await controller.shutdown();
       throw error;
@@ -382,7 +694,9 @@ export class DesktopRuntime {
   async #inspect(thread: { threadId: string; transcriptDirectory: string }, query = "") {
     const summary = await inspectThread(thread, query);
     try {
-      const { tasks, runs } = await this.#bridge.threadActivity(thread);
+      const slot = this.#slots.get(thread.threadId) ?? this.#anySlot();
+      if (!slot) throw new Error("助手连接未恢复");
+      const { tasks, runs } = await slot.bridge.threadActivity(thread);
       const latestTask = tasks.find((task) => !["completed", "cancelled"].includes(task.status)) ?? tasks[0];
       if (summary.title === "新对话" && latestTask) summary.title = latestTask.goal.replace(/\s+/g, " ").slice(0, 48);
       summary.taskCount = tasks.length;
@@ -401,8 +715,8 @@ export class DesktopRuntime {
 
   async #registeredThreads() {
     const registered = await listDesktopThreads(this.#scope());
-    if (!registered.some((t) => t.threadId === this.#identity.threadId && t.transcriptDirectory === this.#identity.transcriptDirectory)) {
-      registered.unshift(this.#identity);
+    if (!registered.some((t) => t.threadId === this.#desktopIdentity.threadId && t.transcriptDirectory === this.#desktopIdentity.transcriptDirectory)) {
+      registered.unshift(this.#desktopIdentity);
     }
     return registered;
   }
@@ -418,7 +732,7 @@ export class DesktopRuntime {
   }
 
   async exportBackup(destination: string) {
-    this.#assertIdle();
+    this.#assertAllIdle();
     this.#changing = true;
     try {
       return await exportBackup({
@@ -434,60 +748,74 @@ export class DesktopRuntime {
     }
   }
 
-  #replaceConfig(apply: () => Promise<(() => Promise<void>) | undefined>, reason?: "modules" | "context" | "directories" | "models") {
-    let undo: (() => Promise<void>) | undefined;
-    return this.#replace(async () => {
-      undo = await apply();
-      return this.#identity;
-    }, false, { ...(reason ? { reason } : {}), rollback: async () => { await undo?.(); } });
+  async #shutdownNonDesktopSlots(): Promise<void> {
+    const victims: BridgeSlot[] = [];
+    for (const [id, slot] of this.#slots) {
+      if (id === this.#desktopIdentity.threadId) continue;
+      slot.evicting = true;
+      this.#slots.delete(id);
+      victims.push(slot);
+    }
+    await Promise.allSettled(victims.map((slot) => slot.bridge.shutdown()));
   }
 
-  async #replace(
+  #replaceConfig(apply: () => Promise<(() => Promise<void>) | undefined>, reason?: "modules" | "context" | "directories" | "models") {
+    let undo: (() => Promise<void>) | undefined;
+    return this.#replaceGlobal(async () => {
+      undo = await apply();
+      return this.#desktopIdentity;
+    }, { ...(reason ? { reason } : {}), rollback: async () => { await undo?.(); } });
+  }
+
+  async #replaceGlobal(
     select: () => Promise<DesktopIdentityResolution>,
-    reuseUnchanged = false,
-    settings?: { rollback: () => Promise<void>; reason?: "modules" | "context" | "directories" | "models" },
-    activate?: () => Promise<void>,
+    settings: { rollback: () => Promise<void>; reason?: "modules" | "context" | "directories" | "models" },
   ): Promise<void> {
-    this.#assertIdle();
+    this.#assertAllIdle();
     this.#changing = true;
     this.#options.send({ type: "state", state: { kind: "command", name: "thread-switch" } });
-    const previous = this.#identity;
-    this.#lastInfo = this.#bridge.info();
+    const previous = this.#desktopIdentity;
+    const prevSlot = this.#desktopSlot()!;
+    this.#lastInfo = prevSlot.bridge.info();
     let disposed = false;
     let configurationError: string | undefined;
     const transition = (async () => {
       try {
+        await this.#coordinator.pauseAllBackground();
         const next = await select();
-        if (reuseUnchanged && next.threadId === previous.threadId && next.transcriptDirectory === previous.transcriptDirectory) {
-          await activate?.();
-          return;
-        }
         disposed = true;
         this.#available = false;
-        await this.#bridge.shutdown();
-        this.#bridge = await this.#make(next);
+        await this.#shutdownNonDesktopSlots();
+        this.#slots.delete(previous.threadId);
+        await prevSlot.bridge.shutdown();
+        const nextSlot = await this.#createSlot(next);
+        this.#slots.set(next.threadId, nextSlot);
         this.#available = true;
         this.#recoveryError = undefined;
-        this.#identity = next;
-        await activate?.();
+        this.#desktopIdentity = next;
       } catch (error) {
         if (error instanceof ConfigCommitUncertainError) {
           this.#available = false;
           this.#recoveryError = error.message;
           configurationError = error.message;
-          if (!disposed) await this.#bridge.shutdown();
+          if (!disposed) {
+            await this.#shutdownNonDesktopSlots();
+            this.#slots.delete(previous.threadId);
+            await prevSlot.bridge.shutdown();
+          }
           throw error;
         }
-        if (settings) configurationError = error instanceof Error ? error.message : String(error);
+        configurationError = error instanceof Error ? error.message : String(error);
         let rollbackFailed = false;
         try {
-          await settings?.rollback();
+          await settings.rollback();
         } catch {
           rollbackFailed = true;
         }
         if (disposed) {
           try {
-            this.#bridge = await this.#make(previous);
+            const restored = await this.#createSlot(previous);
+            this.#slots.set(previous.threadId, restored);
             this.#available = true;
             this.#recoveryError = undefined;
           } catch {
@@ -509,10 +837,11 @@ export class DesktopRuntime {
         throw error;
       } finally {
         this.#changing = false;
-        if (this.#available) this.#options.send({ type: "state", state: this.#bridge.snapshot().state });
+        const active = this.#desktopSlot();
+        if (this.#available && active) this.#options.send({ type: "state", state: active.bridge.snapshot().state });
         this.#options.send({
           type: "identity-changed", info: this.info(),
-          ...(settings ? { reason: settings.reason ?? "modules", ...(configurationError ? { configurationError } : {}) } : {}),
+          reason: settings.reason ?? "modules", ...(configurationError ? { configurationError } : {}),
         });
       }
     })();
@@ -524,7 +853,58 @@ export class DesktopRuntime {
     }
   }
 
-  selectThread(threadId: string) { return this.#replace(() => selectDesktopThread(this.#scope(), threadId)); }
+  async #selectDesktopThread(select: () => Promise<DesktopIdentityResolution>, reuseUnchanged = false): Promise<void> {
+    this.#assertDesktopIdle();
+    this.#changing = true;
+    this.#options.send({ type: "state", state: { kind: "command", name: "thread-switch" } });
+    const previous = this.#desktopIdentity;
+    const prevSlot = this.#desktopSlot();
+    if (prevSlot) this.#lastInfo = prevSlot.bridge.info();
+    let attachedLive = false;
+    const transition = (async () => {
+      try {
+        const next = await select();
+        if (reuseUnchanged && next.threadId === previous.threadId && next.transcriptDirectory === previous.transcriptDirectory) {
+          return;
+        }
+        const alreadyPooled = this.#slots.has(next.threadId);
+        const nextSlot = await this.#getOrCreateSlot(next);
+        this.#desktopIdentity = next;
+        this.#available = true;
+        this.#recoveryError = undefined;
+        nextSlot.lastUsedAt = ++this.#useSeq;
+        attachedLive = alreadyPooled;
+        await this.#evictIfNeeded();
+      } catch (error) {
+        try {
+          if (previous.identitySource === "saved") await selectDesktopThread(this.#scope(), previous.threadId);
+        } catch {
+          // Preserve original error; identity remains previous in memory.
+        }
+        throw error;
+      } finally {
+        this.#changing = false;
+        const active = this.#desktopSlot();
+        if (this.#available && active) {
+          const snap = active.bridge.snapshot();
+          this.#options.send({ type: "state", state: snap.state });
+          this.#options.send({ type: "identity-changed", info: this.info() });
+          if (attachedLive && snap.pendingApproval) this.#options.send({ type: "approval", approval: snap.pendingApproval });
+          if (attachedLive && snap.pendingHerdrSelection) this.#options.send({ type: "herdr-selection", selection: snap.pendingHerdrSelection });
+        } else {
+          this.#options.send({ type: "identity-changed", info: this.info() });
+        }
+      }
+    })();
+    this.#transition = transition;
+    try {
+      await transition;
+    } finally {
+      this.#transition = undefined;
+    }
+  }
+
+  selectThread(threadId: string) { return this.#selectDesktopThread(() => selectDesktopThread(this.#scope(), threadId)); }
 
   #hasSavedDraft(identity: DesktopIdentityResolution) {
     return new ConversationDraftStore(join(this.#options.applicationHome, "desktop"))
@@ -533,7 +913,7 @@ export class DesktopRuntime {
   }
 
   createThread(options?: { preserveDraft: boolean; taskDraft?: string; chatDraft?: string }) {
-    return this.#replace(async () => {
+    return this.#selectDesktopThread(async () => {
       if (options !== undefined && (typeof options !== "object" || options === null || typeof options.preserveDraft !== "boolean")) {
         throw new Error("新对话参数无效");
       }
@@ -542,15 +922,15 @@ export class DesktopRuntime {
           throw new Error("Invalid conversation draft");
         }
       }
-      if (options?.taskDraft !== undefined && options.chatDraft !== undefined) throw new Error("Ambiguous draft target");
+      if (options?.taskDraft !== undefined && options?.chatDraft !== undefined) throw new Error("Ambiguous draft target");
       if (options?.taskDraft === undefined && options?.chatDraft === undefined && !options?.preserveDraft &&
-        (await this.#inspect(this.#identity)).emptyVerified && !(await this.#hasSavedDraft(this.#identity))) {
-        return this.#identity;
+        (await this.#inspect(this.#desktopIdentity)).emptyVerified && !(await this.#hasSavedDraft(this.#desktopIdentity))) {
+        return this.#desktopIdentity;
       }
       const thread = await createDesktopThread(this.#scope());
       if (options?.taskDraft !== undefined || options?.chatDraft !== undefined) {
         await new ConversationDraftStore(join(this.#options.applicationHome, "desktop")).saveDraft(
-          { workspaceRoot: this.#identity.workspaceRoot, directory: thread.transcriptDirectory, threadId: thread.threadId },
+          { workspaceRoot: this.#desktopIdentity.workspaceRoot, directory: thread.transcriptDirectory, threadId: thread.threadId },
           { text: options.taskDraft ?? options.chatDraft ?? "", excludeFromMemory: false, ...(options.taskDraft !== undefined ? { createTask: true } : {}) },
         );
       }
@@ -558,16 +938,16 @@ export class DesktopRuntime {
     }, true);
   }
 
-  enableMemory() { return this.#replaceConfig(() => enableDesktopMemory(this.#identity.configPath, this.#options.cwd, this.#dataDir())); }
+  enableMemory() { return this.#replaceConfig(() => enableDesktopMemory(this.#desktopIdentity.configPath, this.#options.cwd, this.#dataDir())); }
 
   selectProject(directory: string | null) {
     const previous = this.info().project?.directory ?? null;
     let changed = false;
-    return this.#replace(async () => {
+    return this.#replaceGlobal(async () => {
       await selectProject({ dataDirectory: this.#dataDir(), directory });
       changed = true;
-      return this.#identity;
-    }, false, {
+      return this.#desktopIdentity;
+    }, {
       reason: "context",
       rollback: async () => {
         if (changed) await selectProject({ dataDirectory: this.#dataDir(), directory: previous });
@@ -576,22 +956,22 @@ export class DesktopRuntime {
   }
 
   setAuthorizedDirectories(input: DirectorySettingsInput) {
-    return this.#replaceConfig(() => changeDirectorySettings(this.#identity.configPath, input, { cwd: this.#options.cwd, dataDirectory: this.#dataDir() }), "directories");
+    return this.#replaceConfig(() => changeDirectorySettings(this.#desktopIdentity.configPath, input, { cwd: this.#options.cwd, dataDirectory: this.#dataDir() }), "directories");
   }
 
   async setModuleEnabled(input: ModuleSettingInput) {
-    await this.#replaceConfig(() => changeModuleSetting(this.#identity.configPath, input, { cwd: this.#options.cwd, dataDirectory: this.#dataDir() }));
+    await this.#replaceConfig(() => changeModuleSetting(this.#desktopIdentity.configPath, input, { cwd: this.#options.cwd, dataDirectory: this.#dataDir() }));
     if (input.id === "pomodoro" && !input.enabled) this.#pomodoroService.cancel();
   }
 
   setModelPreset(input: ModelPresetSelectionInput) {
-    return this.#replaceConfig(() => changeModelPresetSetting(this.#identity.configPath, input, { cwd: this.#options.cwd, dataDirectory: this.#dataDir() }), "models");
+    return this.#replaceConfig(() => changeModelPresetSetting(this.#desktopIdentity.configPath, input, { cwd: this.#options.cwd, dataDirectory: this.#dataDir() }), "models");
   }
 
   #computerConnection() {
     const info = this.current.info();
     return new ComputerConnection({
-      configPath: this.#identity.configPath, cwd: this.#options.cwd, env: this.#options.env,
+      configPath: this.#desktopIdentity.configPath, cwd: this.#options.cwd, env: this.#options.env,
       directory: info.projectDirectory, authorizedDirectories: info.authorizedDirectories.map((item) => item.path),
       dataDirectory: this.#dataDir(),
     });
@@ -599,7 +979,7 @@ export class DesktopRuntime {
   getComputerConnection() { return this.#computerConnection().view(); }
   findComputerDrivers() { return this.#computerConnection().find(); }
   checkComputerConnection(path: string) {
-    this.#assertIdle();
+    this.#assertAllIdle();
     return this.#computerConnection().check(path);
   }
   saveComputerConnection(input: ComputerConnectionInput) {
@@ -618,21 +998,22 @@ export class DesktopRuntime {
   listHerdrPanes(session: string) { return this.#herdrTargets().panes(session); }
   setHerdrTarget(input: HerdrTargetInput) {
     const targets = this.#herdrTargets();
-    return this.#replaceConfig(() => targets.bind(this.#identity.configPath, input));
+    return this.#replaceConfig(() => targets.bind(this.#desktopIdentity.configPath, input));
   }
   setAutonomyEnabled(input: AutonomySettingInput) {
-    return this.#replaceConfig(() => changeAutonomySetting(this.#identity.configPath, input, this.#options.cwd, this.#bridge.info().projectDirectory));
+    return this.#replaceConfig(() => changeAutonomySetting(this.#desktopIdentity.configPath, input, this.#options.cwd, this.#desktopSlot()!.bridge.info().projectDirectory));
   }
 
   async retryConnection(): Promise<void> {
     if (this.#changing) throw new Error("正在重新连接，请稍候");
-    if (this.#available) return;
+    if (this.#available && this.#desktopSlot()) return;
     this.#changing = true;
     this.#options.send({ type: "state", state: { kind: "command", name: "runtime-reconnect" } });
     const transition = (async () => {
       try {
-        if (this.#identity.identitySource === "saved") await selectDesktopThread(this.#scope(), this.#identity.threadId);
-        this.#bridge = await this.#make(this.#identity);
+        if (this.#desktopIdentity.identitySource === "saved") await selectDesktopThread(this.#scope(), this.#desktopIdentity.threadId);
+        const slot = await this.#createSlot(this.#desktopIdentity);
+        this.#slots.set(this.#desktopIdentity.threadId, slot);
         this.#available = true;
         this.#recoveryError = undefined;
       } catch {
@@ -653,11 +1034,15 @@ export class DesktopRuntime {
 
   shutdown(): Promise<void> {
     return (this.#shutdown ??= (async () => {
+      this.#coordinator.beginShutdown();
       await this.#telegram?.close();
-      await this.#threadNavigation.settle();
+      await Promise.all([...this.#slots.values()].map((slot) => slot.threadNavigation.settle()));
       await this.#transition?.catch(() => undefined);
+      await Promise.all([...this.#creatingSlots.values()].map((p) => p.catch(() => undefined)));
+      const slots = [...this.#slots.values()];
+      this.#slots.clear();
       try {
-        if (this.#available) await this.#bridge.shutdown();
+        await Promise.allSettled(slots.map((slot) => slot.bridge.shutdown()));
       } finally {
         this.#pomodoroService.dispose();
       }

@@ -100,6 +100,13 @@ interface BridgeIdentity {
   identitySource?: "saved" | "explicit"; entryMode?: "daily" | "test"; temporaryThread: boolean; temporaryDirectory: boolean;
 }
 
+export interface RuntimeBridgeHooks {
+  acquireForeground?: (origin: "desktop" | "telegram") => Promise<{ ok: true; release(): void } | { ok: false; reason: "busy" }>;
+  onForegroundEnded?: () => void;
+  onTaskReconciled?: (task: WorkTask) => void | Promise<void>;
+  onGetRun?: (runId: string, run: ExecutionRunRecord | null) => void | Promise<void>;
+}
+
 export class RuntimeBridge {
   readonly #app: RuntimeApp;
   readonly #controller: AssistantController;
@@ -107,22 +114,54 @@ export class RuntimeBridge {
   readonly #identity: BridgeIdentity;
   readonly #shell = new ShellProgressBuffer();
   readonly #send: Send;
+  readonly #hooks: RuntimeBridgeHooks | undefined;
   readonly #unsubscribe: () => void;
+  #activeOrigin: "desktop" | "telegram" | undefined;
+  #activeForegroundRelease: (() => void) | undefined;
+  #sawPrimaryRunning = false;
 
-  constructor(app: RuntimeApp, controller: AssistantController, identity: BridgeIdentity, output: TeeOutput, send: Send) {
+  constructor(
+    app: RuntimeApp,
+    controller: AssistantController,
+    identity: BridgeIdentity,
+    output: TeeOutput,
+    send: Send,
+    hooks?: RuntimeBridgeHooks,
+  ) {
     this.#app = app;
     this.#controller = controller;
     this.#identity = identity;
     this.#output = output;
     this.#send = send;
+    this.#hooks = hooks;
     this.#unsubscribe = controller.subscribe((event) => {
-      if (event.type === "state" && event.state.kind === "running" && event.state.phase === "primary" && event.state.runId === null) {
-        this.#shell.clear();
+      if (event.type === "state" && event.state.kind === "running" && event.state.phase === "primary") {
+        if (!event.state.background) this.#sawPrimaryRunning = true;
+        if (event.state.runId === null) this.#shell.clear();
       }
       if (event.type === "shell-progress") this.#shell.apply(event.progress);
       const message = assistantEventToRenderer(event);
       if (message !== null) send(message);
+      if (event.type === "state" && (this.#activeForegroundRelease || this.#activeOrigin !== undefined) && (
+        event.state.kind === "idle" ||
+        (this.#sawPrimaryRunning && event.state.kind === "running" && event.state.background === true)
+      )) {
+        this.#releaseForeground();
+      }
     });
+  }
+
+  get activeOrigin(): "desktop" | "telegram" | undefined { return this.#activeOrigin; }
+
+  #releaseForeground(): void {
+    const release = this.#activeForegroundRelease;
+    const hadOrigin = this.#activeOrigin !== undefined;
+    if (!release && !hadOrigin) return;
+    this.#activeForegroundRelease = undefined;
+    this.#activeOrigin = undefined;
+    this.#sawPrimaryRunning = false;
+    release?.();
+    this.#hooks?.onForegroundEnded?.();
   }
 
   info(): AppInfo {
@@ -256,8 +295,25 @@ export class RuntimeBridge {
 
   async #runWithOptions(text: string, safeOptions?: AssistantRunOptions): Promise<RunResponse> {
     if (text.trim().length === 0 && !safeOptions?.attachments?.length) return { ok: false, reason: "empty" };
-    if (this.#controller.getSnapshot().state.kind === "idle") this.#shell.clear();
-    return this.#controller.run(text, safeOptions);
+    const currentState = this.#controller.getSnapshot().state;
+    if (!(currentState.kind === "idle" || (currentState.kind === "running" && currentState.background === true))) {
+      return { ok: false, reason: "busy" };
+    }
+    const origin: "desktop" | "telegram" = safeOptions?.source === "telegram" ? "telegram" : "desktop";
+    const acquired = await this.#hooks?.acquireForeground?.(origin);
+    if (acquired && !acquired.ok) return { ok: false, reason: "busy" };
+    if (acquired?.ok) this.#activeForegroundRelease = acquired.release;
+    this.#activeOrigin = origin;
+    this.#sawPrimaryRunning = false;
+    if (currentState.kind === "idle") this.#shell.clear();
+    try {
+      const response = await this.#controller.run(text, safeOptions);
+      if (!response.ok) this.#releaseForeground();
+      return response;
+    } catch (error) {
+      this.#releaseForeground();
+      throw error;
+    }
   }
 
   cancel(): Promise<void> { return this.#controller.cancel(); }
@@ -312,7 +368,9 @@ export class RuntimeBridge {
   }
 
   async getRun(runId: string): Promise<GetRunResponse> {
-    return toGetRunResponse(await wrapExecutionQuery((): Promise<ExecutionRunRecord | null> => this.#controller.runs.get(runId)));
+    const query = await wrapExecutionQuery((): Promise<ExecutionRunRecord | null> => this.#controller.runs.get(runId));
+    if (query.ok) await this.#hooks?.onGetRun?.(runId, query.value);
+    return toGetRunResponse(query);
   }
 
   listWorkTasks(options?: { scope?: "thread" | "workspace" }): Promise<WorkTaskResult<WorkTask[]>> {
@@ -443,7 +501,11 @@ export class RuntimeBridge {
       return { ok: false, error: { code: "WORK_TASK_INVALID_STATE", message: "Controller busy; task change was not queued" } };
     }
     const method = this.#controller.workTasks[WORK_TASK_METHODS[operation]] as (value: WorkTaskInputs[K]) => Promise<WorkTaskResult<WorkTask>>;
-    return method(sanitized.value);
+    const result = await method(sanitized.value);
+    if (result.ok && (operation === "reconcileWorkTask" || operation === "cancelWorkTask")) {
+      await this.#hooks?.onTaskReconciled?.(result.value);
+    }
+    return result;
   }
 
   createWorkTask(input: WorkTaskInputs["createWorkTask"]) { return this.#writeTask("createWorkTask", input); }
@@ -460,14 +522,31 @@ export class RuntimeBridge {
     const sanitized = sanitizeWorkTaskInput("runWorkTask", input);
     if (!sanitized.ok) return { ok: false, reason: "starting" };
     if (this.#controller.getSnapshot().state.kind !== "idle") return { ok: false, reason: "busy" };
-    return this.#controller.workTasks.run(
-      { ...sanitized.value, ...(source ? { source } : {}) },
-      source === "telegram" ? undefined : { desktopEntry: true },
-    );
+    const origin: "desktop" | "telegram" = source === "telegram" ? "telegram" : "desktop";
+    const acquired = await this.#hooks?.acquireForeground?.(origin);
+    if (acquired && !acquired.ok) return { ok: false, reason: "busy" };
+    if (acquired?.ok) this.#activeForegroundRelease = acquired.release;
+    this.#activeOrigin = origin;
+    this.#sawPrimaryRunning = false;
+    try {
+      const response = await this.#controller.workTasks.run(
+        { ...sanitized.value, ...(source ? { source } : {}) },
+        source === "telegram" ? undefined : { desktopEntry: true },
+      );
+      if (!response.ok) this.#releaseForeground();
+      return response;
+    } catch (error) {
+      this.#releaseForeground();
+      throw error;
+    }
   }
 
   async shutdown(): Promise<void> {
     this.#unsubscribe();
-    await this.#controller.shutdown();
+    try {
+      await this.#controller.shutdown();
+    } finally {
+      this.#releaseForeground();
+    }
   }
 }

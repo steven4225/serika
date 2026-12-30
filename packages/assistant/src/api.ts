@@ -2,7 +2,8 @@
 // Keep this list explicit: every addition is a new public contract.
 
 export { createRuntimeApp } from "./app.js";
-export type { ModuleNotification, RuntimeApp, TaskAutomationHost } from "./app.js";
+export type { ModuleNotification, RuntimeApp, SideEffectAcquireInput, SideEffectAcquireResult, SideEffectGuard, SideEffectLease, TaskAutomationHost } from "./app.js";
+export type { ThreadBackground } from "./thread-background.js";
 export { formatHome, readHomeSnapshot } from "./home.js";
 export type { HomeItem, HomeSection, HomeSnapshot, HomeTask } from "./home.js";
 export { userWaitLabel } from "./user-wait-label.js";
