@@ -835,7 +835,7 @@ describe("reminder loop, speech & recurrence", () => {
     await writeFile(cfg, JSON.stringify({ version: 2, authorizedDirectories: [{ path: ws, access: "readwrite" }], modules: { task: { enabled: true } } }));
     const reminder = { kind: "reminder", source: "none", notification: "always", declarationVersion: 1 } as const;
     const runAt = new Date(Date.now() + 36 * 60 * 60 * 1000).toISOString();
-    let script: { tool: string; input: unknown } = { tool: "task_create", input: { prompt: "开会", runAt, arrangement: reminder } };
+    let script: { tool: string; input: unknown } = { tool: "task_write", input: { action: "create", prompt: "开会", runAt, arrangement: reminder } };
     let seq = 0;
     const findRb = (v: unknown): string | undefined => {
       if (typeof v === "string") { try { return v.includes("readback") ? findRb(JSON.parse(v)) : undefined; } catch { return /"readback":"([^"]*)"/.exec(v)?.[1]; } }
@@ -864,9 +864,9 @@ describe("reminder loop, speech & recurrence", () => {
       assert.equal(r1.status, "completed"); assert.ok(expected.time.length > 0);
       const list = await store.list({}); assert.ok(list.ok && list.value.tasks.length === 1);
       const tid = list.value.tasks[0]!.id;
-      script = { tool: "task_reschedule", input: { id: tid, runAt: new Date(Date.parse(runAt) + 3_600_000).toISOString() } };
+      script = { tool: "task_write", input: { action: "reschedule", id: tid, runAt: new Date(Date.parse(runAt) + 3_600_000).toISOString() } };
       assert.equal((await drive("u2", "改期")).status, "completed");
-      script = { tool: "task_cancel", input: { id: tid } };
+      script = { tool: "task_write", input: { action: "cancel", id: tid } };
       assert.equal((await drive("u3", "取消")).status, "completed");
       const fin = await store.get(tid); assert.ok(fin.ok && fin.value.status === "cancelled");
     } finally { app.dispose(); }

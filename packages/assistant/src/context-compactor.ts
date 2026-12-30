@@ -368,7 +368,7 @@ export class ContextCompactor {
       reduction = { tokens, checklistTokens, budget: limits.totalSummary, borrowedTokens, borrowLimitTokens, requiredBorrowTokens,
         ...(fitted ? { reduction: fitted.diagnostics } : {}) };
       const missing = boundary > (record?.firstKeptMessageIndex ?? 0) ? [{ id: "runloom-masked-history", role: "assistant" as const,
-        parts: [{ type: "text" as const, text: `Original message ranges ${JSON.stringify(maskedRanges(initialBoundary, boundary))} are masked pending background summary/extraction; use history_search/history_read.` }] }] : [];
+        parts: [{ type: "text" as const, text: `Original message ranges ${JSON.stringify(maskedRanges(initialBoundary, boundary))} are masked pending background summary/extraction; use history_read.` }] }] : [];
       return placeForegroundTaskReference([...(historical ? [historical] : []), ...(required ? [required] : []), ...missing, ...bounded.filter(message => keptIds.has(message.id)), ...(boundedForeground ? [boundedForeground] : [])]);
     };
     const estimate = (view: UIMessage[]) => {

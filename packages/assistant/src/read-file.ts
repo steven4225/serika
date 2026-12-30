@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { TextDecoder } from "node:util";
 import type { DirectoryAccess } from "./directory-access.js";
 import { tool, type Tool } from "ai";
-import { DIRECTORY_FILE_INSTRUCTIONS, directoryFileExecution, directoryFileOutputSchema, type DirectoryFileFailure } from "./directory-file-tool.js";
+import { directoryFileExecution, directoryFileOutputSchema, type DirectoryFileFailure } from "./directory-file-tool.js";
 import { z } from "zod";
 import {
   rejectSymlinkComponents,
@@ -193,7 +193,7 @@ const readFileOutputSchema = z.discriminatedUnion("ok", [
 export function createReadFileTool(access: DirectoryAccess, directory?: string): Tool<{ path: string } & { directory?: string | undefined }, ReadFileResult | DirectoryFileFailure> {
   const inputSchema = z.object({ path: z.string().min(1), directory: z.string().optional() });
   return tool({
-    description: "Read one UTF-8 text file below the configured workspace." + DIRECTORY_FILE_INSTRUCTIONS,
+    description: "Read one UTF-8 text file below the configured workspace.",
     inputSchema,
     outputSchema: directoryFileOutputSchema(readFileOutputSchema),
     execute: directoryFileExecution<z.infer<typeof inputSchema>, ReadFileResult>({

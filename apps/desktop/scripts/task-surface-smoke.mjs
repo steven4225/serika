@@ -226,7 +226,7 @@ try {
   for (const name of ['shell_exec', 'edit_file', 'write_file', 'read_file']) {
     assert.equal(countNamed(toolsAfterReminder, name), countNamed(toolsBeforeReminder, name), name);
   }
-  assert.equal(countNamed(toolsAfterReminder, 'task_create'), countNamed(toolsBeforeReminder, 'task_create') + 1);
+  assert.equal(countNamed(toolsAfterReminder, 'task_write'), countNamed(toolsBeforeReminder, 'task_write') + 1);
   check('reminder-result');
 
   const beforeQuit = {

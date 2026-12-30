@@ -88,10 +88,11 @@ function scriptedDesktopTask(text: string, names: readonly string[]): { toolName
     return { text: "已创建，尚未执行。" };
   }
   if (text.includes("一分钟后") && text.includes("提醒复核")) {
-    if (!names.includes("task_create")) {
+    if (!names.includes("task_write")) {
       return {
-        toolName: "task_create",
+        toolName: "task_write",
         input: {
+          action: "create",
           prompt: "复核这份改动",
           runAt: new Date(Date.now() + 60_000).toISOString(),
           arrangement: { kind: "reminder", source: "none", notification: "always", declarationVersion: 1 },

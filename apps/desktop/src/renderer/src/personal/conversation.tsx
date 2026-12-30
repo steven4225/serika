@@ -133,10 +133,14 @@ const TOOL_NAMES: Record<string, string> = {
   computer_observe: "观察应用", computer_action: "操作应用", read_file: "读取文件", list_directory: "查看目录",
   search_files: "查找文件", write_file: "写入文件", edit_file: "编辑文件", shell_exec: "运行命令",
   terminal_exec: "控制本地终端", recipe_list: "查看命令配方", recipe_save: "登记命令配方", recipe_run: "运行命令配方", recipe_manage: "管理命令配方", web_fetch: "读取网页", web_search: "搜索网页", feed_read: "读取订阅",
-  memory_add: "保存记忆", memory_update: "更新记忆", task_create: "创建提醒", work_task_create: "保存工作任务",
-  task_reschedule: "调整提醒", task_cancel: "取消提醒", task_repeat_create: "重复提醒", task_repeat_cancel: "取消重复提醒",
+  memory_add: "保存记忆", memory_update: "更新记忆", work_task_create: "保存工作任务", task_read: "查看提醒",
+  task_create: "创建提醒", task_reschedule: "调整提醒", task_cancel: "取消提醒", task_repeat_create: "重复提醒", task_repeat_cancel: "取消重复提醒",
   task_repeat_pause: "暂停重复提醒", task_repeat_resume: "恢复重复提醒",
   thread_list: "查找对话", thread_switch: "切换对话",
+};
+const TASK_WRITE_NAMES: Record<string, string> = {
+  create: "创建提醒", reschedule: "调整提醒", cancel: "取消提醒", ack: "确认提醒结果",
+  repeat_create: "重复提醒", repeat_cancel: "取消重复提醒", repeat_pause: "暂停重复提醒", repeat_resume: "恢复重复提醒",
 };
 const TOOL_STATUS_LABELS: Record<ToolRow["status"], string> = {
   requested: "调用中", ok: "返回成功", incomplete: "回执不完整", observed: "观察已返回",
@@ -196,7 +200,10 @@ export function compactWorkSummary(rows: readonly ConversationRow[], running: bo
 export function toolPresentation(row: ToolRow): { name: string; status: string; icon: "terminal" | "memory" | "timer" | "activity"; attention: boolean } {
   const icon = row.toolName === "shell_exec" || row.toolName === "terminal_exec" || row.toolName === "recipe_run" ? "terminal"
     : row.toolName.startsWith("memory_") ? "memory" : row.toolName.startsWith("task_") ? "timer" : "activity";
-  return { name: TOOL_NAMES[row.toolName] ?? row.toolName, status: isMissingFile(row) ? "文件不存在" : TOOL_STATUS_LABELS[row.status], attention: needsAttention(row), icon };
+  const name = row.toolName === "task_write"
+    ? (row.inputAction && TASK_WRITE_NAMES[row.inputAction]) || "管理提醒"
+    : TOOL_NAMES[row.toolName] ?? row.toolName;
+  return { name, status: isMissingFile(row) ? "文件不存在" : TOOL_STATUS_LABELS[row.status], attention: needsAttention(row), icon };
 }
 
 const TOOL_TARGET_MAX_INPUT = 4_000;

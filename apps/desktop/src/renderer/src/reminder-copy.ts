@@ -24,11 +24,16 @@ export function reminderSpeechLine(text: string | undefined): string | null {
   return line.length > 0 ? line : null;
 }
 
-export type ReminderReplyResult = Pick<ToolRow, "toolName" | "status" | "reminder">;
-const reminderWriteTools = new Set([
+export type ReminderReplyResult = Pick<ToolRow, "toolName" | "inputAction" | "status" | "reminder">;
+const legacyReminderWriteTools = new Set([
   "task_create", "task_repeat_create", "task_reschedule",
   "task_cancel", "task_repeat_cancel", "task_repeat_pause", "task_repeat_resume",
 ]);
+
+function isReminderWriteRow(row: Pick<ToolRow, "toolName" | "inputAction">): boolean {
+  if (row.toolName === "task_write") return row.inputAction !== "ack";
+  return legacyReminderWriteTools.has(row.toolName);
+}
 
 export function reminderReplyContexts(rows: readonly ConversationRow[]): { byText: ReadonlyMap<string, ReminderReplyResult>; latest: ReminderReplyResult | undefined } {
   const byText = new Map<string, ReminderReplyResult>();
@@ -36,7 +41,7 @@ export function reminderReplyContexts(rows: readonly ConversationRow[]): { byTex
   let writes = 0;
   for (const row of rows) {
     if (row.kind === "text" && row.role === "user" && !row.steer) { latest = undefined; writes = 0; }
-    else if (row.kind === "tool" && reminderWriteTools.has(row.toolName)) { writes += 1; latest = writes === 1 ? row : undefined; }
+    else if (row.kind === "tool" && isReminderWriteRow(row)) { writes += 1; latest = writes === 1 ? row : undefined; }
     else if (row.kind === "text" && row.role === "assistant" && latest) byText.set(row.key, latest);
   }
   return { byText, latest };
@@ -44,12 +49,14 @@ export function reminderReplyContexts(rows: readonly ConversationRow[]): { byTex
 
 export function presentReminderReply(text: string, result?: ReminderReplyResult): { primary: string; aside: string | null } {
   const plain = { primary: text, aside: null };
-  if (!result || !reminderWriteTools.has(result.toolName)) return plain;
-  const receiptReply = /^\s*(?:已(?:定|记下|改到|取消|暂停|恢复)：|task_(?:repeat_)?(?:create|reschedule|cancel|pause|resume)\s+(?:failed|error)\b|\{\s*"(?:status|runAt)")/.test(text);
+  if (!result || !isReminderWriteRow(result)) return plain;
+  const receiptReply = /^\s*(?:已(?:定|记下|改到|取消|暂停|恢复)：|task_(?:write|(?:repeat_)?(?:create|reschedule|cancel|pause|resume))\s+(?:failed|error)\b|\{\s*"(?:status|runAt)")/.test(text);
   if (!receiptReply) return plain;
   if (result.status === "failed" || result.status === "timed_out") {
-    const primary = result.toolName === "task_reschedule" ? "这次提醒没有改成。"
-      : result.toolName === "task_create" || result.toolName === "task_repeat_create" ? "这次提醒没有设成。" : "这次提醒操作没有完成。";
+    const isReschedule = result.toolName === "task_reschedule" || (result.toolName === "task_write" && result.inputAction === "reschedule");
+    const isCreate = result.toolName === "task_create" || result.toolName === "task_repeat_create"
+      || (result.toolName === "task_write" && (result.inputAction === "create" || result.inputAction === "repeat_create"));
+    const primary = isReschedule ? "这次提醒没有改成。" : isCreate ? "这次提醒没有设成。" : "这次提醒操作没有完成。";
     return { primary, aside: text };
   }
   if (result.status === "unknown") return { primary: "这次提醒是否设好还不确定。请先核对，不要重复创建。", aside: text };

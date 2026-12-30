@@ -15,7 +15,6 @@
     "capability_status",
     "edit_file",
     "history_read",
-    "history_search",
     "list_directory",
     "memory_read",
     "memory_write",
@@ -26,18 +25,8 @@
     "recipe_save",
     "search_files",
     "shell_exec",
-    "task_ack",
-    "task_cancel",
-    "task_create",
-    "task_get",
-    "task_list",
-    "task_repeat_cancel",
-    "task_repeat_create",
-    "task_repeat_get",
-    "task_repeat_list",
-    "task_repeat_pause",
-    "task_repeat_resume",
-    "task_reschedule",
+    "task_read",
+    "task_write",
     "work_task_create",
     "write_file"
   ],
@@ -80,7 +69,7 @@
       "category": "preference"
     }
   ],
-  "plain/task_list": {
+  "plain/task_read": {
     "approvals": [],
     "status": "completed",
     "events": [
@@ -158,7 +147,6 @@
     "capability_status",
     "edit_file",
     "history_read",
-    "history_search",
     "list_directory",
     "memory_read",
     "read_file",
@@ -168,18 +156,8 @@
     "recipe_save",
     "search_files",
     "shell_exec",
-    "task_ack",
-    "task_cancel",
-    "task_create",
-    "task_get",
-    "task_list",
-    "task_repeat_cancel",
-    "task_repeat_create",
-    "task_repeat_get",
-    "task_repeat_list",
-    "task_repeat_pause",
-    "task_repeat_resume",
-    "task_reschedule",
+    "task_read",
+    "task_write",
     "work_task_create",
     "write_file"
   ],
@@ -211,7 +189,7 @@
     "events": []
   },
   "desktop/saved-memory": [],
-  "desktop/task_list": {
+  "desktop/task_read": {
     "approvals": [],
     "status": "completed",
     "events": [
@@ -271,7 +249,6 @@
     "capability_status",
     "edit_file",
     "history_read",
-    "history_search",
     "list_directory",
     "memory_read",
     "memory_write",
@@ -282,18 +259,8 @@
     "recipe_save",
     "search_files",
     "shell_exec",
-    "task_ack",
-    "task_cancel",
-    "task_create",
-    "task_get",
-    "task_list",
-    "task_repeat_cancel",
-    "task_repeat_create",
-    "task_repeat_get",
-    "task_repeat_list",
-    "task_repeat_pause",
-    "task_repeat_resume",
-    "task_reschedule",
+    "task_read",
+    "task_write",
     "work_task_create",
     "write_file"
   ],
@@ -336,7 +303,7 @@
       "category": "preference"
     }
   ],
-  "telegram-desktop-only/task_list": {
+  "telegram-desktop-only/task_read": {
     "approvals": [],
     "status": "completed",
     "events": [
@@ -414,7 +381,6 @@
     "capability_status",
     "edit_file",
     "history_read",
-    "history_search",
     "list_directory",
     "memory_read",
     "read_file",
@@ -424,18 +390,8 @@
     "recipe_save",
     "search_files",
     "shell_exec",
-    "task_ack",
-    "task_cancel",
-    "task_create",
-    "task_get",
-    "task_list",
-    "task_repeat_cancel",
-    "task_repeat_create",
-    "task_repeat_get",
-    "task_repeat_list",
-    "task_repeat_pause",
-    "task_repeat_resume",
-    "task_reschedule",
+    "task_read",
+    "task_write",
     "work_task_create",
     "write_file"
   ],
@@ -467,7 +423,7 @@
     "events": []
   },
   "telegram/saved-memory": [],
-  "telegram/task_list": {
+  "telegram/task_read": {
     "approvals": [],
     "status": "completed",
     "events": [
@@ -527,7 +483,6 @@
     "capability_status",
     "edit_file",
     "history_read",
-    "history_search",
     "list_directory",
     "memory_read",
     "memory_write",
@@ -538,18 +493,8 @@
     "recipe_save",
     "search_files",
     "shell_exec",
-    "task_ack",
-    "task_cancel",
-    "task_create",
-    "task_get",
-    "task_list",
-    "task_repeat_cancel",
-    "task_repeat_create",
-    "task_repeat_get",
-    "task_repeat_list",
-    "task_repeat_pause",
-    "task_repeat_resume",
-    "task_reschedule",
+    "task_read",
+    "task_write",
     "work_task_create",
     "write_file"
   ],
@@ -592,7 +537,7 @@
       "category": "preference"
     }
   ],
-  "foreign-grant/task_list": {
+  "foreign-grant/task_read": {
     "approvals": [],
     "status": "completed",
     "events": [
@@ -670,7 +615,6 @@
     "capability_status",
     "edit_file",
     "history_read",
-    "history_search",
     "list_directory",
     "memory_read",
     "memory_write",
@@ -681,18 +625,8 @@
     "recipe_save",
     "search_files",
     "shell_exec",
-    "task_ack",
-    "task_cancel",
-    "task_create",
-    "task_get",
-    "task_list",
-    "task_repeat_cancel",
-    "task_repeat_create",
-    "task_repeat_get",
-    "task_repeat_list",
-    "task_repeat_pause",
-    "task_repeat_resume",
-    "task_reschedule",
+    "task_read",
+    "task_write",
     "work_task_create",
     "write_file"
   ],
@@ -735,7 +669,7 @@
       "category": "preference"
     }
   ],
-  "other-thread/task_list": {
+  "other-thread/task_read": {
     "approvals": [],
     "status": "completed",
     "events": [
@@ -813,7 +747,6 @@
     "capability_status",
     "edit_file",
     "history_read",
-    "history_search",
     "list_directory",
     "memory_read",
     "memory_write",
@@ -824,18 +757,8 @@
     "recipe_save",
     "search_files",
     "shell_exec",
-    "task_ack",
-    "task_cancel",
-    "task_create",
-    "task_get",
-    "task_list",
-    "task_repeat_cancel",
-    "task_repeat_create",
-    "task_repeat_get",
-    "task_repeat_list",
-    "task_repeat_pause",
-    "task_repeat_resume",
-    "task_reschedule",
+    "task_read",
+    "task_write",
     "work_task_create",
     "write_file"
   ],
@@ -878,12 +801,12 @@
       "category": "preference"
     }
   ],
-  "tui/task_list": {
+  "tui/task_read": {
     "approvals": [
       {
-        "tool": "task_list",
-        "preview": "\nTool: task_list\nInput: {}\nAllow this call? [y/n] ",
-        "remember": "本次对话内不再询问 task_list"
+        "tool": "task_read",
+        "preview": "\nTool: task_read\nInput: {\"action\":\"list\"}\nAllow this call? [y/n] ",
+        "remember": "本次对话内不再询问 task_read"
       }
     ],
     "status": "completed",

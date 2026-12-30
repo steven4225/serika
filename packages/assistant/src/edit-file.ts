@@ -11,7 +11,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { TextDecoder } from "node:util";
 import type { DirectoryAccess } from "./directory-access.js";
 import { tool, type Tool } from "ai";
-import { DIRECTORY_FILE_INSTRUCTIONS, directoryFileExecution, directoryFileOutputSchema, type DirectoryFileFailure } from "./directory-file-tool.js";
+import { directoryFileExecution, directoryFileOutputSchema, type DirectoryFileFailure } from "./directory-file-tool.js";
 import { z } from "zod";
 import {
   abortReason,
@@ -317,7 +317,7 @@ export function createEditFileTool(access: DirectoryAccess, directory?: string):
       directory: z.string().optional(),
     });
   return tool({
-    description: "Replace exactly one literal occurrence in an existing UTF-8 text file below the configured workspace. Required argument names are path, oldText and newText (camelCase, not old_text/new_text). Read the current file first; oldText must match exactly once. No match or multiple matches is rejected before editing." + DIRECTORY_FILE_INSTRUCTIONS,
+    description: "Replace exactly one literal occurrence in an existing UTF-8 text file below the configured workspace. Required argument names are path, oldText and newText (camelCase, not old_text/new_text). Read the current file first; oldText must match exactly once. No match or multiple matches is rejected before editing.",
     inputSchema,
     outputSchema: directoryFileOutputSchema(editFileOutputSchema),
     execute: directoryFileExecution<z.infer<typeof inputSchema>, EditFileResult>({

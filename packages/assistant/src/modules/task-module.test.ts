@@ -116,37 +116,38 @@ describe("createTaskModule", () => {
     })], { notify() {} });
     try {
       assert.deepEqual(tools.map((t) => [t.metadata.name, t.metadata.risk, t.metadata.idempotent]), [
-        ["task_create", "write", false], ["task_list", "read", true], ["task_get", "read", true],
-        ["task_cancel", "write", true], ["task_reschedule", "write", true], ["task_ack", "write", true],
-        ["task_repeat_create", "write", false], ["task_repeat_list", "read", true], ["task_repeat_get", "read", true],
-        ["task_repeat_pause", "write", true], ["task_repeat_resume", "write", true], ["task_repeat_cancel", "write", true],
+        ["task_read", "read", true],
+        ["task_write", "write", false],
       ]);
       assert.ok(commands.has("task"));
       const card = (name: string, input: unknown) => host.toolPermissions.get(name)!.confirmation!({ toolName: name, input } as Parameters<NonNullable<ToolPermissionFacts["confirmation"]>>[0]);
-      assert.equal(card("task_create", { prompt: "x", runAt: "2026-09-12T01:00:00.000Z" }), undefined);
+      assert.equal(card("task_write", { action: "create", prompt: "x", runAt: "2026-09-12T01:00:00.000Z" }), undefined);
       const skill = { kind: "skill", source: "none", notification: "always", declarationVersion: 1, skillId: "brief", skillHash: "h1" };
-      assert.match(String(await card("task_create", { prompt: "x", runAt: "2026-09-12T01:00:00.000Z", arrangement: skill })), /飞书群.*已注册且正在运行/s);
+      assert.match(String(await card("task_write", { action: "create", prompt: "x", runAt: "2026-09-12T01:00:00.000Z", arrangement: skill })), /飞书群.*已注册且正在运行/s);
       status = async () => { throw new Error("down"); };
-      assert.match(String(await card("task_create", { prompt: "x", runAt: "2026-09-12T01:00:00.000Z", arrangement: skill })), /尚未注册.*Error: down/s);
-      const cancelled = await card("task_cancel", { id: "reminder" });
+      assert.match(String(await card("task_write", { action: "create", prompt: "x", runAt: "2026-09-12T01:00:00.000Z", arrangement: skill })), /尚未注册.*Error: down/s);
+      const cancelled = await card("task_write", { action: "cancel", id: "reminder" });
       assert.equal(typeof cancelled === "object" && cancelled !== null && "reminder" in cancelled && cancelled.reminder.action === "cancel", true);
+      assert.equal(card("task_read", { action: "list" }), undefined);
       assert.ok(host.instructions("task").endsWith(`Available schedule Skills: ${JSON.stringify([{ id: "brief", hash: "h1", description: "d".repeat(80) }])}`));
     } finally { host.dispose(); }
   });
 
   it("validates Skill pins, reminder arrangements, Todoist availability, RSS rejection, and post-save setup", async () => {
     const skillArr = { kind: "skill", source: "none", notification: "always", declarationVersion: 1, skillId: "brief", skillHash: "a".repeat(64) } as const;
-    for (const name of ["task_create", "task_repeat_create"]) {
-      const input = { prompt: "p", runAt: "2099-01-01T00:00:00Z", recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" } as const, arrangement: skillArr };
+    for (const action of ["create", "repeat_create"] as const) {
+      const input = action === "create"
+        ? { action, prompt: "p", runAt: "2099-01-01T00:00:00Z", arrangement: skillArr }
+        : { action, prompt: "p", recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" } as const, arrangement: skillArr };
       const unavail = setup();
-      assert.equal((await toolByName(unavail.tools, name).tool.execute!(input, ctx()) as { ok: boolean }).ok, false);
+      assert.equal((await toolByName(unavail.tools, "task_write").tool.execute!(input, ctx()) as { ok: boolean }).ok, false);
       assert.equal(unavail.calls.length, 0);
       const ok = setup({ create: async (v) => ({ ok: true, value: taskRecord({ arrangement: v.arrangement! }) }), createRecurring: async (v) => ({ ok: true, value: recurringRecord({ arrangement: v.arrangement! }) }) }, {
         checkSkillArrangement: async () => ({ ok: true, value: null }),
       });
-      assert.equal((await toolByName(ok.tools, name).tool.execute!(input, ctx()) as { ok: boolean }).ok, true);
+      assert.equal((await toolByName(ok.tools, "task_write").tool.execute!(input, ctx()) as { ok: boolean }).ok, true);
       const stale = setup({}, { checkSkillArrangement: async () => ({ ok: false, error: { code: "SKILL_CHANGED", message: "stale" } }) });
-      assert.equal((await toolByName(stale.tools, name).tool.execute!(input, ctx()) as { ok: boolean }).ok, false);
+      assert.equal((await toolByName(stale.tools, "task_write").tool.execute!(input, ctx()) as { ok: boolean }).ok, false);
     }
 
     const clock = { now: new Date("2026-09-11T01:00:00.000Z"), timeZone: "Asia/Shanghai" };
@@ -154,26 +155,26 @@ describe("createTaskModule", () => {
       create: async (i) => ({ ok: true, value: taskRecord({ prompt: i.prompt, arrangement: i.arrangement! }) }),
       createRecurring: async (i) => ({ ok: true, value: recurringRecord({ prompt: i.prompt, arrangement: i.arrangement! }) }),
     }, { now: () => clock.now, timeZone: clock.timeZone, afterArrangementSaved: async () => ({ enabled: true, ready: true }) });
-    const r1 = await toolByName(rem.tools, "task_create").tool.execute!({ prompt: "喝水", runAt: "2026-09-12T01:00:00Z", arrangement: reminder }, ctx()) as { readback: string };
+    const r1 = await toolByName(rem.tools, "task_write").tool.execute!({ action: "create", prompt: "喝水", runAt: "2026-09-12T01:00:00Z", arrangement: reminder }, ctx()) as { readback: string };
     assert.equal(r1.readback, reminderReadback("schedule", { prompt: "喝水", runAt: "2026-09-12T01:00:00Z", clock }));
-    const r2 = await toolByName(rem.tools, "task_repeat_create").tool.execute!({ prompt: "喝水", recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" }, arrangement: reminder }, ctx()) as { readback: string };
+    const r2 = await toolByName(rem.tools, "task_write").tool.execute!({ action: "repeat_create", prompt: "喝水", recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" }, arrangement: reminder }, ctx()) as { readback: string };
     assert.equal(r2.readback, "已定：每天 9:00 提醒喝水");
 
     // Todoist unavailable / check fails -> rejected before store write; RSS / invalid fields rejected
     for (const opts of [{}, { todoistPlanning: { available: true, check: async () => false } }, { todoistPlanning: { available: false, check: async () => { throw new Error("down"); } } }]) {
       const fx = setup({}, opts);
-      const res = await toolByName(fx.tools, "task_create").tool.execute!({ prompt: "d", runAt: "2026-09-12T01:00:00Z", arrangement: todoist }, ctx()) as { ok: boolean };
+      const res = await toolByName(fx.tools, "task_write").tool.execute!({ action: "create", prompt: "d", runAt: "2026-09-12T01:00:00Z", arrangement: todoist }, ctx()) as { ok: boolean };
       assert.equal(res.ok, false); assert.equal(fx.calls.length, 0);
     }
     const rssFx = setup({}, { todoistPlanning: { available: true } });
     for (const bad of [{ kind: "rss-digest", source: "existing-rss-binding", notification: "new-items", declarationVersion: 1 }, { ...reminder, source: "todoist-planning" }, { ...reminder, allowShell: true }]) {
-      assert.equal((await toolByName(rssFx.tools, "task_create").tool.execute!({ prompt: "x", runAt: "2026-09-12T01:00:00Z", arrangement: bad }, ctx()) as { ok: boolean }).ok, false);
+      assert.equal((await toolByName(rssFx.tools, "task_write").tool.execute!({ action: "create", prompt: "x", runAt: "2026-09-12T01:00:00Z", arrangement: bad }, ctx()) as { ok: boolean }).ok, false);
     }
     assert.equal(rssFx.calls.length, 0);
 
     // Service setup runs after commit; failure keeps warning without rolling back; reschedule checks readiness only
     const failSvc = setup({}, { afterArrangementSaved: async () => { throw new Error("launchd unavailable"); } });
-    const saved = await toolByName(failSvc.tools, "task_create").tool.execute!({ prompt: "喝水", runAt: "2026-09-12T01:00:00Z", arrangement: reminder }, ctx()) as { ok: boolean; service: { enabled: boolean; message?: string } };
+    const saved = await toolByName(failSvc.tools, "task_write").tool.execute!({ action: "create", prompt: "喝水", runAt: "2026-09-12T01:00:00Z", arrangement: reminder }, ctx()) as { ok: boolean; service: { enabled: boolean; message?: string } };
     assert.equal(saved.ok, true); assert.equal(saved.service.enabled, false);
     assert.match(saved.service.message ?? "", /launchd unavailable/);
 
@@ -182,39 +183,56 @@ describe("createTaskModule", () => {
       reschedule: async () => ({ ok: true, value: taskRecord({ arrangement: reminder }) }),
       resumeRecurring: async () => ({ ok: true, value: recurringRecord({ arrangement: reminder }) }),
     }, { afterArrangementSaved: async () => { enables++; return { enabled: true }; }, backgroundStatus: async () => { checks++; return { ready: false }; } });
-    await toolByName(statusFx.tools, "task_reschedule").tool.execute!({ id: "task-1", runAt: "2026-09-12T01:00:00Z" }, ctx());
-    await toolByName(statusFx.tools, "task_repeat_resume").tool.execute!({ id: "repeat-1" }, ctx());
+    await toolByName(statusFx.tools, "task_write").tool.execute!({ action: "reschedule", id: "task-1", runAt: "2026-09-12T01:00:00Z" }, ctx());
+    await toolByName(statusFx.tools, "task_write").tool.execute!({ action: "repeat_resume", id: "repeat-1" }, ctx());
     assert.equal(checks, 2); assert.equal(enables, 0);
 
     // Cancellation before save aborts; cancellation after save still settles service setup
     const beforeAc = new AbortController();
     const cancelBefore = setup({}, { todoistPlanning: { available: false, check: async () => { beforeAc.abort(new Error("stop")); return true; } } });
-    await assert.rejects(toolByName(cancelBefore.tools, "task_create").tool.execute!({ prompt: "d", runAt: "2026-09-12T01:00:00Z", arrangement: todoist }, ctx(beforeAc.signal)) as Promise<unknown>, /stop/);
+    await assert.rejects(toolByName(cancelBefore.tools, "task_write").tool.execute!({ action: "create", prompt: "d", runAt: "2026-09-12T01:00:00Z", arrangement: todoist }, ctx(beforeAc.signal)) as Promise<unknown>, /stop/);
     assert.equal(cancelBefore.calls.length, 0);
   });
 
-  it("routes task & recurring tools through store and validates recurrence schema", async () => {
+  it("routes task & recurring tools through store and validates flat action schemas", async () => {
     const signal = new AbortController().signal;
     const { tools, calls } = setup();
-    await toolByName(tools, "task_create").tool.execute!({ prompt: "p", runAt: "2026-09-12T01:00:00+00:00" }, ctx(signal));
-    await toolByName(tools, "task_list").tool.execute!({ inbox: true }, ctx(signal));
-    await toolByName(tools, "task_get").tool.execute!({ id: "task-1" }, ctx(signal));
-    await toolByName(tools, "task_cancel").tool.execute!({ id: "task-1" }, ctx(signal));
-    await toolByName(tools, "task_reschedule").tool.execute!({ id: "task-1", runAt: "2026-09-13T09:00:00+08:00" }, ctx(signal));
-    await toolByName(tools, "task_ack").tool.execute!({ id: "task-1" }, ctx(signal));
-    await toolByName(tools, "task_repeat_create").tool.execute!({ prompt: "p", recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" } }, ctx(signal));
-    await toolByName(tools, "task_repeat_list").tool.execute!({ status: "paused", limit: 5 }, ctx(signal));
-    await toolByName(tools, "task_repeat_get").tool.execute!({ id: "repeat-1" }, ctx(signal));
-    await toolByName(tools, "task_repeat_pause").tool.execute!({ id: "repeat-1" }, ctx(signal));
-    await toolByName(tools, "task_repeat_resume").tool.execute!({ id: "repeat-1" }, ctx(signal));
-    await toolByName(tools, "task_repeat_cancel").tool.execute!({ id: "repeat-1" }, ctx(signal));
+    await toolByName(tools, "task_write").tool.execute!({ action: "create", prompt: "p", runAt: "2026-09-12T01:00:00+00:00" }, ctx(signal));
+    await toolByName(tools, "task_read").tool.execute!({ action: "list", inbox: true }, ctx(signal));
+    await toolByName(tools, "task_read").tool.execute!({ action: "get", id: "task-1" }, ctx(signal));
+    await toolByName(tools, "task_write").tool.execute!({ action: "cancel", id: "task-1" }, ctx(signal));
+    await toolByName(tools, "task_write").tool.execute!({ action: "reschedule", id: "task-1", runAt: "2026-09-13T09:00:00+08:00" }, ctx(signal));
+    await toolByName(tools, "task_write").tool.execute!({ action: "ack", id: "task-1" }, ctx(signal));
+    await toolByName(tools, "task_write").tool.execute!({ action: "repeat_create", prompt: "p", recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" } }, ctx(signal));
+    await toolByName(tools, "task_read").tool.execute!({ action: "repeat_list", status: "paused", limit: 5 }, ctx(signal));
+    await toolByName(tools, "task_read").tool.execute!({ action: "repeat_get", id: "repeat-1" }, ctx(signal));
+    await toolByName(tools, "task_write").tool.execute!({ action: "repeat_pause", id: "repeat-1" }, ctx(signal));
+    await toolByName(tools, "task_write").tool.execute!({ action: "repeat_resume", id: "repeat-1" }, ctx(signal));
+    await toolByName(tools, "task_write").tool.execute!({ action: "repeat_cancel", id: "repeat-1" }, ctx(signal));
     assert.deepEqual(calls.map((c) => c.method), [
       "create", "list", "get", "cancel", "reschedule", "acknowledge",
       "createRecurring", "listRecurring", "getRecurring", "pauseRecurring", "resumeRecurring", "cancelRecurring",
     ]);
-    const schema = toolByName(tools, "task_repeat_create").tool.inputSchema as unknown as { safeParse(v: unknown): { success: boolean } };
-    assert.equal(schema.safeParse({ prompt: "w", recurrence: { kind: "weekly", weekday: 1, time: "09:00", utcOffset: "+08:00" } }).success, true);
-    assert.equal(schema.safeParse({ prompt: "w", recurrence: { kind: "weekly", weekday: 8, time: "09:00", utcOffset: "+08:00" } }).success, false);
+    const readSchema = toolByName(tools, "task_read").tool.inputSchema as unknown as { safeParse(v: unknown): { success: boolean } };
+    const writeSchema = toolByName(tools, "task_write").tool.inputSchema as unknown as { safeParse(v: unknown): { success: boolean } };
+    assert.equal(readSchema.safeParse({ action: "list", status: "pending" }).success, true);
+    assert.equal(readSchema.safeParse({ action: "list", status: "paused" }).success, false);
+    assert.equal(readSchema.safeParse({ action: "list", id: "task-1" }).success, false);
+    assert.equal(readSchema.safeParse({ action: "repeat_list", status: "active" }).success, true);
+    assert.equal(readSchema.safeParse({ action: "repeat_list", status: "pending" }).success, false);
+    assert.equal(readSchema.safeParse({ action: "repeat_list", inbox: true }).success, false);
+    assert.equal(readSchema.safeParse({ action: "get" }).success, false);
+    assert.equal(readSchema.safeParse({ action: "get", id: "t1", limit: 1 }).success, false);
+    assert.equal(readSchema.safeParse({ action: "repeat_get", id: "r1", status: "active" }).success, false);
+    assert.equal(writeSchema.safeParse({ action: "repeat_create", prompt: "w", recurrence: { kind: "weekly", weekday: 1, time: "09:00", utcOffset: "+08:00" } }).success, true);
+    assert.equal(writeSchema.safeParse({ action: "repeat_create", prompt: "w", recurrence: { kind: "weekly", weekday: 8, time: "09:00", utcOffset: "+08:00" } }).success, false);
+    assert.equal(writeSchema.safeParse({ action: "create", prompt: "p", runAt: "2026-09-12T01:00:00Z", id: "t1" }).success, false);
+    assert.equal(writeSchema.safeParse({ action: "create", prompt: "p", runAt: "2026-09-12T01:00:00Z", recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" } }).success, false);
+    assert.equal(writeSchema.safeParse({ action: "repeat_create", prompt: "p", runAt: "2026-09-12T01:00:00Z", recurrence: { kind: "daily", time: "09:00", utcOffset: "+08:00" } }).success, false);
+    assert.equal(writeSchema.safeParse({ action: "reschedule", id: "t1" }).success, false);
+    assert.equal(writeSchema.safeParse({ action: "reschedule", id: "t1", runAt: "2026-09-12T01:00:00Z", prompt: "x" }).success, false);
+    assert.equal(writeSchema.safeParse({ action: "cancel", id: "t1", runAt: "2026-09-12T01:00:00Z" }).success, false);
+    assert.equal(writeSchema.safeParse({ action: "ack" }).success, false);
   });
 
   it("handles /task and /task repeat commands, errors, reschedule confirmation, and malformed syntax", async () => {
@@ -239,6 +257,7 @@ describe("createTaskModule", () => {
     assert.match(fx.notifications[10] ?? "", /Latest task: task-latest/);
 
     const prompt = formatTaskRescheduleConfirmation({ id: "task-1", runAt: "2026-09-13T09:00:00+08:00" }, { ok: true, value: taskRecord() });
+    assert.match(prompt, /Tool: task_write \(reschedule\)/);
     assert.match(prompt, /store rechecks task status under its lock/);
 
     const bad = setup();

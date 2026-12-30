@@ -520,7 +520,7 @@ describe("AssistantController lifecycle, receipts & WorkTasks", () => {
     const preview = deferred<string | undefined>();
     const conf = createToolConfirmation(new PassThrough(), { prompt: () => preview.promise, generateId: () => "ap-async" });
     const c2 = createAssistantController(appWith({ toolConfirmation: conf }));
-    const dec = conf.beforeToolExecute({ toolName: "task_reschedule", toolCallId: "c", input: {}, definition: { id: PRIMARY_AGENT_ID } as AgentDefinition, signal: new AbortController().signal });
+    const dec = conf.beforeToolExecute({ toolName: "task_write", toolCallId: "c", input: { action: "reschedule" }, definition: { id: PRIMARY_AGENT_ID } as AgentDefinition, signal: new AbortController().signal });
     assert.equal(c2.getSnapshot().pendingApproval?.approvalId, "ap-async");
     assert.equal(c2.getSnapshot().pendingApproval?.preview, "");
     assert.equal(c2.confirm({ approvalId: "stale", decision: "allow" }), false);

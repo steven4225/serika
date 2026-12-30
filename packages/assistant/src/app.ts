@@ -824,7 +824,7 @@ export async function createRuntimeApp(options: RuntimeAppOptions): Promise<Runt
         },
         input => taskReadApproval?.allows({
           agentId: input.definition.id, directory: projectDirectory,
-          toolName: input.toolName, registeredTool: registeredTools.find(entry => entry.metadata.name === input.toolName),
+          toolName: input.toolName, toolInput: input.input, registeredTool: registeredTools.find(entry => entry.metadata.name === input.toolName),
         }) === true,
       ],
       toolRisk: name => tools.metadata(name)?.risk,

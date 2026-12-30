@@ -21,7 +21,7 @@ export function fileToolReceipt(toolName: string, output: unknown): FileToolRece
 }
 
 export interface ToolRow {
-  kind: "tool"; key: string; toolCallId: string; runId?: string; inputPath?: string; inputCommand?: string; inputCwd?: string;
+  kind: "tool"; key: string; toolCallId: string; runId?: string; inputAction?: string; inputPath?: string; inputCommand?: string; inputCwd?: string;
   fileContent?: { text: string; truncated: boolean }; fileChange?: { before?: string; after: string; truncated: boolean };
   errorCode?: string; recordedAt?: string; historical?: true; toolName: string; status: ToolRowStatus; outcomeSource?: "full";
   receipt?: FileToolReceipt; reminder?: { readback: string; backgroundReady?: boolean }; detail?: string;
@@ -87,11 +87,14 @@ function withShellFields(row: ToolRow, output: unknown): ToolRow {
   };
 }
 
-function toolInputFields(toolName: string, input: unknown): Pick<ToolRow, "inputPath" | "inputCommand" | "inputCwd" | "fileChange"> {
+function toolInputFields(toolName: string, input: unknown): Pick<ToolRow, "inputAction" | "inputPath" | "inputCommand" | "inputCwd" | "fileChange"> {
   if (typeof input !== "object" || input === null) return {};
+  const action = (input as { action?: unknown }).action;
+  const actionField = typeof action === "string" && action.length > 0 ? { inputAction: action } : {};
   if (toolName === "shell_exec" || toolName === "terminal_exec") {
     const { command, cwd } = input as { command?: unknown; cwd?: unknown };
     return {
+      ...actionField,
       ...(typeof command === "string" && command.length > 0 ? { inputCommand: command } : {}),
       ...(typeof cwd === "string" && cwd.length > 0 ? { inputCwd: cwd } : {}),
     };
@@ -102,6 +105,7 @@ function toolInputFields(toolName: string, input: unknown): Pick<ToolRow, "input
   const before = toolName === "edit_file" && typeof oldText === "string" ? oldText : undefined;
   const preview = (text: string) => text.slice(0, 4_000).replace(/[\uD800-\uDBFF]$/u, "");
   return {
+    ...actionField,
     ...(typeof path === "string" && path.length > 0 ? { inputPath: path } : {}),
     ...(after !== undefined ? {
       fileChange: { after: preview(after), ...(before !== undefined ? { before: preview(before) } : {}), truncated: after.length > 4_000 || (before?.length ?? 0) > 4_000 },

@@ -190,7 +190,8 @@ describe("personal tasks, scheduled items, and composer handoffs", () => {
     assert.equal(nextComposerText("草稿还在", planScheduleContinueHandoff({ title: "喝水", family: "reminder" }, "")), "草稿还在");
     assert.equal(workTaskRows([mkTask("task_hidden_1", "起床提醒", 11)])[0]?.title, "起床提醒");
     assert.equal(presentReminderConfirmation({ reminder: { action: "reschedule", time: "10:00", repeat: "不重复", subject: "喝水" } })?.title.startsWith("调整提醒"), true);
-    assert.equal(presentReminderReply("已定：喝水", { toolName: "task_create", status: "failed" }).primary, "这次提醒没有设成。");
+    assert.equal(presentReminderReply("已定：喝水", { toolName: "task_write", inputAction: "create", status: "failed" }).primary, "这次提醒没有设成。");
+    assert.equal(presentReminderReply("已改到：明天 10:00", { toolName: "task_write", inputAction: "reschedule", status: "failed" }).primary, "这次提醒没有改成。");
   });
 });
 
