@@ -2,7 +2,7 @@
   "nothing enabled, temporary Thread": [],
   "temporary directory, no workspace, control characters": [],
   "enabled without stores": [],
-  "no checkpoint saved, empty task lists": [
+  "empty task lists": [
     {
       "primary": "未确认终态记录：",
       "detail": null
@@ -24,9 +24,7 @@
       "detail": null
     }
   ],
-  "active checkpoint from another Thread with more than three next actions": [],
-  "completed checkpoint from this Thread without a phase": [],
-  "checkpoint read error and task results": [
+  "task results": [
     {
       "primary": "未确认终态记录（仅展示前 5 条，另有未展示）：",
       "detail": null
@@ -56,7 +54,7 @@
       "detail": null
     }
   ],
-  "thrown checkpoint error and task store errors": [
+  "task store errors": [
     {
       "primary": "未确认终态记录：读取失败（TASK_FILE_INVALID: broken tasks）。",
       "detail": null
@@ -70,7 +68,7 @@
       "detail": null
     }
   ],
-  "non-Error throws from both stores": [
+  "non-Error throws from task store": [
     {
       "primary": "未确认终态记录：读取失败（读取失败）。",
       "detail": null

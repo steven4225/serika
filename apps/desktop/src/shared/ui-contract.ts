@@ -61,7 +61,6 @@ export type UiState =
   | { kind: "idle" }
   | { kind: "running"; runId: string | null; phase: RunPhase; background?: true; source?: "telegram" }
   | { kind: "compacting" }
-  | { kind: "resuming" }
   | { kind: "command"; name: string };
 
 export interface PendingApproval {
@@ -101,7 +100,7 @@ export interface AppInfo {
   threadId: string; temporaryThread: boolean; directory: string; temporaryDirectory: boolean;
   workspaceRoot: string | null; projectDirectory: string | null; project?: Project | null;
   authorizedDirectories: readonly DirectoryAuthorization[]; tuiMode: boolean; commands: string[];
-  hasResume: boolean; totalTimeoutMs: number; shellTimeoutMs: number;
+  totalTimeoutMs: number; shellTimeoutMs: number;
   memory: { enabled: boolean; autoConsolidate: boolean }; workTasks: boolean;
 }
 

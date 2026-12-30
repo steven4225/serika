@@ -296,7 +296,6 @@ const CAPABILITY_LABELS: Record<string, [string, string]> = {
   pomodoro: ["番茄钟", "开始、查看和取消专注计时。"],
   "read-file": ["工作区文件", "读取、创建和编辑已授权目录内的文件。"],
   memory: ["长期记忆", "记住你的偏好与事实，在之后的对话中按需引用。"],
-  checkpoint: ["项目快照", "保存工作意图，通过 /resume 核对 Git 现状。"],
   task: ["定时任务", "创建提醒与定期安排，由后台服务处理到期事项。"],
   todoist: ["Todoist", "查询外部待办任务。"],
   terminal: ["本地终端控制", "连接本机 CLI 与固定 Herdr 终端会话，按任务范围授权操作。"],
@@ -1068,7 +1067,7 @@ export function BackupPanel({ busy }: { busy: boolean }) {
       <strong>核对恢复范围</strong>
       <p>来源工作区：{preview.originWorkspace}</p>
       <p>{preview.createdAt} · {preview.threads} 个对话 · {preview.files} 个数据文件</p>
-      <p className="hint">包含：{preview.stores.map((name) => ({ "memory.json": "记忆", "tasks.json": "安排", "work-tasks.json": "工作任务", "checkpoint.json": "快照", "rss.json": "RSS", "dreaming.json": "经验方法" })[name] ?? name).join("、") || "已保存的对话与回执"}。创建独立副本、不覆盖原数据，也不带入凭据；旧单次排期取消、重复排期暂停，不恢复授权或连接。</p>
+      <p className="hint">包含：{preview.stores.map((name) => ({ "memory.json": "记忆", "tasks.json": "安排", "work-tasks.json": "工作任务", "rss.json": "RSS", "dreaming.json": "经验方法" })[name] ?? name).join("、") || "已保存的对话与回执"}。创建独立副本、不覆盖原数据，也不带入凭据；旧单次排期取消、重复排期暂停，不恢复授权或连接。</p>
       <div className="actions">
         <button type="button" className="btn-primary" disabled={busy || working} onClick={() => void perform("restore")}>确认范围并选择保存位置</button>
         <button type="button" className="btn-secondary" disabled={working} onClick={() => setPreview(null)}>取消</button>

@@ -1,14 +1,5 @@
 import { assistantDataPaths } from "./data-paths.js";
 import type { UIMessage } from "ai";
-import {
-  createCheckpointStore,
-  CHECKPOINT_INJECTION_MAX_BYTES,
-  type WorkspaceCheckpointStore,
-} from "./checkpoint-store.js";
-import {
-  checkpointContextMessageBytes,
-  createCheckpointContextMessage,
-} from "./checkpoint-context.js";
 import { type ScopedMemoryStore } from "./memory-types.js";
 import { createMemoryStore } from "./memory-v7-store.js";
 import { readMemorySnapshot, createMemorySnapshotMessage } from "./memory-snapshot.js";
@@ -28,7 +19,6 @@ export interface TaskWorkerSnapshotContext {
 
 export interface TaskWorkerContextSources {
   memoryStore: ScopedMemoryStore;
-  checkpointStore: WorkspaceCheckpointStore;
   taskStore: TaskStore;
   now?: () => Date;
 }
@@ -63,17 +53,6 @@ export async function loadTaskWorkerContext(
   const memorySelection = await readMemorySnapshot(sources.memoryStore, signal, new Date(observedAt));
   const memories = memorySelection.entries;
 
-  const checkpointResult = await sources.checkpointStore.getCurrent(signal);
-  if (!checkpointResult.ok) throw readFailure(checkpointResult.error);
-  const checkpoint = checkpointResult.current;
-  if (checkpoint !== null &&
-      checkpointContextMessageBytes(checkpoint) > CHECKPOINT_INJECTION_MAX_BYTES) {
-    throw readFailure({
-      code: "CHECKPOINT_TOO_LARGE",
-      message: `Current checkpoint exceeds the ${CHECKPOINT_INJECTION_MAX_BYTES}-byte context limit`,
-    });
-  }
-
   const inboxResult = await sources.taskStore.list({
     inbox: true,
     status: "attention",
@@ -96,13 +75,11 @@ export async function loadTaskWorkerContext(
           memory: memories.length === 0 ? "no matching workspace memories" : `${memories.length} selected active workspace entries follow`,
           memorySelection: { ...memorySelection, entries: undefined },
           memoryTruncated: memorySelection.truncated,
-          checkpoint: checkpoint === null ? "none" : `saved version ${checkpoint.version} follows`,
           attentionInbox,
         }),
       ].join("\n"),
     }],
   }];
-  if (checkpoint !== null) referenceMessages.push(createCheckpointContextMessage(checkpoint));
   referenceMessages.push(createMemorySnapshotMessage(memorySelection, null));
   return { referenceMessages };
 }
@@ -113,7 +90,6 @@ export function createTaskWorkerContextLoader(
 ): (task: TaskRecord, signal: AbortSignal) => Promise<TaskWorkerSnapshotContext> {
   const sources = {
     memoryStore: createMemoryStore(assistantDataPaths(dataDirectory).memory, null),
-    checkpointStore: createCheckpointStore(assistantDataPaths(dataDirectory).checkpoint),
     taskStore,
   };
   return (task, signal) => loadTaskWorkerContext(sources, task, signal);

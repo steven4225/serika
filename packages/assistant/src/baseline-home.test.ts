@@ -7,7 +7,6 @@ import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 import { MockLanguageModelV3 } from "ai/test";
 import { createRuntimeApp } from "./app.js";
-import type { CheckpointSnapshot } from "./checkpoint-store.js";
 import { formatHome, readHomeSnapshot, renderHome, type HomeOptions } from "./home.js";
 import type { TaskListInput, TaskListV3, TaskStoreResult, TaskSummaryV3 } from "./task-store.js";
 
@@ -27,25 +26,10 @@ const base: HomeOptions = {
   threadId: "thread-new",
   temporaryDirectory: false,
   temporaryThread: false,
-  checkpointEnabled: false,
   taskEnabled: false,
   now: new Date("2026-09-24T00:00:00.000Z"),
   timeZone: "Asia/Shanghai",
 };
-
-function checkpoint(overrides: Partial<CheckpointSnapshot> = {}): CheckpointSnapshot {
-  return {
-    id: "cp-1", version: 1, status: "active", goal: "完成 M7", currentPhase: "验证 Home", summary: "项目进度摘要",
-    completed: [], inProgress: [], nextActions: ["核对真实任务"], blockers: [], artifacts: [],
-    source: { threadId: "thread-old" }, createdAt: "2026-09-23T00:00:00.000Z", updatedAt: "2026-09-24T00:00:00.000Z",
-    ...overrides,
-  };
-}
-
-function withoutPhase(value: CheckpointSnapshot): CheckpointSnapshot {
-  const { currentPhase: _phase, ...rest } = value;
-  return rest;
-}
 
 function task(overrides: Partial<TaskSummaryV3>): TaskSummaryV3 {
   return { id: "t", status: "pending", promptPreview: "喝水", runAt: "2026-09-24T01:00:00Z", finishedAt: null,
@@ -70,29 +54,19 @@ const SCENARIOS: ReadonlyArray<readonly [name: string, options: HomeOptions]> = 
   ["nothing enabled, temporary Thread", { ...base, temporaryThread: true }],
   ["temporary directory, no workspace, control characters", { ...base, workspaceRoot: null, temporaryDirectory: true,
     modelAlias: "deep\tseek\x1b[31m", modelId: "model\nid", threadId: "thread\x07id", directory: "/tmp/a  b" }],
-  ["enabled without stores", { ...base, checkpointEnabled: true, taskEnabled: true }],
-  ["no checkpoint saved, empty task lists", { ...base, checkpointEnabled: true, taskEnabled: true,
-    checkpointStore: { getCurrent: async () => ({ ok: true, current: null }) },
+  ["enabled without stores", { ...base, taskEnabled: true }],
+  ["empty task lists", { ...base, taskEnabled: true,
     taskStore: tasks({ ok: true, value: { truncated: false, tasks: [] } }, { ok: true, value: { truncated: false, tasks: [] } }) }],
-  ["active checkpoint from another Thread with more than three next actions", { ...base, checkpointEnabled: true,
-    checkpointStore: { getCurrent: async () => ({ ok: true, current: checkpoint({ source: { threadId: "other\nthread" },
-      nextActions: ["一", "二", "三", "四", "五"] }) }) } }],
-  ["completed checkpoint from this Thread without a phase", { ...base, checkpointEnabled: true,
-    checkpointStore: { getCurrent: async () => ({ ok: true, current: withoutPhase(checkpoint({ version: 2, status: "completed", goal: "完成 M7 验收",
-      source: { threadId: "thread-new" } })) }) } }],
-  ["checkpoint read error and task results", { ...base, checkpointEnabled: true, taskEnabled: true,
-    checkpointStore: { getCurrent: async () => ({ ok: false, error: { code: "CHECKPOINT_FILE_INVALID", message: "broken\nfile" } }) },
+  ["task results", { ...base, taskEnabled: true,
     taskStore: tasks({ ok: true, value: { truncated: true, tasks: [
       task({ id: "done", status: "completed", promptPreview: "\x1b[31m喝水\x1b[0m", resultPreview: "Run 结束" }),
       task({ id: "bad", status: "pending", settlement: "failed", promptPreview: "整理", error: { code: "MODEL_TIMEOUT", messagePreview: "超时" } }),
       task({ id: "stop", status: "pending", settlement: "interrupted", promptPreview: "计划", error: { code: "INTERRUPTED", messagePreview: "中断" } }),
     ] } }, { ok: true, value: { truncated: false, tasks: [task({ id: "next", status: "pending", promptPreview: "开会" })] } }) }],
-  ["thrown checkpoint error and task store errors", { ...base, checkpointEnabled: true, taskEnabled: true,
-    checkpointStore: { getCurrent: async () => { throw new Error("invalid checkpoint"); } },
+  ["task store errors", { ...base, taskEnabled: true,
     taskStore: tasks({ ok: false, error: { code: "TASK_FILE_INVALID", message: "broken tasks" } } as TaskStoreResult<TaskListV3>,
       { ok: false, error: { code: "TASK_FILE_INVALID", message: "broken tasks" } } as TaskStoreResult<TaskListV3>) }],
-  ["non-Error throws from both stores", { ...base, checkpointEnabled: true, taskEnabled: true,
-    checkpointStore: { getCurrent: async () => { throw "nope"; } },
+  ["non-Error throws from task store", { ...base, taskEnabled: true,
     taskStore: { list: async () => { throw 42; } } }],
 ];
 
@@ -126,7 +100,7 @@ describe("v2 pilot baseline: CLI Home text", () => {
       const workspace = join(root, "workspace");
       await mkdir(workspace);
       const configPath = join(root, "config.json");
-      await writeFile(configPath, JSON.stringify({ version: 2, authorizedDirectories: [{ path: workspace, access: "readwrite" }], modules: { checkpoint: { enabled: true }, task: { enabled: true } } }));
+      await writeFile(configPath, JSON.stringify({ version: 2, authorizedDirectories: [{ path: workspace, access: "readwrite" }], modules: { task: { enabled: true } } }));
       const output = new PassThrough();
       let written = "";
       output.on("data", chunk => { written += String(chunk); });

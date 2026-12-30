@@ -23,7 +23,7 @@ const info = (): AppInfo => ({
   entryMode: "test", configPath: "/fixture/config.json", threadId, directory: "/fixture/transcripts",
   workspaceRoot: "/fixture/workspace", projectDirectory: "/fixture/workspace", authorizedDirectories: [{ path: "/fixture/workspace", access: "readwrite" }],
   modelAlias: "mock", modelId: "UI fixture", temporaryThread: false, temporaryDirectory: false, identitySource: "saved",
-  computer: { enabled: false, allowedBundleIds: [] }, tuiMode: true, commands: [], hasResume: false,
+  computer: { enabled: false, allowedBundleIds: [] }, tuiMode: true, commands: [],
   totalTimeoutMs: 600000, shellTimeoutMs: 300000, memory: { enabled: memoryEnabled, autoConsolidate: memoryEnabled }, workTasks: true,
   modules: ["read-file", "web", "computer", "memory", "task", "pomodoro", "shell"].map(id => ({ id, enabled: id === "memory" ? memoryEnabled : id !== "computer" })),
 });

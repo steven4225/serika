@@ -154,10 +154,8 @@ export class RuntimeBridge {
       tuiMode: this.#app.tuiMode,
       commands: [...new Set([
         ...(this.#app.commands ? [...this.#app.commands.keys()] : []),
-        ...(this.#app.resume ? ["resume"] : []),
         "skills", "hooks", "skill",
       ])].sort(),
-      hasResume: this.#app.resume !== undefined,
       totalTimeoutMs: cfg?.totalTimeoutMs ?? 120_000,
       shellTimeoutMs: cfg?.shellTimeoutMs ?? 30_000,
       memory: { enabled: cfg?.enabled.memory === true && this.#app.memoryStore !== undefined, autoConsolidate },

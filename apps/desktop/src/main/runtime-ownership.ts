@@ -614,7 +614,6 @@ export async function prepareRecoveryProfile(options: {
         memory: { enabled: true, autoConsolidate: false },
         shell: { enabled: false },
         task: { enabled: true },
-        checkpoint: { enabled: true },
         pomodoro: { enabled: true },
       },
     });

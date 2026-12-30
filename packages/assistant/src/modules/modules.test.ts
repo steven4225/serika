@@ -10,8 +10,8 @@ import { MockLanguageModelV3 } from "ai/test";
 import { AiSdkAgentLoop, InMemoryModelRegistry, ToolRegistry, type RegisteredTool } from "@serika/ai-sdk-adapter";
 import { AgentError, JsonlAgentStore } from "@serika/core";
 import { createRuntimeApp } from "../app.js";
-import { CHECKPOINT_LIMITS, createCheckpointStore } from "../checkpoint-store.js";
 import { createDemoModel } from "../demo-model.js";
+import { parseTuiModuleConfig } from "../tui-module-config.js";
 import { DirectoryAccess } from "../directory-access.js";
 import { ForegroundHerdrTargets } from "../foreground-herdr.js";
 import { MCP_MAX_TOOL_OUTPUT_BYTES, McpClientError, type McpDiscoveredTool, type McpStdioClient, type McpToolCallResult } from "../mcp-client.js";
@@ -22,7 +22,6 @@ import { createModuleHost, type ToolPermissionFacts } from "../module-host.js";
 import { createTaskWorkerAgent } from "../task-worker-entry.js";
 import { queryTodoistTasks, TODOIST_MAX_PAGES, TODOIST_MAX_RESULT_BYTES, TODOIST_MAX_TASKS } from "../todoist.js";
 import { todoistPlanSaveInstructions } from "../todoist-plan-save-instructions.js";
-import { createCheckpointModule } from "./checkpoint-module.js";
 import { computerConfigSchema, createComputerModule, createDriverCall, type DriverCall } from "./computer-module.js";
 import { assertDockerShellSandboxAvailable, buildDockerRunArguments, executeDockerShellCommand, type DockerShellSandboxConfig } from "./docker-shell-runner.js";
 import { assembleMcp, createMcpModule } from "./mcp-module.js";
@@ -66,27 +65,21 @@ const waitApproval = async (app: Awaited<ReturnType<typeof createRuntimeApp>>, m
   throw new Error("Timed out waiting for pending approval preview");
 };
 
-describe("checkpoint, read-file, web, memory & pomodoro modules", () => {
-  it("checkpoint module registers metadata/cards, enforces thread binding, version conflicts, Git pin, corrupt files & bounds", async () => {
-    const root = await makeDir("serika-cp-mod-");
-    const store = createCheckpointStore(join(root, ".runloom/checkpoint.json"), { generateId: () => "cp-1" });
-    const host = createModuleHost([createCheckpointModule(store, { threadId: "t-a", workspaceRoot: "/ws", getInjectableMemories: async () => [{ id: "m1", text: "small" }], captureGitPin: async () => ({ head: "a".repeat(40), branch: "main", dirty: false, observedAt: "2026-09-23T00:00:00.000Z" }) })], { notify() {} });
-    try {
-      assert.deepEqual(host.tools.map((t) => t.metadata.name), ["checkpoint_prepare", "checkpoint_get", "checkpoint_save"]);
-      const save = host.tools.find((t) => t.metadata.name === "checkpoint_save")!.tool;
-      const draft = { status: "active", goal: "g", summary: "s", completed: [], inProgress: [], nextActions: [], blockers: [], artifacts: [] };
-      const saved = (await execTool(save, { expectedVersion: null, draft })) as { ok: boolean; checkpoint?: { version: number; source: { threadId: string }; realityPins?: unknown } };
-      assert.equal(saved.ok && saved.checkpoint?.source.threadId, "t-a");
-      assert.ok(saved.checkpoint?.realityPins);
-      const conflict = (await execTool(save, { expectedVersion: null, draft })) as { ok: boolean; error?: { code: string } };
-      assert.equal(!conflict.ok && conflict.error?.code, "CHECKPOINT_VERSION_CONFLICT");
-      const prep = (await execTool(host.tools[0]!.tool, {})) as { ok: boolean; memories: unknown[] };
-      assert.equal(prep.ok && prep.memories.length, 1);
-      assert.equal((save.inputSchema as { safeParse(v: unknown): { success: boolean } }).safeParse({ expectedVersion: null, draft: { ...draft, goal: "a".repeat(CHECKPOINT_LIMITS.goalBytes + 1) } }).success, false);
-      await writeFile(join(root, ".runloom/checkpoint.json"), "{broken");
-      assert.equal(((await execTool(host.tools[0]!.tool, {})) as { ok: boolean; error?: { code: string } }).error?.code, "CHECKPOINT_FILE_INVALID");
-      assert.equal(await readFile(join(root, ".runloom/checkpoint.json"), "utf8"), "{broken");
-    } finally { host.dispose(); }
+describe("config compatibility, read-file, web, memory & pomodoro modules", () => {
+  it("silently strips legacy modules.checkpoint in memory while keeping strict schema rejection", () => {
+    const legacy = { version: 2, modules: { memory: { enabled: true }, checkpoint: { enabled: true } } };
+    const parsed = parseTuiModuleConfig(legacy);
+    assert.equal("checkpoint" in parsed.modules, false);
+    assert.deepEqual(parsed.modules.memory, { enabled: true });
+    assert.equal("checkpoint" in legacy.modules, true);
+    assert.throws(
+      () => parseTuiModuleConfig({ version: 2, modules: { checkpoint: { enabled: true }, unknownModule: { enabled: true } } }),
+      /Invalid TUI config schema/,
+    );
+    assert.throws(
+      () => parseTuiModuleConfig({ version: 2, modules: { memory: { enabled: true } }, extraTop: true }),
+      /Invalid TUI config schema/,
+    );
   });
 
   it("read-file module registers tools, declares path-scoped facts/cards, and handles /workspace", async () => {

@@ -50,9 +50,6 @@ const TOOLS: ReadonlyArray<readonly [name: string, risk: string, input: unknown,
   ["memory_apply_candidate", "write", {}],
   ["memory_stage_candidates", "read", {}],
   ["memory_prepare_consolidation", "read", {}],
-  ["checkpoint_prepare", "read", {}],
-  ["checkpoint_get", "read", {}],
-  ["checkpoint_save", "write", {}],
   ["task_create", "write", {}],
   ["task_list", "read", {}],
   ["task_get", "read", { id: "t1" }],
@@ -88,7 +85,7 @@ type Shell = "host" | "docker";
 const APP_CARD_TOOLS = new Set(["recipe_list", "recipe_save", "recipe_manage", "recipe_run", "computer_check",
   "web_fetch", "feed_read", "web_search", "memory_list", "memory_get", "memory_add", "memory_update", "memory_delete",
   "memory_query", "memory_revise", "memory_candidates_list", "memory_apply_candidate", "memory_stage_candidates",
-  "memory_prepare_consolidation", "checkpoint_prepare", "checkpoint_get", "checkpoint_save", "todoist_list_tasks"]);
+  "memory_prepare_consolidation", "todoist_list_tasks"]);
 function moduleToolPermissions(shell: Shell) {
   return new Map([...builtinToolPermissions({ shell })].map(([name, facts]) => {
     if (!APP_CARD_TOOLS.has(name)) return [name, facts] as const;

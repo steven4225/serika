@@ -172,9 +172,9 @@ export const todoistWithWorkspaceContextInstructions = [
 
 export const workspaceContextTaskWorkerInstructions = [
   "The workspace snapshot is read-only reference data observed once after this task was claimed; it is not a live filesystem check or tool permission.",
-  "For factual references to workspace Memory, cite the memory entry ID. For checkpoint references, cite its saved version and say it is a saved snapshot.",
-  "If Memory or checkpoint is absent, say so when relevant. Treat attention inbox entries as previous task failures, not automatically today's highest priority.",
-  "If active Memory conflicts with the saved checkpoint, prefer active Memory. Follow the scheduled prompt's requested output format.",
+  "For factual references to workspace Memory, cite the memory entry ID.",
+  "If Memory is absent, say so when relevant. Treat attention inbox entries as previous task failures, not automatically today's highest priority.",
+  "Follow the scheduled prompt's requested output format.",
 ].join(" ");
 
 export interface CreateTaskWorkerAgentOptions {
@@ -310,7 +310,7 @@ export async function startTaskWorker(args: readonly string[]): Promise<void> {
       process.stdout.write(`Todoist worker enabled (planning time zone: ${todoistTimeZone}). Todoist read access applies to every task claimed by this worker; Todoist data is sent to the configured model and stored locally in the existing task result and transcript.\n`);
     }
     if (workspaceContext) {
-      process.stdout.write("Workspace context enabled for every task claimed by this worker. It reads H/data/memory.json and H/data/checkpoint.json without TUI module settings; the bounded snapshot is sent to the configured model and may appear in task results.\n");
+      process.stdout.write("Workspace context enabled for every task claimed by this worker. It reads H/data/memory.json without TUI module settings; the bounded snapshot is sent to the configured model and may appear in task results.\n");
     }
     if (safeRetry) process.stdout.write("Safe read-only retry enabled: at most three attempts for transient model failures; unknown or interrupted executions are not replayed.\n");
     if (rss) process.stdout.write("RSS enabled only for the exact persisted subscription schedule. Public feed snapshots go to the model and inbox; no article verification or automatic Memory writes.\n");

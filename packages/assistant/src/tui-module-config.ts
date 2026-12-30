@@ -34,7 +34,7 @@ export class ComputerDriverUnavailableError extends Error {
 }
 
 export const BUILTIN_MODULE_IDS = [
-  "pomodoro", "read-file", "memory", "checkpoint", "task", "todoist", "shell", "web", "computer", "terminal",
+  "pomodoro", "read-file", "memory", "task", "todoist", "shell", "web", "computer", "terminal",
 ] as const;
 export type BuiltinModuleId = (typeof BUILTIN_MODULE_IDS)[number];
 
@@ -173,7 +173,6 @@ const tuiModuleConfigSchema = z.object({
     pomodoro: moduleToggleSchema.optional(),
     "read-file": moduleToggleSchema.optional(),
     memory: z.object({ enabled: z.boolean(), autoConsolidate: z.boolean().optional() }).strict().optional(),
-    checkpoint: moduleToggleSchema.optional(),
     task: moduleToggleSchema.optional(),
     todoist: todoistModuleConfigSchema.optional(),
     shell: z.object({
@@ -257,7 +256,6 @@ export interface TuiModuleConfig {
     pomodoro?: { enabled: boolean } | undefined;
     "read-file"?: { enabled: boolean } | undefined;
     memory?: { enabled: boolean; autoConsolidate?: boolean | undefined } | undefined;
-    checkpoint?: { enabled: boolean } | undefined;
     task?: { enabled: boolean } | undefined;
     todoist?: { enabled: boolean; timeZone?: string | undefined } | undefined;
     shell?: { enabled: boolean; sandbox?: DockerShellSandboxConfig | undefined; timeoutMs?: number | undefined } | undefined;
@@ -284,7 +282,7 @@ function assertWorkspaceRequirement(
   errorMessage: string,
   dataDirectory?: string,
 ): void {
-  const needsWorkspace = enabled["read-file"] || enabled.checkpoint || enabled.shell || enabled.terminal ||
+  const needsWorkspace = enabled["read-file"] || enabled.shell || enabled.terminal ||
     (!dataDirectory && (enabled.memory || enabled.task));
   if (needsWorkspace && workspace === undefined) throw new Error(errorMessage);
 }
@@ -374,7 +372,8 @@ export async function readTuiModuleConfig(configPath: string): Promise<TuiModule
 }
 
 export function parseTuiModuleConfig(value: unknown, configPath?: string): TuiModuleConfig {
-  if (typeof value === "object" && value !== null) {
+  let candidate: unknown = value;
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
     if ("version" in value && value.version === 1) throw new ConfigUpgradeRequiredError(configPath);
     const autonomyHasOldField = [
       "desktopAutonomy" in value ? value.desktopAutonomy : undefined,
@@ -385,8 +384,12 @@ export function parseTuiModuleConfig(value: unknown, configPath?: string): TuiMo
     if ("workspace" in value || autonomyHasOldField || (typeof memory === "object" && memory !== null && "writePolicy" in memory)) {
       throw new Error("Legacy TUI config fields require the offline home importer before startup");
     }
+    if (typeof modules === "object" && modules !== null && !Array.isArray(modules) && "checkpoint" in modules) {
+      const { checkpoint: _ignoredLegacyCheckpoint, ...restModules } = modules as Record<string, unknown>;
+      candidate = { ...value, modules: restModules };
+    }
   }
-  const parsed = tuiModuleConfigSchema.safeParse(value);
+  const parsed = tuiModuleConfigSchema.safeParse(candidate);
   if (!parsed.success) throw new Error("Invalid TUI config schema");
   return parsed.data;
 }
@@ -430,7 +433,7 @@ async function resolveConfiguredMode(args: AssistantAssembly, configPath: string
   if (config.authorizedDirectories === undefined) {
     assertWorkspaceRequirement(
       enabled, requestedProjectDirectory,
-      "TUI config requires projectDirectory when read-file, memory, checkpoint, task, or shell is enabled",
+      "TUI config requires projectDirectory when read-file, memory, task, or shell is enabled",
       args.dataDirectory,
     );
   }

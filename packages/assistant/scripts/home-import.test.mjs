@@ -26,8 +26,9 @@ async function fixture() {
     excludedSources: [], progress: [], suppressed: [], importReceipts: [], library: {revision:0,folders:[],documents:[]} });
   document.library.documents.push({ id: 'doc', title: '项目', folderId: null, entryIds: [document.entries[1].id], scope: { kind: 'workspace' } });
   await writeFile(join(workspace, '.runloom/memory.json'), encoded(document));
+  await writeFile(join(workspace, '.runloom/checkpoint.json'), encoded({ schemaVersion: 1, current: null, history: [] }));
   await writeFile(join(source, 'config.json'), encoded({ version: 1, workspace, desktopAutonomy: { workspaceRoot: workspace },
-    modules: { memory: { enabled: true, autoConsolidate: false, writePolicy: 'review', semantic: { enabled: false } }, shell: { enabled: true } } }));
+    modules: { memory: { enabled: true, autoConsolidate: false, writePolicy: 'review', semantic: { enabled: false } }, checkpoint: { enabled: true }, shell: { enabled: true } } }));
   await mkdir(join(source, 'transcripts/no-commit'));
   await writeFile(join(source, 'transcripts/no-commit/execution-records.json'), encoded({version:1,runs:[]}));
   await writeFile(join(source, 'identity.json'), encoded({ version: 2, profiles: [{ configPath: join(source, 'runloom.json'), workspaceRoot: workspace,
@@ -57,6 +58,8 @@ test('dry-run, full private backup/rehearsal/rollback, offline read and exact re
     const config = JSON.parse(await readFile(join(f.home, 'config.json')));
     assert.equal(config.workspace, undefined); assert.equal(config.desktopAutonomy, undefined); assert.equal(config.modules.memory.writePolicy, undefined);
     assert.equal(config.modules.memory.autoConsolidate, false); assert.equal(config.modules.shell.enabled, false);
+    assert.equal(config.modules.checkpoint, undefined);
+    await assert.rejects(readFile(join(f.home, 'data/checkpoint.json')), { code: 'ENOENT' });
     const imported = { value: validateLegacyV6MemoryDocument(JSON.parse(await readFile(join(f.home, 'data/memory.json'), 'utf8'))) }; assert.equal(imported.value.entries.length, 2);
     const identity = JSON.parse(await readFile(join(f.home, 'desktop/desktop-identity.json')));
     assert.equal(identity.profiles[0].activeThreadId, 't'); assert.equal(identity.profiles[0].threads[0].transcriptDirectory, join(f.home, 'transcripts/t'));

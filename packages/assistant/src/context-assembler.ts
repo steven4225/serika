@@ -7,8 +7,6 @@ import { MODEL_TIME_ZONE } from "./task-instructions.js";
 /** Fixed slots precede conversation; all other slots travel with their user message. */
 export const REFERENCE_SLOTS = [
   "task-time",
-  "resume",
-  "checkpoint",
   "memory",
   "learned-skills",
   "work-task",
@@ -251,7 +249,7 @@ export interface ModelContextRoutes {
 /**
  * Chooses what each agent sees:
  * - dreaming: only its latest reflection batch (never older batches of its Thread);
- * - text Skill: only its current invocation, no conversation/Memory/checkpoint;
+ * - text Skill: only its current invocation, no conversation/Memory;
  * - automatic consolidation: only the current user message (the host already
  *   supplied exact sources; no other chat, summary or tool result is an input);
  * - other agents: their complete host-supplied messages;

@@ -412,11 +412,20 @@ describe("DesktopRuntime, foreground autonomy, project/home isolation, and Runti
       await mkdir(ws);
       await mkdir(join(ws2, ".git"), { recursive: true });
       const cfgPath = join(root, "config.json");
+      const noWsCfg = defaultDesktopConfig() as { modules: Record<string, { enabled?: boolean }> };
+      assert.equal("checkpoint" in noWsCfg.modules, false);
+      assert.equal("read-file" in noWsCfg.modules, false);
+      assert.equal(noWsCfg.modules.shell?.enabled, false);
+      const wsCfg = defaultDesktopConfig("/abs/workspace") as { modules: Record<string, { enabled?: boolean }> };
+      assert.equal("checkpoint" in wsCfg.modules, false);
+      assert.deepEqual(wsCfg.modules["read-file"], { enabled: true });
+      assert.equal(wsCfg.modules.shell?.enabled, true);
+
       const baseCfg = {
         version: 2,
         projectDirectory: ws,
         authorizedDirectories: [{ path: ws, access: "readwrite" }],
-        modules: { memory: { enabled: false }, shell: { enabled: true }, pomodoro: { enabled: true }, checkpoint: { enabled: true }, task: { enabled: true } },
+        modules: { memory: { enabled: false }, shell: { enabled: true }, pomodoro: { enabled: true }, task: { enabled: true } },
         contextCompaction: defaultContextBudget(),
         models: {
           activePreset: "cc-32k",

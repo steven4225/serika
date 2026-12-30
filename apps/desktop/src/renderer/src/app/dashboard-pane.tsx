@@ -1,9 +1,8 @@
 import { Search, Settings2 } from "lucide-react";
 import React, { type MutableRefObject, type RefObject } from "react";
 import { createTaskNoticeDismissals, type AppInfo } from "../../../shared/ui-contract.js";
-import { commandError, HomeBody, Identity, type BriefContinueTarget, type RuntimeStore } from "./runtime-store.js";
+import { commandError, Identity, type BriefContinueTarget, type RuntimeStore } from "./runtime-store.js";
 import { MemoryPanel, MemorySetup } from "../formal-memories.js";
-import type { homeView as toHomeView } from "../home-view.js";
 import { Icon } from "../icons.js";
 import {
   AutonomySetting, BackupPanel, BuildIdentityPanel, CapabilitiesPanel, ComputerConnectionSetting, ContextPanel,
@@ -55,7 +54,6 @@ export interface DashboardPaneProps {
   readonly records: RecordsState;
   readonly recordDetail: RecordDetailState;
   readonly traceFocusTool: string | null;
-  readonly homeView: ReturnType<typeof toHomeView>;
   readonly briefFeeds: TodayBriefFeeds;
   readonly workTasks: ReturnType<typeof useWorkTasks>;
   readonly taskDraft: string;
@@ -190,9 +188,6 @@ export function DashboardPane(p: DashboardPaneProps) {
                 <Identity info={info} />
                 <dl className="session-facts"><dt>配置</dt><dd>{info.configPath ?? "未指定"}</dd><dt>工作区</dt><dd>{info.workspaceRoot ?? "未配置"}</dd><dt>对话记录</dt><dd>{info.directory}</dd></dl>
               </section>
-              <details className="card"><summary>已保存的项目进度</summary><button className="btn-secondary" disabled={busy} onClick={() => void window.runloom.home().then((res) => {
-                if (!res.ok) setError(commandError(res));
-              }).catch(() => setError("概览读取失败"))}>刷新</button><HomeBody view={p.homeView} /></details>
               <h2 className="settings-section">版本与备份</h2>
               <BuildIdentityPanel info={info.build} />
               <BackupPanel busy={busy} />

@@ -23,7 +23,6 @@ import { MockLanguageModelV3 } from "ai/test";
 import { InMemoryAgentStore, JsonlAgentStore, type RunHandle, type RunRequest, type RunResult } from "@serika/core";
 import { createRuntimeApp } from "./app.js";
 import { createAssistantController } from "./assistant-controller.js";
-import { createCheckpointStore } from "./checkpoint-store.js";
 import { createDemoModel } from "./demo-model.js";
 import { acquireFlock, tryAcquireFlock } from "./flock.js";
 import { MEMORY_CONTEXT_MAX_BYTES, selectInjectableMemoryEntries } from "./memory-types.js";
@@ -790,7 +789,6 @@ describe("TaskWorker CLI, Todoist, context, health, service & notifications", ()
     let rev = 1;
     const snap = await loadTaskWorkerContext({
       memoryStore: { async list() { return { ok: true, entries: [{ id: "w", revision: rev, text: `M10 rev ${rev}`, enabled: true }] }; } } as ReturnType<typeof createMemoryStore>,
-      checkpointStore: { async getCurrent() { return { ok: true, current: null }; } } as ReturnType<typeof createCheckpointStore>,
       taskStore: attentionStore, now: () => new Date("2026-10-01T00:00:00Z"),
     }, claimed, new AbortController().signal);
     rev = 2;

@@ -103,7 +103,7 @@ describe("static TUI startup check (--check)", () => {
           JSON.stringify({
             version: 2,
             authorizedDirectories: [{ path: workspace, access: "readwrite" }],
-            modules: { memory: { enabled: true, autoConsolidate: true }, checkpoint: { enabled: true }, task: { enabled: true } },
+            modules: { memory: { enabled: true, autoConsolidate: true }, task: { enabled: true } },
             automation,
           }),
         );
@@ -135,7 +135,7 @@ describe("static TUI startup check (--check)", () => {
       const okSnap = await checkTuiStartup(["--home", join(cwd, "home"), "missing-transcripts", "--thread", "personal", "--config", config], { cwd, env: {} });
       assert.equal(readinessExitCode(okSnap), 0);
       assert.match(okSnap.checks.find((c) => c.id === "automation")!.message, /2 registered Skills; 0 enabled Hook rules/);
-      assert.match(okSnap.checks.find((c) => c.id === "data-locations")!.message, /memory\.json.*checkpoint\.json.*tasks\.json/s);
+      assert.match(okSnap.checks.find((c) => c.id === "data-locations")!.message, /memory\.json.*tasks\.json/s);
       assert.equal(okSnap.model.connectivity, "not_checked");
       assert.deepEqual(await directorySnapshot(cwd), beforeOk);
 

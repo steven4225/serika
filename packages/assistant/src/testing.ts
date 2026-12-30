@@ -13,10 +13,7 @@ export { createTaskDesktopNotifier } from "./task-worker-entry.js";
 export { createTaskWorkerHealthWriter } from "./task-worker-health.js";
 export { createWorkTaskStore } from "./work-task-store.js";
 export { AUTO_CONSOLIDATION_SOURCE } from "./consolidation.js";
-export { createCheckpointStore } from "./checkpoint-store.js";
-export type { CheckpointDraft } from "./checkpoint-store.js";
 export { createModuleHost } from "./module-host.js";
-export { createCheckpointModule } from "./modules/checkpoint-module.js";
 export { createReadFileModule } from "./modules/read-file-module.js";
 export { createTaskModule } from "./modules/task-module.js";
 export { reminderConfirmation } from "./reminder-speech.js";
@@ -34,9 +31,7 @@ import { createModuleHost as createHostForFacts, type ToolPermissionFacts } from
 import { createComputerModule as computerForFacts } from "./modules/computer-module.js";
 import { createMemoryStore as memoryStoreForFacts } from "./memory-v7-store.js";
 import { createMemoryModule as memoryForFacts } from "./modules/memory-module.js";
-import { createCheckpointModule as checkpointForFacts } from "./modules/checkpoint-module.js";
 import { createTodoistModule as todoistForFacts } from "./modules/todoist-module.js";
-import { createCheckpointStore as checkpointStoreForFacts } from "./checkpoint-store.js";
 import { createPomodoroModule as pomodoroForFacts } from "./modules/pomodoro-module.js";
 import { createReadFileModule as readFileForFacts } from "./modules/read-file-module.js";
 import { createRecipeModule as recipesForFacts } from "./modules/recipe-module.js";
@@ -66,7 +61,6 @@ export function builtinToolPermissions(options: { shell?: "host" | "docker" } = 
     webForFacts({ searchEnabled: true, feedEnabled: true }),
     computerForFacts({ enabled: true, executable: "/facts/cua-driver", allowedBundleIds: ["com.example.App"] }),
     memoryForFacts(memoryStore, getMessages, { threadId: "facts", workspaceRoot: "." }),
-    checkpointForFacts(checkpointStoreForFacts(join(".", ".runloom/checkpoint.json")), { threadId: "facts", workspaceRoot: "." }),
     todoistForFacts({ apiToken: "facts", timeZone: "UTC" }),
   ], { notify() {} });
   host.dispose();

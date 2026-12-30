@@ -135,7 +135,7 @@ const TOOL_NAMES: Record<string, string> = {
   terminal_exec: "控制本地终端", recipe_list: "查看命令配方", recipe_save: "登记命令配方", recipe_run: "运行命令配方", recipe_manage: "管理命令配方", web_fetch: "读取网页", web_search: "搜索网页", feed_read: "读取订阅",
   memory_add: "保存记忆", memory_update: "更新记忆", task_create: "创建提醒", work_task_create: "保存工作任务",
   task_reschedule: "调整提醒", task_cancel: "取消提醒", task_repeat_create: "重复提醒", task_repeat_cancel: "取消重复提醒",
-  task_repeat_pause: "暂停重复提醒", task_repeat_resume: "恢复重复提醒", checkpoint_save: "保存进度",
+  task_repeat_pause: "暂停重复提醒", task_repeat_resume: "恢复重复提醒",
   thread_list: "查找对话", thread_switch: "切换对话",
 };
 const TOOL_STATUS_LABELS: Record<ToolRow["status"], string> = {

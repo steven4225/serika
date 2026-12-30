@@ -1,4 +1,3 @@
-import type { WorkspaceCheckpointStore } from "./checkpoint-store.js";
 import type { TaskStore, TaskSummaryV3 } from "./task-store.js";
 
 export interface HomeOptions {
@@ -9,9 +8,7 @@ export interface HomeOptions {
   threadId: string;
   temporaryDirectory: boolean;
   temporaryThread: boolean;
-  checkpointEnabled: boolean;
   taskEnabled: boolean;
-  checkpointStore?: Pick<WorkspaceCheckpointStore, "getCurrent">;
   taskStore?: Pick<TaskStore, "list">;
   now?: Date;
   timeZone?: string;
@@ -34,7 +31,7 @@ export interface HomeTask {
 }
 
 export interface HomeSection {
-  kind: "checkpoint" | "git" | "tasks";
+  kind: "tasks";
   title: string;
   summary: string;
   items: HomeItem[];
@@ -59,8 +56,6 @@ export interface HomeSnapshot {
 const oneLine = (value: string) =>
   value.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x1f\x7f-\x9f]/g, " ").replace(/\s+/g, " ").trim();
 const errorText = (error: unknown) => error instanceof Error ? oneLine(error.message) : "读取失败";
-const GIT_HINT_SUMMARY = "本页未重新核对 Git；输入 /resume 查看当前变化。checkpoint 的 pin 不是当前 HEAD。";
-const item = (text: string): HomeItem => ({ kind: "item", text, bullet: false });
 const bullet = (text: string): HomeItem => ({ kind: "item", text, bullet: true });
 const note = (text: string): HomeItem => ({ kind: "note", text, bullet: false });
 const listNote = (taskList: "inbox" | "pending", text: string): HomeItem => ({ ...note(text), taskList });
@@ -79,33 +74,6 @@ function taskItem(task: TaskSummaryV3): HomeItem {
     ...bullet(`${fields.status} · ${fields.id} · ${fields.prompt} · runAt ${fields.runAt}${fields.detail !== null ? ` · ${fields.detail}` : ""}`),
     task: fields,
   };
-}
-
-async function checkpointSections(options: HomeOptions): Promise<HomeSection[]> {
-  const progress = (summary: string, items: HomeItem[] = []) => section("checkpoint", "项目进度", summary, items);
-  if (!options.checkpointEnabled) return [progress("checkpoint 未启用。")];
-  if (!options.checkpointStore) return [progress("checkpoint store 不可用。")];
-  try {
-    const result = await options.checkpointStore.getCurrent();
-    if (!result.ok) return [progress(`读取失败（${result.error.code}: ${oneLine(result.error.message)}）。`)];
-    const current = result.current;
-    if (!current) return [progress("尚无保存的 checkpoint。"), section("git", "Git", GIT_HINT_SUMMARY)];
-    const sameThread = current.source.threadId === options.threadId;
-    const items = [
-      item(`目标：${oneLine(current.goal)}`),
-      ...(current.currentPhase ? [item(`阶段：${oneLine(current.currentPhase)}`)] : []),
-      item(`保存时间：${oneLine(current.updatedAt)}`),
-      item(`来源 Thread：${oneLine(current.source.threadId)}${sameThread ? "（当前 Thread）" : "（与当前 Thread 不同；不是这段对话的续接）"}`),
-      ...current.nextActions.slice(0, 3).map(action => item(`下一步：${oneLine(action)}`)),
-      ...(current.nextActions.length > 3 ? [note(`另有 ${current.nextActions.length - 3} 条下一步未展示。`)] : []),
-    ];
-    return [
-      progress(`${current.status === "completed" ? "上次完成的 checkpoint" : `checkpoint ${current.status}`} · v${current.version}`, items),
-      section("git", "Git", GIT_HINT_SUMMARY),
-    ];
-  } catch (error) {
-    return [progress(`读取失败（${errorText(error)}）。`)];
-  }
 }
 
 async function taskSection(options: HomeOptions): Promise<HomeSection> {
@@ -153,8 +121,8 @@ export async function readHomeSnapshot(options: HomeOptions): Promise<HomeSnapsh
       temporaryDirectory: options.temporaryDirectory,
       temporaryThread: options.temporaryThread,
     },
-    sections: [...(await checkpointSections(options)), await taskSection(options)],
-    entries: ["/modules", ...(options.checkpointEnabled ? ["/resume"] : []), ...(options.taskEnabled ? ["/task inbox"] : [])],
+    sections: [await taskSection(options)],
+    entries: ["/modules", ...(options.taskEnabled ? ["/task inbox"] : [])],
   };
 }
 
@@ -171,7 +139,7 @@ export function formatHome(snapshot: HomeSnapshot): string {
     ...(identity.temporaryThread ? ["注意：Thread ID 为本次临时生成；重启不会自动回到这段对话。"] : []),
   ];
   for (const current of snapshot.sections) {
-    if (current.kind !== "git") lines.push("");
+    lines.push("");
     lines.push(`${current.title}：${current.summary}`);
     lines.push(...current.items.map(entry => `  ${entry.bullet ? "- " : ""}${entry.text}`));
   }

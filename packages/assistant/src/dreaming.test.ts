@@ -13,7 +13,6 @@ import { AiSdkAgentLoop, InMemoryModelRegistry, ToolRegistry } from "@serika/ai-
 import { createRuntimeApp, type RuntimeApp } from "./app.js";
 import { createAssistantController, type AssistantController } from "./assistant-controller.js";
 import { scheduleRegisteredSkill } from "./automation-scheduling.js";
-import { createCheckpointStore } from "./checkpoint-store.js";
 import { DirectoryAccess } from "./directory-access.js";
 import { createDreamingRunner } from "./dreaming-runner.js";
 import { createDreamingService, isExperienceProcessed, rollbackDreamingToV2, validateDreamingDocument, type DreamingBatch, type DreamingResult } from "./dreaming.js";
@@ -710,7 +709,7 @@ describe("skill catalog, hooks, scheduled skills & plan-save", () => {
     await writeFile(join(dir, "skill.json"), JSON.stringify({ version: 1, id, description: "Skill", kind, tools: kind === "text" ? [] : ["memory_prepare_consolidation", "memory_stage_candidates"], limits: { maxSteps: kind === "text" ? 1 : 3 } }));
     await writeFile(join(dir, "SKILL.md"), "SKILL_MARKER: Summarize supplied text only.");
     const configPath = join(root, "config.json");
-    await writeFile(configPath, JSON.stringify({ version: 2, authorizedDirectories: [{ path: ws, access: "readwrite" }], modules: { task: { enabled: true }, memory: { enabled: true, autoConsolidate: true }, checkpoint: { enabled: true } }, automation: { skills: [{ id, directory: dir }], hooks } }));
+    await writeFile(configPath, JSON.stringify({ version: 2, authorizedDirectories: [{ path: ws, access: "readwrite" }], modules: { task: { enabled: true }, memory: { enabled: true, autoConsolidate: true } }, automation: { skills: [{ id, directory: dir }], hooks } }));
     return { root, ws, dir, id, configPath };
   }
 
@@ -742,13 +741,12 @@ describe("skill catalog, hooks, scheduled skills & plan-save", () => {
     try {
       await ctrl.runs.list();
       assert.ok((await app.memoryStore!.add({ scope: { kind: "user" }, text: "MEM_PRIV", pinned: true })).ok);
-      assert.ok((await createCheckpointStore(join(f.ws, ".runloom/checkpoint.json")).saveNextVersion({ expectedVersion: null, sourceThreadId: "o", draft: { status: "active", goal: "CP_PRIV", summary: "CP_PRIV", completed: [], inProgress: [], nextActions: [], blockers: [], artifacts: [] } })).ok);
       await app.store.save("o", [{ id: "h", role: "user", parts: [{ type: "text", text: "HIST_PRIV" }] }]);
       assert.ok((await ctrl.run("chat")).ok); await settle(ctrl);
       assert.equal(obs.length, 2);
       const sp = JSON.stringify(obs[1]!.prompt);
       assert.match(sp, /SKILL_MARKER/);
-      assert.doesNotMatch(sp, /MEM_PRIV|CP_PRIV|HIST_PRIV/);
+      assert.doesNotMatch(sp, /MEM_PRIV|HIST_PRIV/);
       assert.deepEqual(obs[1]!.tools ?? [], []);
 
       // Schedule pinned Skill + verify replay, validation & worker execution without global data

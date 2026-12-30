@@ -166,7 +166,7 @@ export function createPermissionExtension(output: Writable, options: {
             output.write("用 /permissions forget <编号> 撤回单条。扩大目录请在桌面「持久目录授权」添加绝对路径并保存，单次批准不能扩大目录。\n");
           }
         }
-        output.write("Shell 的下一 Run 授权只在 Docker sandbox 模式可用；host 模式在同一工作目录及其子目录批准一次后于当前任务内沿用，桌面可显式开启工作区自主执行。Shell、memory、checkpoint、Todoist、task 不受持久文件授权影响。\n");
+        output.write("Shell 的下一 Run 授权只在 Docker sandbox 模式可用；host 模式在同一工作目录及其子目录批准一次后于当前任务内沿用，桌面可显式开启工作区自主执行。Shell、memory、Todoist、task 不受持久文件授权影响。\n");
       },
     });
   }
