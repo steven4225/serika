@@ -48,8 +48,6 @@ export const BUILTIN_READ_ONLY_IDEMPOTENT_TOOLS = new Set([
   "feed_read",
   "pomodoro_status",
   "todoist_list_tasks",
-  "checkpoint_prepare",
-  "checkpoint_get",
   "recipe_list",
   "task_list",
   "task_get",

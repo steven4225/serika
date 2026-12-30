@@ -14,7 +14,6 @@ import {
   writeBriefContinue,
 } from "../app/runtime-store.js";
 import { MemoryPanel, selectMemoryTab } from "../formal-memories.js";
-import { EMPTY_HOME_VIEW } from "../home-view.js";
 import {
   PersonalTool,
   clipboardImageFiles,
@@ -256,7 +255,7 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     assert.equal(settingsRouteForInitial("modules"), "advanced");
     assert.equal(settingsRefreshNeedsRemount({ reason: "modules" }), false);
     assert.equal(settingsRefreshNeedsRemount({ reason: "modules", configurationError: "err" }), true);
-    const modIds = ["pomodoro", "read-file", "memory", "checkpoint", "task", "todoist", "terminal", "shell", "web", "computer"];
+    const modIds = ["pomodoro", "read-file", "memory", "task", "todoist", "terminal", "shell", "web", "computer"];
     const allMods = modIds.map((id) => ({ id, enabled: false }));
     for (const id of modIds) {
       assert.deepEqual(SETTINGS_ROUTES.filter((r) => modulesForSettingsRoute(r, allMods).some((m) => m.id === id)), [settingsRouteForModule(id)]);
@@ -269,7 +268,6 @@ describe("personal Today brief, settings routes, spotlight search, header contro
       appearance: "light", onAppearance: noop, output: "", showOutput: false, setShowOutput: noop,
       memoryRefresh: 0, contextRefresh: 0, automationRefresh: 0,
       records: { status: "ready", runs: [] }, recordDetail: { status: "idle" }, traceFocusTool: null,
-      homeView: { empty: true, sections: [] } as unknown as DashboardPaneProps["homeView"],
       briefFeeds: offFeeds,
       workTasks: { enabled: true, tasks: [], task: null, loading: false, acting: false, locked: false, error: null, notice: null, creationDraft: null, draftReady: true, draftError: null, reread: noop, retryDrafts: noop, select: noop, create: async () => false } as unknown as DashboardPaneProps["workTasks"],
       taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, taskResultFocus: null,
@@ -395,7 +393,6 @@ describe("personal Today brief, settings routes, spotlight search, header contro
       modelAlias: "mock",
       tuiMode: true,
       commands: ["skills"],
-      hasResume: false,
       totalTimeoutMs: 120_000,
       shellTimeoutMs: 30_000,
       memory: { enabled: true, autoConsolidate: false },
@@ -416,7 +413,7 @@ describe("personal Today brief, settings routes, spotlight search, header contro
       appearance: "light", onAppearance: noop, output: "", showOutput: false, setShowOutput: noop,
       memoryRefresh: 0, contextRefresh: 0, automationRefresh: 0,
       records: { status: "idle" }, recordDetail: { status: "idle" }, traceFocusTool: null,
-      homeView: EMPTY_HOME_VIEW, briefFeeds: offFeeds,
+      briefFeeds: offFeeds,
       workTasks: { tasks: [], task: null, loading: false, error: null, acting: false, select: noop } as never,
       taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, taskResultFocus: null,
       threadDrafts: new Map(), pageTitle: "高级", pageDescription: "数据位置、上下文、执行诊断、版本与备份。",
@@ -615,7 +612,7 @@ describe("personal Today brief, settings routes, spotlight search, header contro
         appearance: "light", onAppearance: noop, output: "", showOutput: false, setShowOutput: noop,
         memoryRefresh: 0, contextRefresh: 0, automationRefresh: 0,
         records: { status: "idle" }, recordDetail: { status: "idle" }, traceFocusTool: null,
-        homeView: EMPTY_HOME_VIEW, briefFeeds: offFeeds,
+        briefFeeds: offFeeds,
         workTasks: { tasks: [], task: null, loading: false, error: null, acting: false, select: noop } as never,
         taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, taskResultFocus: null,
         threadDrafts: new Map(), pageTitle: "通知与后台", pageDescription: "定时安排与后台提醒。",
@@ -639,7 +636,6 @@ describe("personal Today brief, settings routes, spotlight search, header contro
       modelAlias: "mock",
       tuiMode: true,
       commands: [],
-      hasResume: false,
       totalTimeoutMs: 120_000,
       shellTimeoutMs: 30_000,
       memory: { enabled: true, autoConsolidate: false },
@@ -958,7 +954,7 @@ describe("personal Today brief, settings routes, spotlight search, header contro
       appearance: "light", onAppearance: noop, output: "", showOutput: false, setShowOutput: noop,
       memoryRefresh: 0, contextRefresh: 0, automationRefresh: 0,
       records: { status: "idle" }, recordDetail: { status: "idle" }, traceFocusTool: null,
-      homeView: EMPTY_HOME_VIEW, briefFeeds: offFeeds,
+      briefFeeds: offFeeds,
       workTasks: { tasks: [task], task: null, loading: false, error: null, acting: false, select: (id: string) => selectedTaskIds.push(id) } as never,
       taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, taskResultFocus: null,
       threadDrafts: new Map(), pageTitle: "", pageDescription: "",

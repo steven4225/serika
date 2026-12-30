@@ -98,7 +98,6 @@ export async function checkAssistantStartup(
       const paths = assistantDataPaths(resolve(cwd, args.dataDirectory));
       const dataFiles = [
         config.enabled.memory ? `memory ${paths.memory}` : null,
-        config.enabled.checkpoint ? `checkpoint ${paths.checkpoint}` : null,
         config.enabled.task ? `tasks ${paths.tasks}` : null,
       ].filter((value): value is string => value !== null);
       if (dataFiles.length > 0) {

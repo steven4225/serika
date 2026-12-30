@@ -7,14 +7,12 @@ import {
   userMessageClock,
   type ToolConfirmation,
   type TuiCommand,
-  type TuiResume,
 } from "@serika/assistant";
 
 type Runtime = { run<TContext>(request: RunRequest<TContext>): Promise<RunHandle> };
 type TuiState =
   | { kind: "idle" }
-  | { kind: "running"; handle: RunHandle }
-  | { kind: "resuming"; controller: AbortController };
+  | { kind: "running"; handle: RunHandle };
 
 const isTTY = (stream: Readable | Writable): boolean => (stream as Readable & { isTTY?: boolean }).isTTY === true;
 const positiveSafeInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
@@ -29,7 +27,6 @@ export interface RunTuiOptions {
   output?: Writable;
   generateId?: () => string;
   toolConfirmation?: ToolConfirmation;
-  resume?: TuiResume;
   renderHome?: () => Promise<void>;
   commands?: ReadonlyMap<string, TuiCommand>;
   registerNotificationRedraw?: (redraw: () => void) => void;
@@ -130,20 +127,6 @@ function formatCompletedAction(event: Extract<AgentEvent, { type: "tool.call.com
     return `${toolName}: ${verb} ${res.entry.id}，版本 ${res.entry.revision}`;
   }
 
-  if (toolName === "checkpoint_save") {
-    const res = output as { ok?: unknown; checkpoint?: { id?: unknown; version?: unknown; status?: unknown } | null };
-    const cp = res.checkpoint;
-    if (
-      res.ok === true &&
-      cp &&
-      typeof cp.id === "string" &&
-      cp.id.length > 0 &&
-      positiveSafeInt(cp.version) &&
-      (cp.status === "active" || cp.status === "paused" || cp.status === "completed")
-    ) {
-      return `checkpoint_save: 已保存工作进度 ${cp.id}，版本 ${cp.version}，状态 ${cp.status}`;
-    }
-  }
   return undefined;
 }
 
@@ -284,12 +267,6 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
       stopRequestReason = undefined;
       return;
     }
-    if (state.kind === "resuming") {
-      state.controller.abort(new DOMException("Git inspection cancelled", "AbortError"));
-      if (announce) output.write("\nCancelling Git inspection...\n");
-      stopRequestReason = undefined;
-      return;
-    }
     if (!runStarting) readline.close();
   };
 
@@ -339,14 +316,9 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
         parts: [{ type: "text", text }],
         metadata: { ...userMessageClock(), memoryProjectId: options.projectId ?? null },
       };
-      options.resume?.beginRun();
-      try {
-        await executeRun(options.agentId, userMessage, undefined, () => {
-          runStarted = true;
-        });
-      } finally {
-        options.resume?.endRun();
-      }
+      await executeRun(options.agentId, userMessage, undefined, () => {
+        runStarted = true;
+      });
     } catch (error) {
       output.write(`\n\n${runStarted ? "Run could not finish" : "Run could not start"}: ${String(error)}\n\n`);
     } finally {
@@ -360,42 +332,6 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
 
   const dispatchCommand = async (line: string): Promise<void> => {
     const { name, args } = commandParts(line);
-    if (name === "resume" && options.resume !== undefined) {
-      if (args.trim() !== "") {
-        output.write("\n[resume] Usage: /resume\n");
-        return;
-      }
-      if (state.kind !== "idle" || runStarting) {
-        output.write("\nBusy: wait for the current operation to finish.\n");
-        return;
-      }
-      options.resume.clear();
-      const controller = new AbortController();
-      state = { kind: "resuming", controller };
-      output.write("\nInspecting Git reality...\n");
-      const task = (async () => {
-        try {
-          const message = await options.resume!.inspect(controller.signal);
-          if (controller.signal.aborted) {
-            options.resume!.clear();
-            output.write("\n[resume] Cancelled.\n");
-          } else {
-            output.write(`\n[resume] ${message}\n`);
-          }
-        } catch (error) {
-          options.resume!.clear();
-          output.write(controller.signal.aborted ? "\n[resume] Cancelled.\n" : `\n[resume] Failed: ${String(error)}\n`);
-        } finally {
-          if (state.kind === "resuming" && state.controller === controller) state = { kind: "idle" };
-          if (state.kind === "idle" && isTTY(input) && !inputClosed && !runStarting && !dispatchingCommand) {
-            readline.prompt();
-          }
-        }
-      })();
-      tasks.add(task);
-      void task.finally(() => tasks.delete(task));
-      return;
-    }
 
     const command = name === "" ? undefined : options.commands?.get(name);
     if (command === undefined) {
@@ -420,10 +356,6 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
   try {
     for await (const line of readline) {
       if (options.toolConfirmation?.handleLine(line) === true) continue;
-      if (getState().kind === "resuming") {
-        output.write("\nBusy: Git inspection is in progress.\n");
-        continue;
-      }
       if (state.kind === "idle" && !runStarting && line.trim().startsWith("/")) {
         await dispatchCommand(line);
         if (isTTY(input) && !inputClosed) readline.prompt();
@@ -437,7 +369,6 @@ export async function runTui(options: RunTuiOptions): Promise<void> {
     requestStop("stdin_closed", false);
     await Promise.all(tasks);
   } finally {
-    options.resume?.clear();
     readline.close();
   }
 }

@@ -4,7 +4,6 @@ import { link, lstat, mkdir, open, realpath, rm, unlink } from "node:fs/promises
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import {
-  CHECKPOINT_FILE_MAX_BYTES,
   EXECUTION_RECORD_MAX_BYTES,
   ExecutionRecordStore,
   MEMORY_FILE_MAX_BYTES,
@@ -12,7 +11,6 @@ import {
   excludedRunView,
   restoreTaskDocument,
   tryAcquireFlock,
-  validateCheckpointDocument,
   validateDreamingDocument,
   validateExecutionRunRecord,
   validateRssDocument,
@@ -29,13 +27,14 @@ import type { DesktopThread } from "./desktop-identity.js";
 
 const STORES = {
   "memory.json": { max: MEMORY_FILE_MAX_BYTES, validate: validateV7MemoryDocument },
-  "checkpoint.json": { max: CHECKPOINT_FILE_MAX_BYTES, validate: validateCheckpointDocument },
   "work-tasks.json": { max: WORK_TASK_FILE_MAX_BYTES, validate: validateWorkTaskDocument },
   "dreaming.json": { max: 1024 * 1024, validate: validateDreamingDocument },
   "tasks.json": { max: 16 * 1024 * 1024, validate: validateTaskDocument },
   "rss.json": { max: 1024 * 1024, validate: validateRssDocument },
 };
 const STORE_NAMES = Object.keys(STORES) as (keyof typeof STORES)[];
+const LEGACY_CHECKPOINT_ARCHIVE_PATH = "workspace/.runloom/checkpoint.json";
+const LEGACY_CHECKPOINT_MAX_BYTES = 128 * 1024;
 const MAX_BACKUP_BYTES = 128 * 1024 * 1024;
 type Entry = { path: string; text: string; sha256: string };
 interface Archive {
@@ -263,11 +262,24 @@ function validateArchive(archive: Archive) {
   }
   const paths = new Set([...STORE_NAMES.map((name) => `workspace/.runloom/${name}`), ...archive.threads.map((id) => `transcripts/${hash(id)}.jsonl`)]);
   for (const entry of archive.entries) {
-    if (!entry || typeof entry.path !== "string" || (!paths.has(entry.path) && !/^receipts\/[a-f0-9]{64}\.json$/.test(entry.path)) ||
+    if (!entry || typeof entry.path !== "string" || (!paths.has(entry.path) && entry.path !== LEGACY_CHECKPOINT_ARCHIVE_PATH && !/^receipts\/[a-f0-9]{64}\.json$/.test(entry.path)) ||
       typeof entry.text !== "string" || entry.sha256 !== hash(entry.text)) {
       throw new Error("备份内容或哈希校验失败；未恢复");
     }
-    if (entry.path.startsWith("workspace/.runloom/")) {
+    if (entry.path === LEGACY_CHECKPOINT_ARCHIVE_PATH) {
+      if (Buffer.byteLength(entry.text) > LEGACY_CHECKPOINT_MAX_BYTES) {
+        throw new Error("备份 checkpoint.json 超过存储读取限额；未导出或恢复");
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(entry.text);
+      } catch {
+        throw new Error("备份 checkpoint.json 内容无效；未导出或恢复");
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("备份 checkpoint.json 内容无效；未导出或恢复");
+      }
+    } else if (entry.path.startsWith("workspace/.runloom/")) {
       validateStore(entry.path.slice("workspace/.runloom/".length) as keyof typeof STORES, entry.text);
     } else if (!entry.path.endsWith(".jsonl")) {
       JSON.parse(entry.text);
@@ -317,7 +329,7 @@ export async function previewBackup(source: string) {
     originWorkspace: archive.originWorkspace,
     createdAt: archive.createdAt,
     threads: archive.threads.length,
-    files: archive.entries.length,
+    files: archive.entries.filter((e) => e.path !== LEGACY_CHECKPOINT_ARCHIVE_PATH).length,
     stores: STORE_NAMES.filter((name) => archive.entries.some((e) => e.path === `workspace/.runloom/${name}`)),
   };
 }
@@ -334,6 +346,7 @@ export async function restoreBackup(source: string, parent: string, expectedHash
       await mkdir(join(target, sub), { mode: 0o700 });
     }
     for (const entry of archive.entries) {
+      if (entry.path === LEGACY_CHECKPOINT_ARCHIVE_PATH) continue;
       let text = entry.text;
       if (entry.path === "workspace/.runloom/tasks.json") text = JSON.stringify(restoreTaskDocument(JSON.parse(text), restoredAt));
       if (entry.path === "workspace/.runloom/rss.json") text = JSON.stringify({ ...JSON.parse(text), enabled: false });
@@ -358,5 +371,5 @@ export async function restoreBackup(source: string, parent: string, expectedHash
     await rm(target, { recursive: true, force: true });
     throw error;
   }
-  return { path: target, files: archive.entries.length, threads: archive.threads.length, transcriptDirectory: join(target, "transcripts"), originWorkspace: archive.originWorkspace };
+  return { path: target, files: archive.entries.filter((e) => e.path !== LEGACY_CHECKPOINT_ARCHIVE_PATH).length, threads: archive.threads.length, transcriptDirectory: join(target, "transcripts"), originWorkspace: archive.originWorkspace };
 }

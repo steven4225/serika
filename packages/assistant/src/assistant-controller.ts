@@ -55,7 +55,6 @@ export type AssistantState =
   | { kind: "idle" }
   | { kind: "running"; runId: string | null; phase: "primary" | "skill"; background?: true; source?: "telegram" }
   | { kind: "compacting" }
-  | { kind: "resuming" }
   | { kind: "command"; name: string };
 
 export interface AssistantSnapshot {
@@ -692,17 +691,11 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
           }
           await app.background?.pause();
           await ensureRecovered();
-          app.resume?.beginRun();
-          let primary: { result: RunResult; requestedMemoryTool: boolean };
-          try {
-            primary = await executeRun(
-              app.agentId, userMessage, "primary", startup.signal,
-              handle => settleStart({ ok: true, runId: handle.runId }),
-              false, app.threadId, options?.source, options?.desktopEntry === true,
-            );
-          } finally {
-            app.resume?.endRun();
-          }
+          const primary = await executeRun(
+            app.agentId, userMessage, "primary", startup.signal,
+            handle => settleStart({ ok: true, runId: handle.runId }),
+            false, app.threadId, options?.source, options?.desktopEntry === true,
+          );
           if (primary.result.status === "completed" && !cancelRequested && !startup.signal.aborted) {
             const matched = automation.select({
               event: "primary.completed", threadId: app.threadId, runId: primary.result.runId,
@@ -807,30 +800,16 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
             ? { ok: false, reason: "cancelled" }
             : { ok: false, reason: "failed", message: execution?.message ?? "Skill did not complete" };
       }
-      const special = name === "resume" ? app.resume : undefined;
       const registered = app.commands?.get(name);
-      if (special === undefined && registered === undefined) return { ok: false, reason: "unknown" };
+      if (registered === undefined) return { ok: false, reason: "unknown" };
       const operation = new AbortController();
       operationController = operation;
-      setState(name === "resume" ? { kind: "resuming" } : { kind: "command", name });
+      setState({ kind: "command", name });
       let failure: Extract<ControllerCommandResponse, { ok: false }> | undefined;
       activeTask = (async () => {
         try {
-          if (name === "resume" && app.resume !== undefined) {
-            if (args.trim() !== "") throw new Error("Usage: /resume");
-            app.resume.clear();
-            const result = await app.resume.inspect(operation.signal);
-            if (operation.signal.aborted) {
-              app.resume.clear();
-              failure = { ok: false, reason: "cancelled" };
-            } else {
-              controller.recordOutput(`\n[resume] ${result}\n`);
-            }
-          } else {
-            await registered!.execute(args);
-          }
+          await registered.execute(args);
         } catch (error) {
-          if (name === "resume") app.resume?.clear();
           failure = operation.signal.aborted ? { ok: false, reason: "cancelled" } : { ok: false, reason: "failed", message: String(error) };
           emit({ type: "error", message: operation.signal.aborted ? `${name} cancelled` : String(error) });
         } finally {
@@ -870,7 +849,6 @@ export function createAssistantController(app: RuntimeApp): AssistantController 
       unsubscribeShellProgress?.();
       unsubscribeMemoryReferences?.();
       unsubscribeMemoryUpdates?.();
-      app.resume?.clear();
       app.dispose();
       disposed = true;
       const releaseErrors = leaseReleases.filter((item): item is PromiseRejectedResult => item.status === "rejected").map(item => item.reason);

@@ -93,10 +93,10 @@ const CASES: readonly AcceptanceCase[] = [
   ] },
   { id: "A08", title: "Workspace brief through worker, inbox, and acknowledgement", checks: [
     { id: "task_state", description: "The captured task record has the expected persisted status", method: "automatic", required: true, assertionKinds: ["json_equals"] },
-    { id: "brief_delivery", description: "The TUI creation confirmation, current Memory ID and checkpoint version, inbox, and ack were observed", method: "human", required: true },
+    { id: "brief_delivery", description: "The TUI creation confirmation, current Memory ID, inbox, and ack were observed", method: "human", required: true },
   ] },
-  { id: "A09", title: "Memory and checkpoint across Threads", checks: [
-    { id: "memory_and_checkpoint_use", description: "The new Thread used current Memory and treated checkpoint as a saved reference", method: "human", required: true },
+  { id: "A09", title: "Memory across Threads", checks: [
+    { id: "memory_and_checkpoint_use", description: "The new Thread used current Memory", method: "human", required: true },
   ] },
 ];
 

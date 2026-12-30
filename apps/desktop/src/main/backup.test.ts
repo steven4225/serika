@@ -143,7 +143,21 @@ describe("assistant backup export, preview, and offline recovery", () => {
       assert.equal((await createExecutionRecordStore(largeRestored.transcriptDirectory).listRuns("daily")).length, 20);
 
       const entriesBefore = await readdir(f.root);
-      for (const mutation of ["hash", "path", "identity", "date", "receipt", "messages", "memory.json", "checkpoint-limit", "oversized-receipt"] as const) {
+      // Valid legacy checkpoint.json in old archives is accepted and ignored on restore.
+      const withLegacyCheckpoint = structuredClone(baseArchive);
+      const legacyCpText = JSON.stringify({ schemaVersion: 1, current: null, history: [] });
+      withLegacyCheckpoint.entries.push({ path: "workspace/.runloom/checkpoint.json", text: legacyCpText, sha256: digest(legacyCpText) });
+      await writeFile(f.destination, gzipSync(JSON.stringify(withLegacyCheckpoint)));
+      const legacyPreview = await previewBackup(f.destination);
+      assert.equal(legacyPreview.stores.includes("checkpoint.json" as never), false);
+      assert.equal(legacyPreview.files, baseArchive.entries.length);
+      const legacyRestored = await restoreBackup(f.destination, f.root, legacyPreview.fingerprint);
+      assert.equal(legacyRestored.files, baseArchive.entries.length);
+      assert.equal((await readdir(join(legacyRestored.path, "data"))).includes("checkpoint.json"), false);
+      assert.equal((await readdir(join(legacyRestored.path, "data"))).includes("memory.json"), true);
+      await rm(legacyRestored.path, { recursive: true, force: true });
+
+      for (const mutation of ["hash", "path", "identity", "date", "receipt", "messages", "memory.json", "checkpoint-limit", "checkpoint-corrupt", "checkpoint-hash", "oversized-receipt"] as const) {
         const tampered = structuredClone(baseArchive);
         if (mutation === "hash") tampered.entries[0].sha256 = "bad";
         else if (mutation === "path") tampered.entries[0].path = "../escaped.json";
@@ -167,6 +181,12 @@ describe("assistant backup export, preview, and offline recovery", () => {
         } else if (mutation === "checkpoint-limit") {
           const text = JSON.stringify({ schemaVersion: 1, current: null, history: [] }) + " ".repeat(128 * 1024);
           tampered.entries.push({ path: "workspace/.runloom/checkpoint.json", text, sha256: digest(text) });
+        } else if (mutation === "checkpoint-corrupt") {
+          const text = "{not-json";
+          tampered.entries.push({ path: "workspace/.runloom/checkpoint.json", text, sha256: digest(text) });
+        } else if (mutation === "checkpoint-hash") {
+          const text = JSON.stringify({ schemaVersion: 1, current: null, history: [] });
+          tampered.entries.push({ path: "workspace/.runloom/checkpoint.json", text, sha256: "bad" });
         } else {
           const e = tampered.entries.find((x: { path: string }) => x.path.startsWith("receipts/"));
           const base = JSON.stringify({ version: 1, runs: [] });
@@ -174,7 +194,7 @@ describe("assistant backup export, preview, and offline recovery", () => {
           e.sha256 = digest(e.text);
         }
         await writeFile(f.destination, gzipSync(JSON.stringify(tampered)));
-        if (!["hash", "path", "identity"].includes(mutation)) await assert.rejects(previewBackup(f.destination));
+        if (!["hash", "path", "identity", "checkpoint-hash"].includes(mutation)) await assert.rejects(previewBackup(f.destination));
         await assert.rejects(restoreBackup(f.destination, f.root));
         assert.deepEqual(await readdir(f.root), entriesBefore);
       }

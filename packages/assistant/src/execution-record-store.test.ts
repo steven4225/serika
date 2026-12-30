@@ -11,13 +11,6 @@ import { MockLanguageModelV3 } from "ai/test";
 import { z } from "zod";
 import { AiSdkAgentLoop, InMemoryModelRegistry, ToolRegistry } from "@serika/ai-sdk-adapter";
 import { InMemoryAgentStore, JsonlAgentStore, type AgentEvent, type RunRecord, type RunResult } from "@serika/core";
-import {
-  CHECKPOINT_FILE_MAX_BYTES,
-  CHECKPOINT_HISTORY_MAX_ENTRIES,
-  createCheckpointStore,
-  type CheckpointDraft,
-  type CheckpointGitPin,
-} from "./checkpoint-store.js";
 import { toolCommitResult } from "./commit-outcome.js";
 import { compactPrefixHash } from "./context-compaction.js";
 import { DEFAULT_CONTEXT_BUDGET_CONFIG } from "./context-budget.js";
@@ -35,7 +28,6 @@ import {
 } from "./execution-record-store.js";
 import { compactTraceEvent, TRACE_MAX_EVENTS, validTrace } from "./execution-trace.js";
 import { acquireFlock } from "./flock.js";
-import { inspectGitReality, reconcileGitReality } from "./git-reality.js";
 import { createMemoryStore } from "./memory-v7-store.js";
 import { createTaskStore } from "./task-store.js";
 import { createWorkTaskStore, workTaskPhase } from "./work-task-store.js";
@@ -53,14 +45,6 @@ const traceEv = (type: string, data: unknown, sequence = 1): AgentEvent =>
 async function recCode(op: () => Promise<unknown>): Promise<string | undefined> {
   try { await op(); return undefined; } catch (err) { assert.ok(err instanceof ExecutionRecordError); return err.code; }
 }
-
-const cpDraft = (overrides: Partial<CheckpointDraft> = {}): CheckpointDraft => ({
-  status: "active", goal: "Complete Serika M5", currentPhase: "Store", summary: "Working",
-  completed: [], inProgress: [], nextActions: ["Verify"], blockers: [],
-  artifacts: [{ label: "Plan", path: "docs/plan.md" }], ...overrides,
-});
-const gitPin: CheckpointGitPin = { head: "a".repeat(40), branch: "main", dirty: false, observedAt: at };
-const git = (root: string, ...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
 
 describe("ExecutionRecordStore, adapter, trace & durability", () => {
   it("persists Run errors, structured tool errors, bounded capacity, compact file/readback hashes, and shell outcomes", async () => {
@@ -175,7 +159,7 @@ describe("ExecutionRecordStore, adapter, trace & durability", () => {
       assert.equal((await reopened.getRun("thread", "run"))?.tools[0]?.status, boundary === "file" ? "not_started" : "unknown");
     }
 
-    for (const code of ["COMMIT_UNCERTAIN", "CHECKPOINT_COMMIT_UNCERTAIN"]) {
+    for (const code of ["COMMIT_UNCERTAIN"]) {
       await assert.rejects(toolCommitResult(Promise.resolve({ ok: false, error: { code } })), (e: unknown) => e instanceof Error && "data" in e && (e.data as { code: string }).code === "TOOL_OUTCOME_UNKNOWN");
     }
     assert.deepEqual(await toolCommitResult(Promise.resolve({ ok: false, error: { code: "WRITE_FAILED" } })), { ok: false, error: { code: "WRITE_FAILED" } });
@@ -361,68 +345,7 @@ describe("ExecutionRecordStore, adapter, trace & durability", () => {
   });
 });
 
-describe("CheckpointStore, Git reality & transcript maintenance/storage", () => {
-  it("manages checkpoint versioning, Git pins, concurrency, size caps, corrupt files & cancellation", async () => {
-    const root = await makeDir(); const file = join(root, ".runloom/checkpoint.json");
-    let tick = 0;
-    const store = createCheckpointStore(file, { now: () => new Date(Date.UTC(2026, 0, 1, 0, tick++)), generateId: () => "cp-1" });
-    assert.deepEqual(await store.getCurrent(), { ok: true, current: null });
-    const v1 = await store.saveNextVersion({ expectedVersion: null, draft: cpDraft(), sourceThreadId: "ta", realityPins: { git: gitPin } });
-    assert.equal(v1.ok && v1.checkpoint.version === 1, true);
-    const v2 = await store.saveNextVersion({ expectedVersion: 1, draft: cpDraft({ status: "paused" }), sourceThreadId: "tb" });
-    assert.equal(v2.ok && v2.checkpoint.realityPins === undefined, true);
-    const [r1, r2] = await Promise.all([
-      store.saveNextVersion({ expectedVersion: 2, draft: cpDraft({ summary: "A" }), sourceThreadId: "ta" }),
-      store.saveNextVersion({ expectedVersion: 2, draft: cpDraft({ summary: "B" }), sourceThreadId: "tb" }),
-    ]);
-    assert.equal(Number(r1.ok) + Number(r2.ok), 1);
-    assert.equal([r1, r2].some((x) => !x.ok && x.error.code === "CHECKPOINT_VERSION_CONFLICT"), true);
-
-    const large = await store.saveNextVersion({ expectedVersion: 3, draft: cpDraft({ summary: "界".repeat(700) }), sourceThreadId: "ta" });
-    assert.equal(!large.ok && large.error.code === "CHECKPOINT_TOO_LARGE", true);
-    const ac = new AbortController(); ac.abort(new Error("cancelled"));
-    await assert.rejects(store.saveNextVersion({ expectedVersion: 3, draft: cpDraft(), sourceThreadId: "ta" }, ac.signal), /cancelled/);
-
-    // History cap eviction
-    const hRoot = await makeDir(); const hStore = createCheckpointStore(join(hRoot, ".runloom/checkpoint.json"));
-    for (let v = 0; v <= CHECKPOINT_HISTORY_MAX_ENTRIES + 1; v++) {
-      assert.equal((await hStore.saveNextVersion({ expectedVersion: v === 0 ? null : v, draft: cpDraft({ summary: `v${v + 1}` }), sourceThreadId: "t" })).ok, true);
-    }
-    assert.equal((await hStore.getVersion(1)).ok, false);
-    assert.equal((await hStore.getVersion(2)).ok, true);
-
-    // Corrupt & oversized files fail closed without overwrite
-    await writeFile(file, "{bad");
-    assert.equal(!(await store.getCurrent()).ok && await readFile(file, "utf8") === "{bad", true);
-    await writeFile(file, "x".repeat(CHECKPOINT_FILE_MAX_BYTES + 1));
-    const over = await store.getCurrent();
-    assert.equal(!over.ok && over.error.code === "CHECKPOINT_TOO_LARGE", true);
-  });
-
-  it("inspects & reconciles Git reality, rejects symlinked .git, and accepts linked worktrees", async () => {
-    const root = await makeDir();
-    git(root, "init", "--quiet", "--initial-branch=main");
-    git(root, "config", "user.email", "t@example.invalid");
-    git(root, "config", "user.name", "Test");
-    await writeFile(join(root, "note.txt"), "init\n"); git(root, "add", "."); git(root, "commit", "--quiet", "-m", "init");
-
-    const clean = await inspectGitReality(root); assert.ok(clean.ok);
-    assert.equal(clean.pin.branch, "main"); assert.equal(clean.pin.dirty, false);
-    assert.equal((await reconcileGitReality(root, clean.pin)).status, "consistent");
-    await writeFile(join(root, "dirty.txt"), "1");
-    assert.equal((await reconcileGitReality(root, clean.pin)).status, "diverged");
-    const dirty = await inspectGitReality(root); assert.ok(dirty.ok && dirty.pin.dirty);
-    assert.equal((await reconcileGitReality(root, dirty.pin)).reason, "dirty_unverifiable");
-
-    const linked = await makeDir("serika-wt-"); const sym = await makeDir("serika-sym-");
-    git(root, "worktree", "add", "--detach", linked);
-    try { assert.equal((await inspectGitReality(linked)).ok, true); } finally { git(root, "worktree", "remove", "--force", linked); }
-    await symlink(join(root, ".git"), join(sym, ".git"));
-    assert.deepEqual(await inspectGitReality(sym), { ok: false, reason: "symlink" });
-    const ac = new AbortController(); ac.abort();
-    assert.deepEqual(await inspectGitReality(root, ac.signal), { ok: false, reason: "cancelled" });
-  });
-
+describe("transcript maintenance/storage", () => {
   it("compacts physical transcripts safely without touching memory cursors and locks cross-process appends", async () => {
     const root = await makeDir(); const trDir = join(root, "transcripts"); await mkdir(trDir);
     const tid = "maint"; const file = join(trDir, `${createHash("sha256").update(tid).digest("hex")}.jsonl`);

@@ -6,9 +6,6 @@ Workspace：<ROOT>/workspace
 Thread：home
 Transcript 目录：<ROOT>/transcripts
 
-项目进度：尚无保存的 checkpoint。
-Git：本页未重新核对 Git；输入 /resume 查看当前变化。checkpoint 的 pin 不是当前 HEAD。
-
 本地任务：
   未确认终态记录：
   - 无
@@ -18,5 +15,4 @@ Git：本页未重新核对 Git；输入 /resume 查看当前变化。checkpoint
 
 可用入口：
   /modules
-  /resume
   /task inbox

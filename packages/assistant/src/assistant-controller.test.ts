@@ -17,7 +17,6 @@ import { createAssistantController } from "./assistant-controller.js";
 import { builtinMemoryHookRules, compileHookRules, hooksConfigSchema, MAX_HOOK_RULES, type HookEvent, type HookRule } from "./automation-hooks.js";
 import { capabilityStatus, scrubCapabilityTools } from "./capability-status.js";
 import { chatAttachmentParts, validateChatAttachments, type ChatAttachment } from "./chat-attachments.js";
-import type { CheckpointSnapshot } from "./checkpoint-store.js";
 import { DEFAULT_CONTEXT_BUDGET_CONFIG, estimateMessageTokens } from "./context-budget.js";
 import { contextSummaryPrompt } from "./context-compaction.js";
 import { createTaskTimeSource } from "./context-sources.js";
@@ -30,7 +29,6 @@ import { createModuleHost, type AgentModule, type ModuleContext } from "./module
 import { createPomodoroService } from "./modules/pomodoro-module.js";
 import { identifyProject, selectProject } from "./project.js";
 import { resolveWorkspace } from "./resolve-workspace.js";
-import { captureResumeObservation, createResumeContextMessage, formatResumeObservation, RESUME_CONTEXT_MAX_BYTES, RESUME_CONTEXT_MESSAGE_ID, resumeMatchesCheckpoint } from "./resume-observation.js";
 import { beginRoundOutputTiming } from "./round-output-timing.js";
 import { composeExtensions } from "./runtime-extension.js";
 import { createTaskStore, type TaskListInput, type TaskListV3, type TaskStoreResult } from "./task-store.js";
@@ -122,7 +120,6 @@ function appWith(overrides: Partial<RuntimeApp> = {}): RuntimeApp {
     toolConfirmation: undefined,
     commands: undefined,
     getContextDiagnostics: async () => ({ ok: false, error: { code: "TEST", message: "not configured" } }),
-    resume: undefined,
     renderHome: async () => undefined,
     registerNotificationRedraw: () => undefined,
     dispose: () => undefined,
@@ -252,6 +249,12 @@ describe("createRuntimeApp & assembly", () => {
       assert.deepEqual(await appB.store.getMessages("same"), []);
       assert.deepEqual(await readdir(wsB), []);
     } finally { appA.dispose(); appB.dispose(); }
+
+    // Persistent modules require an explicit dataDirectory
+    await assert.rejects(
+      createRuntimeApp({ directory: join(root, "no-data"), assistant: { threadId: "no-data-dir", configPath: cfgA }, modelAlias: "mock", model: createDemoModel(), output: capture().output, env: {}, cwd: root }),
+      /Persistent modules require an explicit dataDirectory/,
+    );
 
     // Contradictory assembly combination refused before touching disk
     assert.throws(() => assertAssemblyCombination({ configPath: "/c.json", workspace: "/w" }), /--workspace/);
@@ -767,35 +770,25 @@ describe("attachments, idempotency, hooks, module host & extensions", () => {
   });
 });
 
-describe("home, project, flock, demo-model, capability-status, resume-observation & timing", () => {
-  it("renders home entrances, isolates corrupt checkpoint/task stores, and binds resume observation", async () => {
+describe("home, project, flock, demo-model, capability-status & timing", () => {
+  it("renders home entrances and isolates task store errors", async () => {
     const base: HomeOptions = {
       modelAlias: "deepseek", modelId: "deepseek-chat", workspaceRoot: "/tmp/w", directory: "/tmp/t", threadId: "t-new",
-      temporaryDirectory: false, temporaryThread: true, checkpointEnabled: false, taskEnabled: false, now: new Date("2026-09-24T00:00:00.000Z"), timeZone: "Asia/Shanghai",
+      temporaryDirectory: false, temporaryThread: true, taskEnabled: false, now: new Date("2026-09-24T00:00:00.000Z"), timeZone: "Asia/Shanghai",
     };
     const plain = await renderHome(base);
     assert.match(plain, /Thread ID 为本次临时生成/);
     assert.doesNotMatch(plain, /\/resume|\/task inbox/);
-    const cp: CheckpointSnapshot = { id: "cp-1", version: 2, status: "active", goal: "M7", summary: "s", completed: [], inProgress: [], nextActions: [], blockers: [], artifacts: [], source: { threadId: "other\nthread" }, createdAt: "2026-09-23T00:00:00.000Z", updatedAt: "2026-09-24T00:00:00.000Z" };
     const calls: TaskListInput[] = [];
     const list = async (inp?: TaskListInput): Promise<TaskStoreResult<TaskListV3>> => {
       calls.push(inp ?? {});
       if (inp?.inbox) return { ok: true, value: { truncated: true, tasks: [{ id: "d", status: "completed", promptPreview: "\x1b[31m喝水\x1b[0m", runAt: "2026-09-24T01:00:00Z", finishedAt: null, resultPreview: "ok", error: null, acknowledgedAt: null }] } };
       return { ok: true, value: { truncated: false, tasks: [] } };
     };
-    const rich = await renderHome({ ...base, checkpointEnabled: true, taskEnabled: true, checkpointStore: { getCurrent: async () => ({ ok: false, error: { code: "CHECKPOINT_FILE_INVALID", message: "broken" } }) }, taskStore: { list } });
-    assert.match(rich, /读取失败（CHECKPOINT_FILE_INVALID: broken）/);
+    const rich = await renderHome({ ...base, taskEnabled: true, taskStore: { list } });
+    assert.match(rich, /喝水/);
     assert.doesNotMatch(rich, /\x1b/);
     assert.equal(calls.length, 3);
-
-    const obs = captureResumeObservation(cp, { status: "stale", pin: { head: "a".repeat(40), branch: "main", dirty: false, observedAt: "2026-09-01T00:00:00.000Z" }, current: { head: "b".repeat(40), branch: "main", dirty: false, observedAt: "2026-09-02T00:00:00.000Z" } });
-    assert.equal(resumeMatchesCheckpoint(obs, cp), true);
-    assert.equal(resumeMatchesCheckpoint(obs, { ...cp, version: 3 }), false);
-    assert.match(formatResumeObservation(obs), /Git reconciliation: stale/);
-    const msg = createResumeContextMessage(obs)!;
-    assert.equal(msg.id, RESUME_CONTEXT_MESSAGE_ID);
-    assert.ok(Buffer.byteLength(JSON.stringify([msg])) <= RESUME_CONTEXT_MAX_BYTES);
-    assert.equal(resumeMatchesCheckpoint(captureResumeObservation(null, { status: "insufficient_evidence", reason: "missing_pin" }), cp), false);
   });
 
   it("identifies projects/worktrees, rejects moved selection, resolves workspace, and locks flocks", async () => {

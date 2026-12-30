@@ -17,7 +17,6 @@ import { ApprovalCard } from "./approval.js";
 import { canReuseReceiptHistory, overlayExecutionReceipts, withSteerRecords, type ConversationRow } from "./conversation.js";
 import { createAndStartTask } from "./create-task.js";
 import { MemoryConsolidationNotice, MemoryReferences } from "./formal-memories.js";
-import { homeView as toHomeView } from "./home-view.js";
 import { Icon, SerikaPersona } from "./icons.js";
 import {
   backFrom, bindTaskComposer, draftKey, pageTitle as personalPageTitle, pagesAfterOpen,
@@ -85,7 +84,7 @@ function AssistantPage({
 }) {
   const [runtime] = useState(() => createRuntimeStore({ bridge: () => window.runloom }));
   const {
-    error, info, state, initializing, homeSnapshot, output, history: storedHistory,
+    error, info, state, initializing, output, history: storedHistory,
     historyBefore, historyLoading, reconnecting, herdrSelection, live, lastResult,
     canSteer, finalRecord, steers, uncertainSteer, memoryRefresh, contextRefresh,
     taskRefresh, automationRefresh, records, recordDetail, traceFocusTool,
@@ -395,7 +394,6 @@ function AssistantPage({
     ...(!activePrimary && finalRecord ? overlayExecutionReceipts(visibleRows, finalRecord.tools, { reuseHistory: canReuseReceiptHistory(finalRecord, storedHistory.runId), runId: finalRecord.runId }) : visibleRows),
     ...(!activePrimary && lastResult ? [lastResult] : []),
   ];
-  const homeView = toHomeView(homeSnapshot);
   const unknownRuns = records.status === "ready" ? unreconciledRuns(records.runs, workTasks.tasks) : [];
   const reviewTask = workTasks.tasks.find((task) => workTaskPhase(task) === "needs_review");
   const reviewInCurrentTask = reviewTask !== undefined && workTasks.task?.id === reviewTask.id && workTasks.error === null;
@@ -744,7 +742,7 @@ function AssistantPage({
       info, busy, sending, switchingThread, detailsOpen, detailTab, settingsRoute, pageStack,
       initialSettings, initialSettingsError, searchOpen, appearance, onAppearance,
       output, showOutput, setShowOutput, memoryRefresh, contextRefresh, automationRefresh,
-      records, recordDetail, traceFocusTool, homeView, briefFeeds, workTasks,
+      records, recordDetail, traceFocusTool, briefFeeds, workTasks,
       taskDraft, taskFocused, setTaskFocused, createTaskRequest, taskResultFocus,
       threadDrafts, pageTitle, pageDescription, inspectorKey, inspectorScroll, inspectorPositions,
       runtime, setDetailsOpen, setMobileDashboard, setSearchOpen, setError,

@@ -69,7 +69,6 @@ try {
       renderHome: app.renderHome,
       ...(app.toolConfirmation ? { toolConfirmation: app.toolConfirmation } : {}),
       ...(app.commands ? { commands: app.commands } : {}),
-      ...(app.resume ? { resume: app.resume } : {}),
     });
   } else {
     await runMessage(app, "user-1", "What is 20 + 22?");

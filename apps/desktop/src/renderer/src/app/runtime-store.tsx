@@ -13,11 +13,9 @@ import {
   emptyLiveRun, finishRun, overlayShellProgress, resultRow, rowsFromHistory, rowsFromToolActivity,
   type ConversationRow, type LiveRun,
 } from "../conversation.js";
-import type { HomeView } from "../home-view.js";
 import { draftKey, type ConversationDraft } from "../navigation.js";
 import type { BriefContinueTarget } from "../personal/today.js";
 import type { RecordDetailState, RecordsState } from "../records.js";
-import { presentHomeTaskItem, reminderClock } from "../reminder-copy.js";
 import type { WorkTaskView } from "../work-tasks.js";
 
 export type { BriefContinueTarget };
@@ -51,7 +49,6 @@ export function headerStatus(state: UiState, attention: AttentionKind): { label:
         tone: "active",
       };
     case "compacting": return { label: "正在压缩上下文", tone: "active" };
-    case "resuming": return { label: "正在核对工作区", tone: "active" };
     case "command": return { label: "正在执行命令", tone: "active" };
     case "idle":
       return attention === "unknown" ? { label: "有效果待核对", tone: "review" }
@@ -826,7 +823,7 @@ export function Identity({ info }: { info: AppInfo }) {
   const workspace = info.workspaceRoot ? (slash === -1 ? trimmed : trimmed.slice(slash + 1)) : "无 workspace";
   return <div className="identity" aria-label="当前会话配置">
     <span className="pill" title={`模型：${info.modelAlias}\n${info.modelId ?? ""}（配置值，不代表已联网验证）`}>{info.modelAlias}</span>
-    <span className="pill" title={info.workspaceRoot ?? "未设置 workspace；文件、记忆、checkpoint、任务模块都不可用"}>{workspace}</span>
+    <span className="pill" title={info.workspaceRoot ?? "未设置 workspace；文件、记忆、任务模块都不可用"}>{workspace}</span>
     <span className="pill" title={`处理时限 ${info.totalTimeoutMs / 1000} 秒（确认等待不计时）\n命令时限 ${info.shellTimeoutMs / 1000} 秒\n长任务需要两项时限都足够`}>
       {Math.round(info.totalTimeoutMs / 1000)}s / {Math.round(info.shellTimeoutMs / 1000)}s
     </span>
@@ -842,24 +839,5 @@ export function Identity({ info }: { info: AppInfo }) {
     ].filter(Boolean).join("\n")}>临时</span> : info.identitySource ? <span className="pill" title={info.identitySource === "saved" ? "已保存启动身份；重启会回到同一 Thread 和 transcript 目录。" : "本次使用环境变量显式覆盖；以相同覆盖配置重启可回到同一对话，不会改写默认身份。"}>
       {info.identitySource === "saved" ? "固定身份" : "显式身份"}
     </span> : null}
-  </div>;
-}
-
-export function HomeBody({ view }: { view: HomeView }) {
-  if (view.sections.length === 0) return <div className="muted">正在读取…</div>;
-  const clock = reminderClock();
-  return <div className="home-body">
-    {view.sections.map((section) => <div className="home-section" key={section.title}>
-      <div className="home-title">
-        <span>{section.title === "本地任务" ? "提醒与定时结果" : section.title}</span>
-        {section.summary ? <span className="home-summary">{section.summary}</span> : null}
-      </div>
-      {section.items.length > 0 ? <ul className="home-items">
-        {section.items.map((item, index) => {
-          const shown = section.title === "本地任务" ? presentHomeTaskItem(item, clock) : { primary: item.text, detail: null };
-          return <li key={index} className={item.kind}>{shown.primary}{shown.detail ? <small>{shown.detail}</small> : null}</li>;
-        })}
-      </ul> : null}
-    </div>)}
   </div>;
 }

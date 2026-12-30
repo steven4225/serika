@@ -126,7 +126,7 @@ export function defaultDesktopConfig(workspace?: string): Record<string, unknown
       memory: { enabled: true, autoConsolidate: true },
       task: { enabled: true },
       shell: { enabled: workspace !== undefined, timeoutMs: DESKTOP_DEFAULT_SHELL_TIMEOUT_MS },
-      ...(workspace === undefined ? {} : { "read-file": { enabled: true }, checkpoint: { enabled: true } }),
+      ...(workspace === undefined ? {} : { "read-file": { enabled: true } }),
     },
     run: { totalTimeoutMs: DESKTOP_DEFAULT_TOTAL_TIMEOUT_MS },
     contextCompaction: defaultContextBudget(),

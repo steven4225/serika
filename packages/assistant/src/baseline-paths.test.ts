@@ -65,7 +65,7 @@ describe("v2 pilot baseline: data paths", () => {
     const sections = [
       "# path constants", ...Object.entries(PATH_CONSTANTS).map(([name, value]) => `${name} = ${value}`),
       "", "# full assembly after one Run (explicit transcript directory)",
-      ...await assembledTree({ "read-file": { enabled: true }, memory: { enabled: true }, checkpoint: { enabled: true },
+      ...await assembledTree({ "read-file": { enabled: true }, memory: { enabled: true },
         task: { enabled: true }, shell: { enabled: true }, pomodoro: { enabled: true } }, true),
       "", "# minimal assembly after one Run (omitted transcript directory)",
       ...await assembledTree({}, false),

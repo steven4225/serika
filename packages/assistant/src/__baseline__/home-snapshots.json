@@ -13,12 +13,6 @@
     },
     "sections": [
       {
-        "kind": "checkpoint",
-        "title": "项目进度",
-        "summary": "checkpoint 未启用。",
-        "items": []
-      },
-      {
         "kind": "tasks",
         "title": "本地任务",
         "summary": "task 未启用。",
@@ -42,12 +36,6 @@
       "temporaryThread": false
     },
     "sections": [
-      {
-        "kind": "checkpoint",
-        "title": "项目进度",
-        "summary": "checkpoint 未启用。",
-        "items": []
-      },
       {
         "kind": "tasks",
         "title": "本地任务",
@@ -73,12 +61,6 @@
     },
     "sections": [
       {
-        "kind": "checkpoint",
-        "title": "项目进度",
-        "summary": "checkpoint store 不可用。",
-        "items": []
-      },
-      {
         "kind": "tasks",
         "title": "本地任务",
         "summary": "task store 不可用。",
@@ -87,11 +69,10 @@
     ],
     "entries": [
       "/modules",
-      "/resume",
       "/task inbox"
     ]
   },
-  "no checkpoint saved, empty task lists": {
+  "empty task lists": {
     "version": 1,
     "time": "2026/09/24 08:00（Asia/Shanghai）",
     "identity": {
@@ -104,18 +85,6 @@
       "temporaryThread": false
     },
     "sections": [
-      {
-        "kind": "checkpoint",
-        "title": "项目进度",
-        "summary": "尚无保存的 checkpoint。",
-        "items": []
-      },
-      {
-        "kind": "git",
-        "title": "Git",
-        "summary": "本页未重新核对 Git；输入 /resume 查看当前变化。checkpoint 的 pin 不是当前 HEAD。",
-        "items": []
-      },
       {
         "kind": "tasks",
         "title": "本地任务",
@@ -153,11 +122,10 @@
     ],
     "entries": [
       "/modules",
-      "/resume",
       "/task inbox"
     ]
   },
-  "active checkpoint from another Thread with more than three next actions": {
+  "task results": {
     "version": 1,
     "time": "2026/09/24 08:00（Asia/Shanghai）",
     "identity": {
@@ -170,148 +138,6 @@
       "temporaryThread": false
     },
     "sections": [
-      {
-        "kind": "checkpoint",
-        "title": "项目进度",
-        "summary": "checkpoint active · v1",
-        "items": [
-          {
-            "kind": "item",
-            "text": "目标：完成 M7",
-            "bullet": false
-          },
-          {
-            "kind": "item",
-            "text": "阶段：验证 Home",
-            "bullet": false
-          },
-          {
-            "kind": "item",
-            "text": "保存时间：2026-09-24T00:00:00.000Z",
-            "bullet": false
-          },
-          {
-            "kind": "item",
-            "text": "来源 Thread：other thread（与当前 Thread 不同；不是这段对话的续接）",
-            "bullet": false
-          },
-          {
-            "kind": "item",
-            "text": "下一步：一",
-            "bullet": false
-          },
-          {
-            "kind": "item",
-            "text": "下一步：二",
-            "bullet": false
-          },
-          {
-            "kind": "item",
-            "text": "下一步：三",
-            "bullet": false
-          },
-          {
-            "kind": "note",
-            "text": "另有 2 条下一步未展示。",
-            "bullet": false
-          }
-        ]
-      },
-      {
-        "kind": "git",
-        "title": "Git",
-        "summary": "本页未重新核对 Git；输入 /resume 查看当前变化。checkpoint 的 pin 不是当前 HEAD。",
-        "items": []
-      },
-      {
-        "kind": "tasks",
-        "title": "本地任务",
-        "summary": "task 未启用。",
-        "items": []
-      }
-    ],
-    "entries": [
-      "/modules",
-      "/resume"
-    ]
-  },
-  "completed checkpoint from this Thread without a phase": {
-    "version": 1,
-    "time": "2026/09/24 08:00（Asia/Shanghai）",
-    "identity": {
-      "modelAlias": "deepseek",
-      "modelId": "deepseek-chat",
-      "workspaceRoot": "/tmp/work",
-      "threadId": "thread-new",
-      "directory": "/tmp/transcripts",
-      "temporaryDirectory": false,
-      "temporaryThread": false
-    },
-    "sections": [
-      {
-        "kind": "checkpoint",
-        "title": "项目进度",
-        "summary": "上次完成的 checkpoint · v2",
-        "items": [
-          {
-            "kind": "item",
-            "text": "目标：完成 M7 验收",
-            "bullet": false
-          },
-          {
-            "kind": "item",
-            "text": "保存时间：2026-09-24T00:00:00.000Z",
-            "bullet": false
-          },
-          {
-            "kind": "item",
-            "text": "来源 Thread：thread-new（当前 Thread）",
-            "bullet": false
-          },
-          {
-            "kind": "item",
-            "text": "下一步：核对真实任务",
-            "bullet": false
-          }
-        ]
-      },
-      {
-        "kind": "git",
-        "title": "Git",
-        "summary": "本页未重新核对 Git；输入 /resume 查看当前变化。checkpoint 的 pin 不是当前 HEAD。",
-        "items": []
-      },
-      {
-        "kind": "tasks",
-        "title": "本地任务",
-        "summary": "task 未启用。",
-        "items": []
-      }
-    ],
-    "entries": [
-      "/modules",
-      "/resume"
-    ]
-  },
-  "checkpoint read error and task results": {
-    "version": 1,
-    "time": "2026/09/24 08:00（Asia/Shanghai）",
-    "identity": {
-      "modelAlias": "deepseek",
-      "modelId": "deepseek-chat",
-      "workspaceRoot": "/tmp/work",
-      "threadId": "thread-new",
-      "directory": "/tmp/transcripts",
-      "temporaryDirectory": false,
-      "temporaryThread": false
-    },
-    "sections": [
-      {
-        "kind": "checkpoint",
-        "title": "项目进度",
-        "summary": "读取失败（CHECKPOINT_FILE_INVALID: broken file）。",
-        "items": []
-      },
       {
         "kind": "tasks",
         "title": "本地任务",
@@ -387,11 +213,10 @@
     ],
     "entries": [
       "/modules",
-      "/resume",
       "/task inbox"
     ]
   },
-  "thrown checkpoint error and task store errors": {
+  "task store errors": {
     "version": 1,
     "time": "2026/09/24 08:00（Asia/Shanghai）",
     "identity": {
@@ -404,12 +229,6 @@
       "temporaryThread": false
     },
     "sections": [
-      {
-        "kind": "checkpoint",
-        "title": "项目进度",
-        "summary": "读取失败（invalid checkpoint）。",
-        "items": []
-      },
       {
         "kind": "tasks",
         "title": "本地任务",
@@ -437,11 +256,10 @@
     ],
     "entries": [
       "/modules",
-      "/resume",
       "/task inbox"
     ]
   },
-  "non-Error throws from both stores": {
+  "non-Error throws from task store": {
     "version": 1,
     "time": "2026/09/24 08:00（Asia/Shanghai）",
     "identity": {
@@ -454,12 +272,6 @@
       "temporaryThread": false
     },
     "sections": [
-      {
-        "kind": "checkpoint",
-        "title": "项目进度",
-        "summary": "读取失败（读取失败）。",
-        "items": []
-      },
       {
         "kind": "tasks",
         "title": "本地任务",
@@ -487,7 +299,6 @@
     ],
     "entries": [
       "/modules",
-      "/resume",
       "/task inbox"
     ]
   }

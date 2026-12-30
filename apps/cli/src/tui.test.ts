@@ -14,9 +14,9 @@ import {
 import { AiSdkAgentLoop, InMemoryModelRegistry, ToolRegistry, type RegisteredTool } from "@serika/ai-sdk-adapter";
 import { createDemoModel } from "@serika/assistant";
 import {
-  AUTO_CONSOLIDATION_SOURCE, builtinToolPermissions, createCheckpointModule, createCheckpointStore,
+  AUTO_CONSOLIDATION_SOURCE, builtinToolPermissions,
   createModuleHost, createReadFileModule, createTestDirectoryAccess, createToolConfirmation, createWriteFileTool,
-  type CheckpointDraft, type ReadFileResult, type RunAuthorization,
+  type ReadFileResult, type RunAuthorization,
 } from "@serika/assistant/testing";
 import { runTui } from "./tui.js";
 
@@ -265,7 +265,6 @@ describe("runTui rendering, lifecycle, and slash commands", () => {
 
     const richFailed = await runWithEvents((q) => {
       q.push(makeEvent("r1", "t1", 1, "model.retry.scheduled", { stepNumber: 1, nextAttempt: 2, maxAttempts: 3, delayMs: 250, error: { code: "MODEL_UNAVAILABLE", message: "temp", retryable: true, phase: "model" } }));
-      q.push(makeEvent("r1", "t1", 2, "tool.call.completed", { toolCallId: "c1", toolName: "checkpoint_save", output: { ok: true, checkpoint: { id: "cp-7", version: 3, status: "paused" } } }));
       q.push(makeEvent("r1", "t1", 3, "tool.call.completed", { toolCallId: "c2", toolName: "edit_file", output: { ok: true, path: "notes/today.md", bytes: 17 } }));
       q.push(makeEvent("r1", "t1", 4, "tool.call.completed", { toolCallId: "c3", toolName: "pomodoro_start", output: { outcome: "started", status: { state: "running", durationMinutes: 25, endsAt: "2026-09-15T01:25:00.000Z" } } }));
       q.push(makeEvent("r1", "t1", 5, "tool.call.completed", { toolCallId: "c4", toolName: "task_create", output: { ok: true, value: { id: "task-1", runAt: "2026-09-15T02:00:00.000Z", prompt: "提醒我喝水" } } }));
@@ -279,7 +278,6 @@ describe("runTui rendering, lifecycle, and slash commands", () => {
 
     for (const pattern of [
       /\[model retry 2\/3 in 250ms: MODEL_UNAVAILABLE\]/,
-      /- checkpoint_save: 已保存工作进度 cp-7，版本 3，状态 paused/,
       /- edit_file: notes\/today\.md \(17 bytes\)/,
       /- pomodoro_start: 已启动 25 分钟番茄钟，预计 2026-09-15T01:25:00\.000Z 结束。/,
       /- task_create: 已创建任务 task-1，执行时间 2026-09-15T02:00:00\.000Z，内容：提醒我喝水/,
@@ -296,7 +294,7 @@ describe("runTui rendering, lifecycle, and slash commands", () => {
     assert.match(cancelledOut, /已改期任务 task-1/);
 
     const rejectedToolsOut = await runWithEvents((q) => {
-      for (const [i, name] of (["checkpoint_save", "task_create", "task_reschedule", "memory_add"] as const).entries()) {
+      for (const [i, name] of (["task_create", "task_reschedule", "memory_add"] as const).entries()) {
         q.push(makeEvent("r1", "t1", i + 1, "tool.call.completed", { toolCallId: `c${i}`, toolName: name, output: { ok: false } }));
       }
     }, failedResult("r1", "t1"));
@@ -310,7 +308,7 @@ describe("runTui rendering, lifecycle, and slash commands", () => {
     assert.doesNotMatch(completedRunOut, /已完成的操作/);
   });
 
-  it("handles Ctrl+C (idle/starting/running/resume), slash commands, notification redraws, and confirmation line priority", async () => {
+  it("handles Ctrl+C (idle/starting/running), slash commands, notification redraws, and confirmation line priority", async () => {
     const idleIn = ttyInput(), idleRt = testRuntime([]);
     const idleTui = runTui({ ...tuiOptions, runtime: idleRt.runtime, store: emptyStore, input: idleIn, output: ttyOutput() });
     await nextTurn();
@@ -378,41 +376,6 @@ describe("runTui rendering, lifecycle, and slash commands", () => {
     assert.equal(argsSeen.length, 1);
     cmdIn.end();
     await cmdTui;
-
-    const resIn = ttyInput(), resOut = ttyOutput(), inspectSig = deferred<AbortSignal>(), inspectGate = deferred();
-    let pendingObs = false, endCalls = 0, shouldAllowInspect = false;
-    const resTui = runTui({
-      ...tuiOptions, store: emptyStore, input: resIn, output: resOut,
-      runtime: { run: async () => { throw new Error("startup failed"); } },
-      resume: {
-        async inspect(sig) {
-          if (shouldAllowInspect) { pendingObs = true; return "consistent"; }
-          inspectSig.resolve(sig);
-          await inspectGate.promise;
-          pendingObs = true;
-          return "hidden";
-        },
-        clear() { pendingObs = false; },
-        beginRun() { pendingObs = false; },
-        endRun() { endCalls++; },
-      },
-    });
-    await nextTurn();
-    resIn.write("/resume\nqueued\n");
-    const sig = await inspectSig.promise;
-    await waitFor(() => resOut.text().includes("Busy: Git inspection is in progress."));
-    pressCtrlC(resIn);
-    await waitFor(() => sig.aborted);
-    inspectGate.resolve();
-    await waitFor(() => resOut.text().includes("[resume] Cancelled."));
-    assert.equal(pendingObs, false);
-
-    shouldAllowInspect = true;
-    resIn.write("/resume\nprompt\n");
-    await waitFor(() => resOut.text().includes("Run could not start: Error: startup failed"));
-    assert.equal(endCalls, 1);
-    resIn.end();
-    await resTui;
   });
 });
 
@@ -486,10 +449,9 @@ describe("createToolConfirmation & runTui end-to-end confirmation", () => {
     await checkPrompt({}, "edit_file", { path: "notes.txt", oldText: "a\n", newText: "b\n" }, [/Old text: "a\\n"/, /New text: "b\\n"/]);
     await checkPrompt({}, "memory_prepare_consolidation", {}, [/Allow this call\? \[y\/n\]/]);
     await checkPrompt({}, "memory_add", {}, [/Allow this call\? \[y\/n\]/], "memory-consolidator");
-    await checkPrompt({ directory: "/workspace", persistentAuthorizations: [{ tools: ["read_file", "write_file"], allowedPaths: ["."], lifetime: "run" }] }, "checkpoint_save", { expectedVersion: 1 }, [/Tool: checkpoint_save/, /Allow this call\? \[y\/n\]/]);
   });
 
-  it("integrates runTui confirmation with y, n, Ctrl+C, stdin close, Run-budget pause, multi-call steps, and workspace read/write/checkpoint tools", async () => {
+  it("integrates runTui confirmation with y, n, Ctrl+C, stdin close, Run-budget pause, multi-call steps, and workspace read/write tools", async () => {
     const input = ttyInput(), output = ttyOutput();
     const { runtime, store, confirmation, executeCount } = createConfirmationRuntime(output, 120);
     const tui = runTui({ ...tuiOptions, runtime, store, input, output, toolConfirmation: confirmation });
@@ -528,13 +490,8 @@ describe("createToolConfirmation & runTui end-to-end confirmation", () => {
     const workspace = await realpath(await mkdtemp(join(tmpdir(), "runloom-tui-ws-")));
     try {
       await writeFile(join(workspace, "notes.txt"), "hello from workspace");
-      const draft: CheckpointDraft = {
-        status: "active", goal: "Continue Serika", summary: "Verified progress.",
-        completed: ["M5"], inProgress: ["TUI"], nextActions: ["Verify"], blockers: [], artifacts: [{ label: "Plan", path: "docs/m5-plan.md" }],
-      };
-      const checkpointStore = createCheckpointStore(join(workspace, ".runloom/checkpoint.json"), { generateId: () => "cp-1" });
       const wsOut = ttyOutput(), wsConf = moduleConfirmation(wsOut), wsStore = new CountingStore();
-      const host = createModuleHost([createReadFileModule(createTestDirectoryAccess(workspace)), createCheckpointModule(checkpointStore, { threadId: "thread-1" })], { notify: (_id, msg) => wsOut.write(msg) });
+      const host = createModuleHost([createReadFileModule(createTestDirectoryAccess(workspace))], { notify: (_id, msg) => wsOut.write(msg) });
       let readCount = 0;
       const rfTool = host.tools.find((t) => t.metadata.name === "read_file")!.tool;
       const origExec = rfTool.execute as unknown as (i: { path: string }, o: unknown) => Promise<ReadFileResult>;
@@ -545,7 +502,7 @@ describe("createToolConfirmation & runTui end-to-end confirmation", () => {
           ? []
           : [{ metadata: { name: "write_file", version: "1", risk: "write" as const, timeoutMs: 1_000, idempotent: false }, tool: createWriteFileTool(createTestDirectoryAccess(workspace)) }]),
       ];
-      let nextTool: "read" | "write" | "checkpoint" = "read";
+      let nextTool: "read" | "write" = "read";
       const wsModel = new MockLanguageModelV3({
         doStream: async ({ prompt }) => {
           const results = currentTurnToolResults(prompt);
@@ -554,8 +511,7 @@ describe("createToolConfirmation & runTui end-to-end confirmation", () => {
             return textReply(out?.type === "error-text" ? "Denied." : out?.value?.content ? `File: ${out.value.content}` : "Saved.");
           }
           if (nextTool === "read") return callReply("c-r", "read_file", { path: "notes.txt" });
-          if (nextTool === "write") return callReply("c-w", "write_file", { path: "created.txt", content: "created" });
-          return callReply("c-cp", "checkpoint_save", { expectedVersion: null, draft });
+          return callReply("c-w", "write_file", { path: "created.txt", content: "created" });
         },
       });
       const wsRuntime = new DefaultAgentRuntime({
@@ -583,14 +539,6 @@ describe("createToolConfirmation & runTui end-to-end confirmation", () => {
       wsIn.write("n\n");
       await waitFor(() => wsOut.text().includes("Denied.") && wsStore.saveCount === 2);
       await assert.rejects(readFile(join(workspace, "created.txt")), { code: "ENOENT" });
-
-      nextTool = "checkpoint";
-      wsIn.write("checkpoint\n");
-      await waitFor(() => wsOut.text().includes("Expected current version: null"));
-      wsIn.write("y\n");
-      await waitFor(() => wsOut.text().includes("Saved.") && wsStore.saveCount === 3);
-      const cp = await checkpointStore.getCurrent();
-      assert.ok(cp.ok && cp.current?.version === 1);
       wsIn.end();
       await wsTui;
       host.dispose();

@@ -5,7 +5,6 @@ export function assistantDataPaths(directory: string) {
   return {
     memory: join(root, "memory.json"),
     memoryFailures: join(root, "memory-extraction-failures.jsonl"),
-    checkpoint: join(root, "checkpoint.json"),
     tasks: join(root, "tasks.json"),
     workTasks: join(root, "work-tasks.json"),
     recipes: join(root, "recipes.json"),

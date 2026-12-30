@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { manifest } from './cm-step7-migrate.mjs';
 import { readThreadTranscript } from '../../core/dist/index.js';
 import { validateTaskDocument, restoreTaskDocument, validateWorkTaskDocument,
-  validateCheckpointDocument, validateDreamingDocument, validateRssDocument, validateExecutionRunRecord, ExecutionRecordStore } from '../dist/api.js';
+  validateDreamingDocument, validateRssDocument, validateExecutionRunRecord, ExecutionRecordStore } from '../dist/api.js';
 import { RecipeStore } from '../dist/recipe-store.js';
 import { resolveTuiModuleConfig } from '../dist/tui-module-config.js';
 
@@ -41,14 +41,15 @@ export function convertImportConfig(original, { authorizedDirectory = null } = {
   const memory = config.modules?.memory;
   for (const field of ['writePolicy', 'queryRewrite', 'semantic', 'contextView']) remove(memory, field, 'modules.memory.' + field);
   for (const field of ['mode', 'warningRatio']) remove(config.contextCompaction, field, 'contextCompaction.' + field);
-  for (const id of ['shell', 'computer', ...(authorizedDirectory === null ? ['read-file', 'checkpoint'] : [])]) {
+  for (const id of ['shell', 'computer', ...(authorizedDirectory === null ? ['read-file'] : [])]) {
     if (config.modules?.[id]) { config.modules[id] = { enabled: false }; changes.push({ field: 'modules.' + id, action: 'disabled-until-explicit-configuration' }); }
   }
+  remove(config.modules, 'checkpoint', 'modules.checkpoint');
   return { config, changes, authority: 'old grants, service configuration and execution permission remain archived' };
 }
 
 const validators = { 'memory.json': validateV6MemoryDocument, 'tasks.json': validateTaskDocument,
-  'work-tasks.json': validateWorkTaskDocument, 'checkpoint.json': validateCheckpointDocument,
+  'work-tasks.json': validateWorkTaskDocument,
   'dreaming.json': validateDreamingDocument, 'rss.json': validateRssDocument };
 async function inspect(root) {
   const files = await manifest(root), counts = { stores: {}, threads: 0, messages: 0, transcriptFiles: 0, executionRuns: 0 };
@@ -129,7 +130,7 @@ async function buildTarget(source, home, spec, inspection) {
     let target = null, operation = 'copy-bytes', bytes;
     if (item.path.startsWith('transcripts/') || item.path.startsWith('workspace/.runloom/task-transcripts/')) {
       if (!/\.lock$|(?:^|\/)(auth-token|[^/]*\.sock)$/.test(item.path)) target = item.path.replace('workspace/.runloom/task-transcripts/', 'transcripts/tasks/');
-    } else if (item.path.startsWith('workspace/.runloom/') && (basename(item.path) in validators || basename(item.path) === 'recipes.json')) {
+    } else if (item.path.startsWith('workspace/.runloom/') && (basename(item.path) in validators || basename(item.path) === 'recipes.json' || basename(item.path) === 'checkpoint.json')) {
       if (basename(item.path) === 'checkpoint.json') { mappings.push({ from: item.path, to: null, operation: 'archive-until-project-mapping-c1' }); continue; }
       target = 'data/' + basename(item.path);
     }
