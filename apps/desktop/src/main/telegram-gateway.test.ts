@@ -348,7 +348,7 @@ describe("TelegramGateway runtime integration", () => {
       const expectedClock = formatLocalTaskTime(new Date(f.now()), "Asia/Shanghai");
       await f.gateway.receive(update(4, "普通提问"));
       await until(() => f.store.snapshot().deliveries.find((x) => x.key === "result:42:4")?.state === "submitted");
-      assert.equal(seenPrompt.includes(`message was received at ${expectedClock}`), true);
+      assert.equal(seenPrompt.includes(`Received at: ${expectedClock}`), true);
 
       await f.gateway.receive(update(5, "外人消息", 99));
       await f.gateway.receive(update(6, "群消息", 42, "group"));
