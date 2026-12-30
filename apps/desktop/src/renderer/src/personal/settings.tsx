@@ -20,28 +20,9 @@ import { PageHeader, type PageBack } from "./today.js";
 
 export { SETTINGS_ROUTES, settingsCopy, settingsRefreshNeedsRemount, type SettingsRoute };
 
-const SETTINGS_MODULE_ROUTES: Partial<Record<SettingsRoute, readonly string[]>> = {
-  connectors: ["todoist"], files: ["read-file", "web"], devices: ["computer"],
-  shell: ["shell", "terminal"], memory: ["memory"], notifications: ["task"],
-};
-
-export function settingsRouteForModule(id: string): SettingsRoute {
-  for (const [route, ids] of Object.entries(SETTINGS_MODULE_ROUTES)) {
-    if (ids.includes(id)) return route as SettingsRoute;
-  }
-  return "advanced";
-}
-
-export const modulesForSettingsRoute = <Module extends { id: string }>(route: SettingsRoute, modules: readonly Module[] | undefined): Module[] =>
-  (modules ?? []).filter((module) => settingsRouteForModule(module.id) === route);
-
 export function settingsRouteForInitial(initial: false | "modules" | "context" | "directories" | "models"): SettingsRoute {
-  return initial === "context" ? "context" : initial === "directories" ? "files" : initial === "modules" ? "advanced" : initial === "models" ? "general" : "home";
+  return initial === "context" ? "advanced" : initial === "modules" ? "capabilities" : "general";
 }
-
-const rowsFor = <R extends SettingsRoute>(routes: readonly R[]) => routes.map((route) => ({ route, ...settingsCopy(route) }));
-export const SETTINGS_CONNECTION_ROWS = rowsFor(["connectors", "files", "devices", "shell", "skills", "channels"] as const);
-export const SETTINGS_OTHER_ROWS = rowsFor(["general", "memory", "notifications", "advanced"] as const);
 
 const moduleEnabled = (info: AppInfo, id: string): boolean | null => {
   if (!Array.isArray(info.modules)) return null;
@@ -62,15 +43,15 @@ function mcpSummary(mcp: CapabilityStatus["mcp"] | undefined): string {
     : `MCP 已启用 ${enabledServers.length}/${mcp.servers.length}`;
 }
 
-/** Lets the home row answer "is anything configured?" from AppInfo, so the user does not open a page just to learn it is empty. */
+/** Answers "is anything configured?" truthfully from AppInfo without claiming external service health. */
 export function settingsRowStatus(
-  route: SettingsRoute,
+  section: "connectors" | "devices" | string,
   info: AppInfo | null | undefined,
   mcp: CapabilityStatus["mcp"] | undefined = info?.capabilities?.mcp,
 ): string | null {
-  if (!info || (route !== "connectors" && route !== "devices")) return null;
+  if (!info || (section !== "connectors" && section !== "devices")) return null;
   if (info.runtimeRecovery) return "连接未恢复，当前状态未确认";
-  if (route === "connectors") {
+  if (section === "connectors") {
     const todoist = moduleEnabled(info, "todoist");
     const todoistLabel = todoist === null ? "Todoist 未确认" : todoist ? "Todoist 已开启" : "Todoist 未开启";
     return `${todoistLabel} · ${mcpSummary(mcp)}`;
@@ -84,11 +65,6 @@ export function settingsRowStatus(
   return moduleEnabled(info, "computer") === false ? `连接已设置 · ${apps} · 能力已关闭` : `已启用 · ${apps}`;
 }
 
-export const settingsConnectionRows = (
-  info: AppInfo | null | undefined,
-  mcp: CapabilityStatus["mcp"] | undefined = info?.capabilities?.mcp,
-) => SETTINGS_CONNECTION_ROWS.map((row) => ({ ...row, description: settingsRowStatus(row.route, info, mcp) ?? row.description }));
-
 export function RowGroup({ children, label }: { children: ReactNode; label?: string }) {
   return <div className="settings-group" {...(label ? { role: "group", "aria-label": label } : {})}>{children}</div>;
 }
@@ -100,13 +76,9 @@ export function NavigationRow({ title, description, disabled = false, onOpen }: 
   </button>;
 }
 
-export function NavigationRows<Route extends string>({ rows, disabled = false, onOpen }: {
-  rows: readonly { route: Route; title: string; description: string }[]; disabled?: boolean; onOpen: (route: Route) => void;
+export function SettingsFrame({ route, back, onSelectRoute, children }: {
+  route: SettingsRoute; back: PageBack; onSelectRoute?: (route: SettingsRoute) => void; children: ReactNode;
 }) {
-  return <RowGroup>{rows.map((row) => <NavigationRow key={row.route} title={row.title} description={row.description} disabled={disabled} onOpen={() => onOpen(row.route)} />)}</RowGroup>;
-}
-
-export function SettingsFrame({ route, back, children }: { route: SettingsRoute; back: PageBack; children: ReactNode }) {
   const copy = settingsCopy(route);
   const bodyRef = useRef<HTMLDivElement>(null);
   const scrollPositions = useRef(new Map<SettingsRoute, number>());
@@ -115,19 +87,18 @@ export function SettingsFrame({ route, back, children }: { route: SettingsRoute;
   }, [route]);
   return <div className="personal-settings">
     <PageHeader key={route} title={copy.title} description={copy.description} back={back} />
+    <nav className="personal-segments settings-tabs" aria-label="设置分类">
+      {SETTINGS_ROUTES.map((item) => <button
+        key={item}
+        type="button"
+        aria-current={route === item ? "page" : undefined}
+        onClick={() => onSelectRoute?.(item)}
+      >{settingsCopy(item).title}</button>)}
+    </nav>
     <div ref={bodyRef} className="personal-settings-body" onScroll={() => {
       if (bodyRef.current) scrollPositions.current.set(route, bodyRef.current.scrollTop);
     }}>{children}</div>
   </div>;
-}
-
-export function SettingsHome({ info, onOpen }: { info?: AppInfo | null; busy?: boolean; onOpen: (route: SettingsRoute) => void }) {
-  return <>
-    <h2 className="settings-section">能力与连接</h2>
-    <NavigationRows rows={settingsConnectionRows(info)} onOpen={onOpen} />
-    <h2 className="settings-section">其他</h2>
-    <NavigationRows rows={SETTINGS_OTHER_ROWS} onOpen={onOpen} />
-  </>;
 }
 
 export function SettingPaths({ children, label }: { children: ReactNode; label?: string }) {
