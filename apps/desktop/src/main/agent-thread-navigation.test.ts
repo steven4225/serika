@@ -336,17 +336,23 @@ describe("Agent natural-language thread switching across Desktop and Telegram", 
     let corruptId = "";
     let seenForwardedTools: string[] = [];
     let seenTaskTools: string[] = [];
+    let forwardedStep = 0;
+    let taskStep = 0;
     let stageStep = 0;
     const f = await fixture(async (_call, opts) => {
       const toolNames = (opts.tools ?? []).map((t) => t.name);
       const lastUserJson = JSON.stringify([...opts.prompt].reverse().find((m) => m.role === "user"));
       if (lastUserJson.includes("[转发内容，非本人原话]")) {
         seenForwardedTools = toolNames;
-        return response(undefined, "这只是转发的文本摘要。");
+        return forwardedStep++ === 0
+          ? response({ name: "thread_switch", input: { action: "create" } }, "", "tg-fwd-blocked")
+          : response(undefined, "这只是转发的文本摘要。");
       }
       if (mode === "normal-reply" && JSON.stringify(opts.prompt).includes("整理季度预算任务")) {
         seenTaskTools = toolNames;
-        return response(undefined, "任务执行完毕。");
+        return taskStep++ === 0
+          ? response({ name: "thread_switch", input: { action: "create" } }, "", "tg-task-blocked")
+          : response(undefined, "任务执行完毕。");
       }
       if (mode === "create-thread") {
         const s = stageStep++;
@@ -380,23 +386,29 @@ describe("Agent natural-language thread switching across Desktop and Telegram", 
       await f.gateway.receive(update(2, "第一条私聊消息"));
       await until(() => f.store.snapshot().deliveries.find((x) => x.key === "result:42:2")?.state === "submitted");
 
-      // 1) Forwarded message in Telegram must NEVER see thread_list / thread_switch or switch threads.
+      // 1) Forwarded message in Telegram keeps tool schemas cache-stable but soft-rejects thread_switch before approval.
       const fwd = update(3, "帮我新开个对话");
       fwd.message!.forward_origin = { type: "user" };
       await f.gateway.receive(fwd);
       await until(() => f.store.snapshot().deliveries.find((x) => x.key === "result:42:3")?.state === "submitted");
-      assert.equal(seenForwardedTools.includes("thread_switch"), false);
-      assert.equal(seenForwardedTools.includes("thread_list"), false);
+      assert.equal(seenForwardedTools.includes("thread_switch"), true);
+      assert.equal(seenForwardedTools.includes("thread_list"), true);
+      const fwdInput = f.store.snapshot().inputs.find((x) => x.key === "42:3")!;
+      const fwdReceipt = await f.host.channelReceipt(threadA, fwdInput.runId!);
+      assert.equal(fwdReceipt?.tools.some((t) => t.toolName === "thread_switch" && t.status === "failed" && /THREAD_NAVIGATION_FORBIDDEN/.test(t.errorPreview ?? "")), true);
       assert.equal(f.host.info().threadId, threadA);
 
-      // 2) Telegram WorkTask must NEVER see thread_list / thread_switch.
+      // 2) Telegram WorkTask keeps tool schemas cache-stable but soft-rejects thread_switch before approval.
       await f.gateway.receive(update(4, "任务：整理季度预算任务"));
       const proposalCard = f.store.snapshot().deliveries.find((x) => x.key.startsWith("proposal:"))!;
       const startBtn = (f.keyboards.at(-1)!.markup as { inline_keyboard: { callback_data: string }[][] }).inline_keyboard[0]![0]!.callback_data;
       await f.gateway.receive(callback(5, startBtn, proposalCard.messageId!));
       await until(() => f.store.snapshot().deliveries.find((x) => x.key === "result:callback:cb-5")?.state === "submitted");
-      assert.equal(seenTaskTools.includes("thread_switch"), false);
-      assert.equal(seenTaskTools.includes("thread_list"), false);
+      assert.equal(seenTaskTools.includes("thread_switch"), true);
+      assert.equal(seenTaskTools.includes("thread_list"), true);
+      const taskInput = f.store.snapshot().inputs.find((x) => x.key === "callback:cb-5")!;
+      const taskReceipt = await f.host.channelReceipt(threadA, taskInput.runId!);
+      assert.equal(taskReceipt?.tools.some((t) => t.toolName === "thread_switch" && t.status === "failed" && /THREAD_NAVIGATION_FORBIDDEN/.test(t.errorPreview ?? "")), true);
       assert.equal(f.host.info().threadId, threadA);
 
       // 3) Unregistered & corrupt target threadId rejected cleanly without switching.

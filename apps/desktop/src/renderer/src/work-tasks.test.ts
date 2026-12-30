@@ -312,7 +312,7 @@ describe("saved task notice banner, reminder copy, inbox presentation, and Beiji
             calls += 1;
             const usage = { inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 1, text: 1, reasoning: undefined } };
             if (calls > 1) return { stream: simulateReadableStream({ chunks: [{ type: "stream-start", warnings: [] }, { type: "finish", finishReason: { unified: "stop", raw: undefined }, usage }] }) };
-            const m = /The current local time is (\d{4}-\d{2}-\d{2})T[^ ]+([+-]\d{2}:\d{2})/.exec(JSON.stringify(prompt))!;
+            const m = /Current local time: (\d{4}-\d{2}-\d{2})T[^ ]+([+-]\d{2}:\d{2})/.exec(JSON.stringify(prompt))!;
             const d = new Date(`${m[1]}T00:00:00Z`);
             if (rel === "明天") d.setUTCDate(d.getUTCDate() + 1);
             return {

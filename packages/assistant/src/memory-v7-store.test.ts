@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import { simulateReadableStream, type UIMessage } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import { hashCanonicalJson } from "@serika/core";
@@ -302,9 +303,16 @@ describe("Memory library, import, receipts, health, merge & management", () => {
     const res = await store.readV7();
     assert.equal(res.ok, false);
     if (!res.ok) {
+      const expectedRepoRoot = fileURLToPath(new URL("../../..", import.meta.url)).replace(/\/$/, "");
       assert.equal(res.error.code, "MEMORY_MIGRATION_REQUIRED");
       assert.match(res.error.message, /memory-upgrade\.mjs.*--project/);
-      assert.doesNotMatch(res.error.message, /\/Users\/a1-6/);
+      assert.equal(res.error.message.includes(`'--project' '${expectedRepoRoot}'`), true);
+      assert.equal(res.error.message.includes(`'--memory' '${file}'`), true);
+      const stripped = res.error.message
+        .replaceAll(expectedRepoRoot, "")
+        .replaceAll(file, "")
+        .replaceAll(process.execPath, "");
+      assert.doesNotMatch(stripped, /\/Users\//);
     }
   });
 
