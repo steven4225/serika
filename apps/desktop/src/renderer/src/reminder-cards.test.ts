@@ -63,34 +63,34 @@ function moduleFor(entry: ModuleCase) {
 
 const running: Status = { available: true, registered: true, running: true, todoistPlanningAvailable: false };
 const moduleCases: Record<string, ModuleCase> = {
-  "save once, no background wiring": { toolName: "task_create", input: { prompt: "提醒我喝水", runAt: "2026-10-10T06:00:00.000Z", arrangement: reminder } },
-  "save once tomorrow, background running, delivery destination": { toolName: "task_create", status: running, destination: "飞书群", input: { prompt: "开会", runAt: "2026-10-11T01:00:00.000Z", arrangement: reminder } },
-  "save once this week, registered not running, two-line message": { toolName: "task_create", status: { ...running, running: false, message: "上次启动失败\n请检查权限" }, input: { prompt: "取快递", runAt: "2026-10-13T10:05:00.000Z", arrangement: reminder } },
-  "save once far date, status read throws": { toolName: "task_create", status: "throws", input: { prompt: "交房租", runAt: "2026-12-01T01:00:00.000Z", arrangement: reminder } },
-  "save once without runAt": { toolName: "task_create", status: running, input: { prompt: "  ", arrangement: reminder } },
-  "save once, unparsable runAt": { toolName: "task_create", input: { prompt: "提醒一下 交周报", runAt: "下周某天", arrangement: reminder } },
-  "save daily, not registered": { toolName: "task_repeat_create", status: { ...running, registered: false, running: false }, input: { prompt: "请提醒我 看 日程", recurrence: daily, arrangement: reminder } },
-  "save weekly, background running, delivery destination": { toolName: "task_repeat_create", status: running, destination: "家庭群", input: { prompt: "周复盘", recurrence: weekly, arrangement: reminder } },
-  "save repeat, invalid recurrence": { toolName: "task_repeat_create", input: { prompt: "浇花", recurrence: { kind: "monthly", time: "08:00" }, arrangement: reminder } },
-  "reschedule today to tomorrow, with previous time": { toolName: "task_reschedule", input: { id: "once-water", runAt: "2026-10-11T00:30:00.000Z" } },
-  "reschedule far date to this week, with previous time": { toolName: "task_reschedule", input: { id: "once-far", runAt: "2026-10-15T12:00:00.000Z" } },
-  "cancel once": { toolName: "task_cancel", input: { id: "once-water" } },
-  "cancel daily": { toolName: "task_repeat_cancel", input: { id: "daily-standup" } },
-  "pause daily": { toolName: "task_repeat_pause", input: { id: "daily-standup" } },
-  "pause weekly": { toolName: "task_repeat_pause", input: { id: "weekly-review" } },
-  "resume weekly": { toolName: "task_repeat_resume", input: { id: "weekly-review" } },
+  "save once, no background wiring": { toolName: "task_write", input: { action: "create", prompt: "提醒我喝水", runAt: "2026-10-10T06:00:00.000Z", arrangement: reminder } },
+  "save once tomorrow, background running, delivery destination": { toolName: "task_write", status: running, destination: "飞书群", input: { action: "create", prompt: "开会", runAt: "2026-10-11T01:00:00.000Z", arrangement: reminder } },
+  "save once this week, registered not running, two-line message": { toolName: "task_write", status: { ...running, running: false, message: "上次启动失败\n请检查权限" }, input: { action: "create", prompt: "取快递", runAt: "2026-10-13T10:05:00.000Z", arrangement: reminder } },
+  "save once far date, status read throws": { toolName: "task_write", status: "throws", input: { action: "create", prompt: "交房租", runAt: "2026-12-01T01:00:00.000Z", arrangement: reminder } },
+  "save once without runAt": { toolName: "task_write", status: running, input: { action: "create", prompt: "  ", arrangement: reminder } },
+  "save once, unparsable runAt": { toolName: "task_write", input: { action: "create", prompt: "提醒一下 交周报", runAt: "下周某天", arrangement: reminder } },
+  "save daily, not registered": { toolName: "task_write", status: { ...running, registered: false, running: false }, input: { action: "repeat_create", prompt: "请提醒我 看 日程", recurrence: daily, arrangement: reminder } },
+  "save weekly, background running, delivery destination": { toolName: "task_write", status: running, destination: "家庭群", input: { action: "repeat_create", prompt: "周复盘", recurrence: weekly, arrangement: reminder } },
+  "save repeat, invalid recurrence": { toolName: "task_write", input: { action: "repeat_create", prompt: "浇花", recurrence: { kind: "monthly", time: "08:00" }, arrangement: reminder } },
+  "reschedule today to tomorrow, with previous time": { toolName: "task_write", input: { action: "reschedule", id: "once-water", runAt: "2026-10-11T00:30:00.000Z" } },
+  "reschedule far date to this week, with previous time": { toolName: "task_write", input: { action: "reschedule", id: "once-far", runAt: "2026-10-15T12:00:00.000Z" } },
+  "cancel once": { toolName: "task_write", input: { action: "cancel", id: "once-water" } },
+  "cancel daily": { toolName: "task_write", input: { action: "repeat_cancel", id: "daily-standup" } },
+  "pause daily": { toolName: "task_write", input: { action: "repeat_pause", id: "daily-standup" } },
+  "pause weekly": { toolName: "task_write", input: { action: "repeat_pause", id: "weekly-review" } },
+  "resume weekly": { toolName: "task_write", input: { action: "repeat_resume", id: "weekly-review" } },
 };
 
 /** Cards without a footnote: the module always adds one today, so these call the formatter directly. */
-const bareCases: Record<string, { toolName: string; fields: Parameters<typeof reminderConfirmation>[0] }> = {
-  "no footnote: save once": { toolName: "task_create", fields: { action: "save", prompt: "喝水", runAt: "2026-10-10T06:00:00.000Z", clock } },
-  "no footnote: save daily": { toolName: "task_repeat_create", fields: { action: "save", prompt: "喝水", recurrence: daily, clock } },
-  "no footnote: reschedule with previous time": { toolName: "task_reschedule", fields: { action: "reschedule", prompt: "开会", runAt: "2026-10-11T01:00:00.000Z", previousRunAt: "2026-10-10T06:00:00.000Z", clock } },
-  "no footnote: cancel once": { toolName: "task_cancel", fields: { action: "cancel", prompt: "喝水", runAt: "2026-10-10T06:00:00.000Z", clock } },
-  "no footnote: cancel weekly": { toolName: "task_repeat_cancel", fields: { action: "cancel", prompt: "周复盘", recurrence: weekly, clock } },
-  "no footnote: pause daily": { toolName: "task_repeat_pause", fields: { action: "pause", prompt: "看日程", recurrence: daily, clock } },
-  "no footnote: resume daily": { toolName: "task_repeat_resume", fields: { action: "resume", prompt: "看日程", recurrence: daily, clock } },
-  "empty footnote: save once": { toolName: "task_create", fields: { action: "save", prompt: "喝水", runAt: "2026-10-10T06:00:00.000Z", clock, footnote: "" } },
+const bareCases: Record<string, { toolName: string; input: unknown; fields: Parameters<typeof reminderConfirmation>[0] }> = {
+  "no footnote: save once": { toolName: "task_write", input: { action: "create" }, fields: { action: "save", prompt: "喝水", runAt: "2026-10-10T06:00:00.000Z", clock } },
+  "no footnote: save daily": { toolName: "task_write", input: { action: "repeat_create" }, fields: { action: "save", prompt: "喝水", recurrence: daily, clock } },
+  "no footnote: reschedule with previous time": { toolName: "task_write", input: { action: "reschedule" }, fields: { action: "reschedule", prompt: "开会", runAt: "2026-10-11T01:00:00.000Z", previousRunAt: "2026-10-10T06:00:00.000Z", clock } },
+  "no footnote: cancel once": { toolName: "task_write", input: { action: "cancel" }, fields: { action: "cancel", prompt: "喝水", runAt: "2026-10-10T06:00:00.000Z", clock } },
+  "no footnote: cancel weekly": { toolName: "task_write", input: { action: "repeat_cancel" }, fields: { action: "cancel", prompt: "周复盘", recurrence: weekly, clock } },
+  "no footnote: pause daily": { toolName: "task_write", input: { action: "repeat_pause" }, fields: { action: "pause", prompt: "看日程", recurrence: daily, clock } },
+  "no footnote: resume daily": { toolName: "task_write", input: { action: "repeat_resume" }, fields: { action: "resume", prompt: "看日程", recurrence: daily, clock } },
+  "empty footnote: save once": { toolName: "task_write", input: { action: "create" }, fields: { action: "save", prompt: "喝水", runAt: "2026-10-10T06:00:00.000Z", clock, footnote: "" } },
 };
 
 type Recorded = { toolName: string; text: string; card: unknown; html: string };
@@ -114,7 +114,7 @@ async function recordAll(): Promise<Record<string, Recorded>> {
     actual[name] = shown(entry.toolName, entry.input, card);
   }
   for (const [name, entry] of Object.entries(bareCases)) {
-    actual[name] = shown(entry.toolName, {}, reminderConfirmation(entry.fields));
+    actual[name] = shown(entry.toolName, entry.input, reminderConfirmation(entry.fields));
   }
   return actual;
 }

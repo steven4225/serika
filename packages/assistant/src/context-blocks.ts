@@ -48,7 +48,7 @@ export function layerMessage(record: ContextCompactionRecord): UIMessage {
   const view = layers ? { index: layers.index.map(segment => ({ ...range(segment), text: segment.text })),
     recent: layers.recent.map(segment => ({ ...range(segment), text: summaryText(segment.summary) })) } : summaryText(record.summary);
   return { id: "runloom-context-summary", role: "assistant", metadata: { source: "context-compaction" },
-    parts: [{ type: "text", text: "Historical index and summaries (internal continuation context; history_read/search gives originals; never expose internal labels, IDs, UUIDs, or revisions to the user):\n" + JSON.stringify(view) }] };
+    parts: [{ type: "text", text: "Historical index and summaries (internal continuation context; history_read gives originals; never expose internal labels, IDs, UUIDs, or revisions to the user):\n" + JSON.stringify(view) }] };
 }
 
 /** Opaque index text is retained: the host cannot identify its important clauses. */
@@ -78,7 +78,7 @@ export function fitSummaryLayer(record: ContextCompactionRecord, maxTokens: numb
     const bodyLines = [...requiredLines, ...extraLines.filter(line => !requiredLines.includes(line))];
     const index = [...new Set(indexLines)].filter(line => !bodyLines.includes(line));
     const candidate: UIMessage = { ...original, parts: [{ type: "text", text:
-      "Historical continuation (internal context; exact duplicate clauses shown once; history_read/search gives originals; never expose internal labels, IDs, UUIDs, or revisions to the user).\n" +
+      "Historical continuation (internal context; exact duplicate clauses shown once; history_read gives originals; never expose internal labels, IDs, UUIDs, or revisions to the user).\n" +
       `Ranges [first,last,time]: ${JSON.stringify(ranges)}\n` + bodyLines.join("\n") +
       (index.length ? "\nFar index:\n" + index.join("\n") : "") }] };
     return { candidate, index };

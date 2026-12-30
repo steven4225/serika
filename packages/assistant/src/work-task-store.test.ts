@@ -273,12 +273,12 @@ if (process.argv[2] === "--child") {
         unwrap(await store.requestChanges("task", sub.revision));
         return { invalidates: invalidatesTaskTest(persisted.tools[1]!), status: ver.status };
       };
-      for (const name of ["terminal_exec", "recipe_run", "herdr_pi_control", "mcp__write", "custom_future"]) {
+      for (const name of ["terminal_exec", "recipe_run", "herdr_pi_control", "mcp__write", "custom_future", "task_write"]) {
         const res = await runWith(name, true, "failed");
         assert.equal(res.invalidates, true, name);
         assert.equal(res.status, "failed", name);
       }
-      for (const [name, disp, out] of [["terminal_exec", false, "failed"], ["recipe_run", false, "superseded"], ["herdr_pi_read", true, "completed"], ["memory_read", true, "completed"]] as const) {
+      for (const [name, disp, out] of [["terminal_exec", false, "failed"], ["recipe_run", false, "superseded"], ["herdr_pi_read", true, "completed"], ["memory_read", true, "completed"], ["task_read", true, "completed"]] as const) {
         const res = await runWith(name, disp, out);
         assert.equal(res.invalidates, false, name);
         assert.equal(res.status, "passed", name);
@@ -556,7 +556,16 @@ if (process.argv[2] === "--child") {
       assert.equal(userWaitLabel({ herdr: true, toolName: "terminal_exec" }), "在等你：选 Pi 目标");
       assert.equal(userWaitLabel({ toolName: "terminal_exec" }), "等你确认：主机命令");
       assert.equal(browserUserWaitLabel({ toolName: "write_file" }), "等你确认：写入文件");
-      assert.equal(userWaitLabel({ toolName: "task_create" }), "等你确认：这次操作");
+      assert.equal(userWaitLabel({ toolName: "task_write", toolInput: { action: "create" } }), "等你确认：创建提醒");
+      assert.equal(userWaitLabel({ toolName: "task_write", toolInput: { action: "reschedule" } }), "等你确认：调整提醒");
+      assert.equal(userWaitLabel({ toolName: "task_write", toolInput: { action: "cancel" } }), "等你确认：取消提醒");
+      assert.equal(userWaitLabel({ toolName: "task_write", toolInput: { action: "ack" } }), "等你确认：确认提醒结果");
+      assert.equal(userWaitLabel({ toolName: "task_write", toolInput: { action: "repeat_create" } }), "等你确认：重复提醒");
+      assert.equal(userWaitLabel({ toolName: "task_write", toolInput: { action: "repeat_pause" } }), "等你确认：暂停重复提醒");
+      assert.equal(userWaitLabel({ toolName: "task_write", toolInput: { action: "repeat_resume" } }), "等你确认：恢复重复提醒");
+      assert.equal(userWaitLabel({ toolName: "task_write", toolInput: { action: "repeat_cancel" } }), "等你确认：取消重复提醒");
+      assert.equal(userWaitLabel({ toolName: "task_write" }), "等你确认：这次操作");
+      assert.equal(userWaitLabel({ toolName: "task_read" }), "等你确认：查看提醒");
       assert.equal(userWaitLabel({}), null);
       let now = 0;
       const trust = createTaskTrust(() => now);
@@ -576,11 +585,15 @@ if (process.argv[2] === "--child") {
       const policy = createDirectoryTaskReadApproval("/trusted/ws", "personal");
       const host = createModuleHost([policy.captureBuiltinModule(createTaskModule(createTaskStore("/trusted/ws/.runloom/tasks.json")))], { notify() {} });
       try {
-        const listTool = host.tools.find((r) => r.metadata.name === "task_list")!;
-        assert.equal(policy.allows({ agentId: "personal", directory: "/trusted/ws", toolName: "task_list", registeredTool: listTool }), true);
-        assert.equal(policy.allows({ agentId: "personal", directory: "/trusted/ws", toolName: "task_list", registeredTool: { ...listTool } }), false);
-        assert.equal(policy.allows({ agentId: "personal", directory: "/other", toolName: "task_list", registeredTool: listTool }), false);
-        assert.equal(policy.allows({ agentId: "personal", directory: "/trusted/ws", toolName: "task_list", registeredTool: { metadata: { ...listTool.metadata, risk: "read" }, tool: tool({ inputSchema: z.object({}), execute: async () => "fake" }) } }), false);
+        const readTool = host.tools.find((r) => r.metadata.name === "task_read")!;
+        assert.equal(policy.allows({ agentId: "personal", directory: "/trusted/ws", toolName: "task_read", toolInput: { action: "list" }, registeredTool: readTool }), true);
+        assert.equal(policy.allows({ agentId: "personal", directory: "/trusted/ws", toolName: "task_read", toolInput: { action: "get", id: "t1" }, registeredTool: readTool }), true);
+        assert.equal(policy.allows({ agentId: "personal", directory: "/trusted/ws", toolName: "task_read", toolInput: { action: "repeat_list" }, registeredTool: readTool }), false);
+        assert.equal(policy.allows({ agentId: "personal", directory: "/trusted/ws", toolName: "task_read", toolInput: { action: "repeat_get", id: "r1" }, registeredTool: readTool }), false);
+        assert.equal(policy.allows({ agentId: "personal", directory: "/trusted/ws", toolName: "task_read", registeredTool: readTool }), false);
+        assert.equal(policy.allows({ agentId: "personal", directory: "/trusted/ws", toolName: "task_read", toolInput: { action: "list" }, registeredTool: { ...readTool } }), false);
+        assert.equal(policy.allows({ agentId: "personal", directory: "/other", toolName: "task_read", toolInput: { action: "list" }, registeredTool: readTool }), false);
+        assert.equal(policy.allows({ agentId: "personal", directory: "/trusted/ws", toolName: "task_read", toolInput: { action: "list" }, registeredTool: { metadata: { ...readTool.metadata, risk: "read" }, tool: tool({ inputSchema: z.object({}), execute: async () => "fake" }) } }), false);
       } finally { host.dispose(); }
 
       // Symlinked .runloom cannot expose foreign workspace tasks
@@ -591,7 +604,7 @@ if (process.argv[2] === "--child") {
       const cfg = join(root, "config.json");
       await writeFile(cfg, JSON.stringify({ version: 2, authorizedDirectories: [{ path: ws, access: "readwrite" }], modules: { task: { enabled: true } } }));
       let step = 0; let seen = "";
-      const model = new MockLanguageModelV3({ doStream: async (o) => { if (step++ === 0) return mockStream({ id: "q", name: "task_list", input: {} }); seen = JSON.stringify(o.prompt); return mockStream(); } });
+      const model = new MockLanguageModelV3({ doStream: async (o) => { if (step++ === 0) return mockStream({ id: "q", name: "task_read", input: { action: "list" } }); seen = JSON.stringify(o.prompt); return mockStream(); } });
       const app = await createRuntimeApp({ directory: join(root, "t"), assistant: { dataDirectory: join(ws, ".runloom"), threadId: "r", configPath: cfg }, modelAlias: "s", model, output: new PassThrough(), env: {}, cwd: root, allowDirectoryTaskReads: true });
       try {
         await rename(join(ws, ".runloom"), join(ws, ".runloom-orig"));

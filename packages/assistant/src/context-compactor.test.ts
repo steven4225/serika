@@ -307,8 +307,17 @@ describe("background compaction, privacy exclusions, five-layer references & ass
       assert.doesNotMatch(JSON.stringify(await access.read()), /Secret preference alpha/);
       const mRead = await mem.readV7!(); assert.equal(mRead.ok && mRead.value.entries[0]?.state === "retracted", true);
       const tools = historyTools(access, budget32k);
+      assert.equal(tools.length, 1);
+      assert.equal(tools[0]!.metadata.name, "history_read");
+      const hSchema = tools[0]!.tool.inputSchema as unknown as { safeParse(v: unknown): { success: boolean } };
+      for (const bad of [{}, { query: "a", id: "src" }, { query: "a", toolCallId: "c1" }, { query: "a", end: 10 }, { number: 1, start: 5, end: 5 }]) {
+        assert.equal(hSchema.safeParse(bad).success, false);
+      }
       const sr = await tools[0]!.tool.execute!({ query: secret, start: 0 } as never, { toolCallId: "r", messages: [], context: undefined, abortSignal: sig() });
       assert.doesNotMatch(JSON.stringify(sr), /Secret preference alpha/);
+      const rr = await tools[0]!.tool.execute!({ id: "src" } as never, { toolCallId: "r2", messages: [], context: undefined, abortSignal: sig() });
+      assert.doesNotMatch(JSON.stringify(rr), /Secret preference alpha/);
+      assert.match(JSON.stringify(rr), /\[Message src excluded\.\]/);
 
       // Oversized message keeps head/tail + history_read placeholder
       const big = user("big", "HEAD" + "x".repeat(100_000) + "TAIL");

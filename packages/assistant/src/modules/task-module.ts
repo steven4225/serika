@@ -10,8 +10,8 @@ import type { Recurrence } from "../recurrence.js";
 import { readRecurrence, reminderConfirmation, reminderReadback, type ReminderSpeechAction } from "../reminder-speech.js";
 import { arrangementNeedsAttention } from "../task-lifecycle.js";
 import type {
-  CreateRecurringTaskInput, CreateTaskInput, RecurringTaskDetail, RecurringTaskList, RecurringTaskListInput,
-  RecurringTaskRecord, TaskArrangement, TaskError, TaskListInput, TaskListStatusFilter, TaskListV3,
+  CreateRecurringTaskInput, CreateTaskInput, RecurringTaskDetail, RecurringTaskList,
+  RecurringTaskRecord, TaskArrangement, TaskError, TaskListStatusFilter, TaskListV3,
   TaskRecordV3, TaskStore, TaskStoreResult,
 } from "../task-store.js";
 import { createWorkTaskCreateTool, WORK_TASK_CREATE_INSTRUCTIONS, workTaskCreateConfirmation, type WorkTaskCreateHost } from "../work-task-create.js";
@@ -67,7 +67,7 @@ export interface TaskModuleOptions {
   workTaskCreate?: WorkTaskCreateHost;
 }
 
-const TASK_INSTRUCTIONS = " For a user-requested reminder, call task_create once or task_repeat_create for daily or weekly, with arrangement {kind:\"reminder\",source:\"none\",notification:\"always\",declarationVersion:1}. Put the reminder subject in prompt. If the clock is incomplete, choose the default from the task instructions and call the tool so the confirmation card shows time, repeat, and text; do not ask「你想几点」 first. After success, the user-visible reply is exactly the tool result readback, such as「已定：明天 9:00 提醒开会」, with no task id or JSON. A daily or weekly Todoist briefing still uses todoist-brief and asks when the source is missing; never invent a Todoist source. The tool preview is the one arrangement confirmation including background activation where wired. Do not create arbitrary scheduled shell/file/computer jobs. RSS uses its existing bound subscription setup, never an arbitrary task prompt. A saved arrangement is not proof the worker ran or that a notification was delivered; report service.enabled false honestly when present. ";
+const TASK_INSTRUCTIONS = " For a user-requested reminder, call task_write with action \"create\" (once) or \"repeat_create\" (daily or weekly), with arrangement {kind:\"reminder\",source:\"none\",notification:\"always\",declarationVersion:1}. Put the reminder subject in prompt. If the clock is incomplete, choose the default from the task instructions and call the tool so the confirmation card shows time, repeat, and text; do not ask「你想几点」 first. After success, the user-visible reply is exactly the tool result readback, such as「已定：明天 9:00 提醒开会」, with no task id or JSON. A daily or weekly Todoist briefing still uses todoist-brief and asks when the source is missing; never invent a Todoist source. The tool preview is the one arrangement confirmation including background activation where wired. Do not create arbitrary scheduled shell/file/computer jobs. RSS uses its existing bound subscription setup, never an arbitrary task prompt. A saved arrangement is not proof the worker ran or that a notification was delivered; report service.enabled false honestly when present. ";
 
 const skillScheduleInstructions = (skills: readonly { id: string; hash: string; description: string }[]): string =>
   ` For an explicitly requested registered Skill schedule, the arrangement is {kind:"skill",source:"none",notification:"always",declarationVersion:1,skillId,skillHash}. Use the exact registered hash and the user-provided input as prompt (at most 4 KiB). Never schedule memory consolidation, infer a new Skill, grant tools or include private conversation/Memory as input without an explicit user instruction. These text Skills receive only their declared input, not current/news/workspace data. Available schedule Skills: ${JSON.stringify(skills.map(s => ({ id: s.id, hash: s.hash, description: s.description.slice(0, 80) })))}`;
@@ -103,12 +103,64 @@ const recurringTaskSummarySchema = z.object({
 });
 const taskFailureSchema = z.object({ ok: z.literal(false), error: taskErrorSchema });
 
-const taskCreateInputSchema = z.object({ prompt: z.string(), runAt: z.string(), arrangement: inputArrangementSchema.optional() });
-const taskListInputSchema = z.object({ status: taskListStatusSchema.optional(), limit: z.number().int().min(1).max(50).optional(), recurringTaskId: z.string().min(1).optional(), inbox: z.boolean().optional() });
-const idInputSchema = z.object({ id: z.string().min(1) });
-const taskRescheduleInputSchema = z.object({ id: z.string().min(1), runAt: z.string() });
-const createRecurringTaskInputSchema = z.object({ prompt: z.string(), recurrence: recurrenceSchema, arrangement: inputArrangementSchema.optional() });
-const recurringTaskListInputSchema = z.object({ status: recurringTaskStatusSchema.optional(), limit: z.number().int().min(1).max(50).optional() });
+const taskReadInputSchema = z.object({
+  action: z.enum(["list", "get", "repeat_list", "repeat_get"]),
+  id: z.string().min(1).optional(),
+  status: z.enum(["pending", "running", "completed", "cancelled", "attention", "active", "paused"]).optional(),
+  limit: z.number().int().min(1).max(50).optional(),
+  recurringTaskId: z.string().min(1).optional(),
+  inbox: z.boolean().optional(),
+}).strict().superRefine((val, ctx) => {
+  const issue = (message: string) => ctx.addIssue({ code: "custom", message });
+  if (val.action === "get" || val.action === "repeat_get") {
+    if (!val.id) issue(`${val.action} requires id`);
+    if (val.status !== undefined || val.limit !== undefined || val.recurringTaskId !== undefined || val.inbox !== undefined) {
+      issue(`${val.action} forbids status, limit, recurringTaskId and inbox`);
+    }
+    return;
+  }
+  if (val.id !== undefined) issue(`${val.action} forbids id`);
+  if (val.action === "list") {
+    if (val.status === "active" || val.status === "paused") issue("list status must be pending, running, completed, cancelled or attention");
+    return;
+  }
+  if (val.recurringTaskId !== undefined || val.inbox !== undefined) issue("repeat_list forbids recurringTaskId and inbox");
+  if (val.status === "pending" || val.status === "running" || val.status === "completed" || val.status === "attention") {
+    issue("repeat_list status must be active, paused or cancelled");
+  }
+});
+
+const taskWriteInputSchema = z.object({
+  action: z.enum(["create", "cancel", "reschedule", "ack", "repeat_create", "repeat_pause", "repeat_resume", "repeat_cancel"]),
+  id: z.string().min(1).optional(),
+  prompt: z.string().optional(),
+  runAt: z.string().optional(),
+  recurrence: recurrenceSchema.optional(),
+  arrangement: inputArrangementSchema.optional(),
+}).strict().superRefine((val, ctx) => {
+  const issue = (message: string) => ctx.addIssue({ code: "custom", message });
+  if (val.action === "create") {
+    if (val.prompt === undefined || val.runAt === undefined) issue("create requires prompt and runAt");
+    if (val.id !== undefined || val.recurrence !== undefined) issue("create forbids id and recurrence");
+    return;
+  }
+  if (val.action === "repeat_create") {
+    if (val.prompt === undefined || val.recurrence === undefined) issue("repeat_create requires prompt and recurrence");
+    if (val.id !== undefined || val.runAt !== undefined) issue("repeat_create forbids id and runAt");
+    return;
+  }
+  if (val.id === undefined) issue(`${val.action} requires id`);
+  if (val.action === "reschedule") {
+    if (val.runAt === undefined) issue("reschedule requires runAt");
+    if (val.prompt !== undefined || val.recurrence !== undefined || val.arrangement !== undefined) {
+      issue("reschedule forbids prompt, recurrence and arrangement");
+    }
+    return;
+  }
+  if (val.prompt !== undefined || val.runAt !== undefined || val.recurrence !== undefined || val.arrangement !== undefined) {
+    issue(`${val.action} forbids prompt, runAt, recurrence and arrangement`);
+  }
+});
 
 const withExtras = <T extends z.ZodTypeAny>(valueSchema: T) => z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), value: valueSchema, service: serviceSchema.optional(), taskSaved: z.boolean().optional(), backgroundReady: z.boolean().optional(), readback: z.string().optional() }),
@@ -124,6 +176,8 @@ const recurringTaskRecordOutputSchema = withExtras(recurringTaskRecordSchema);
 const taskListOutputSchema = plainOutput(z.object({ tasks: z.array(taskSummarySchema), truncated: z.boolean() }));
 const recurringTaskListOutputSchema = plainOutput(z.object({ recurringTasks: z.array(recurringTaskSummarySchema), truncated: z.boolean() }));
 const recurringTaskDetailOutputSchema = plainOutput(z.object({ recurringTask: recurringTaskRecordSchema, latestTask: taskRecordSchema.nullable() }));
+const taskReadOutputSchema = z.union([taskListOutputSchema, taskRecordOutputSchema, recurringTaskListOutputSchema, recurringTaskDetailOutputSchema]);
+const taskWriteOutputSchema = z.union([taskRecordOutputSchema, recurringTaskRecordOutputSchema]);
 
 const meta = (name: string, risk: "read" | "write", idempotent = true, timeoutMs = 1_000): RegisteredTool["metadata"] =>
   ({ name, version: "1", risk, timeoutMs, idempotent });
@@ -139,7 +193,7 @@ const renderRecurrence = (r: Recurrence): string => r.kind === "daily" ? `daily 
 
 export function formatTaskRescheduleConfirmation(input: { id?: unknown; runAt?: unknown }, current: TaskStoreResult<TaskRecordV3>): string {
   const previousRunAt = current.ok ? current.value.runAt : `unavailable (${current.error.code}: ${current.error.message})`;
-  return `\nTool: task_reschedule\nID: ${JSON.stringify(input.id)}\nCurrent runAt (preview): ${JSON.stringify(previousRunAt)}\nRequested runAt: ${JSON.stringify(input.runAt)}\nThe store rechecks task status under its lock; this preview does not reserve the task.\nAllow this call? [y/n] `;
+  return `\nTool: task_write (reschedule)\nID: ${JSON.stringify(input.id)}\nCurrent runAt (preview): ${JSON.stringify(previousRunAt)}\nRequested runAt: ${JSON.stringify(input.runAt)}\nThe store rechecks task status under its lock; this preview does not reserve the task.\nAllow this call? [y/n] `;
 }
 
 function runCommand<T>(ctx: { notify(message: string): void }, operation: () => Promise<TaskStoreResult<T>>, onSuccess: (value: T) => string): Promise<void> {
@@ -225,8 +279,10 @@ export function createTaskModule(store: TaskStore, options: TaskModuleOptions = 
 
   function confirmation(input: BeforeToolExecuteInput): ToolConfirmationCard | Promise<ToolConfirmationCard | undefined> | undefined {
     if (input.toolName === "work_task_create") return workTaskCreateConfirmation(input.input);
+    if (input.toolName !== "task_write") return undefined;
     const req = typeof input.input === "object" && input.input !== null ? input.input as Record<string, unknown> : {};
-    if ((input.toolName === "task_create" || input.toolName === "task_repeat_create") && req.arrangement !== undefined) {
+    const action = req.action;
+    if ((action === "create" || action === "repeat_create") && req.arrangement !== undefined) {
       const arr = typeof req.arrangement === "object" && req.arrangement !== null ? req.arrangement as Record<string, unknown> : {};
       const render = (status?: TaskAutomationStatus) => {
         const destination = options.arrangementDestination?.();
@@ -258,23 +314,23 @@ export function createTaskModule(store: TaskStore, options: TaskModuleOptions = 
       return options.automationStatus ? options.automationStatus().then(render, err => render({ available: false, registered: false, running: false, todoistPlanningAvailable: false, message: String(err) })) : render();
     }
     const id = typeof req.id === "string" ? req.id : "";
-    if (input.toolName === "task_cancel") {
+    if (action === "cancel") {
       return store.get(id).then(current => !current.ok || current.value.arrangement?.kind !== "reminder" ? undefined : reminderConfirmation({
         action: "cancel", prompt: current.value.prompt, runAt: current.value.runAt, clock: speechClock(),
         footnote: "取消后不会再为这条提醒提交通知。已经提交的通知不会撤回。",
       }));
     }
-    if (input.toolName === "task_repeat_pause" || input.toolName === "task_repeat_resume" || input.toolName === "task_repeat_cancel") {
-      const action = input.toolName === "task_repeat_pause" ? "pause" : input.toolName === "task_repeat_resume" ? "resume" : "cancel";
+    if (action === "repeat_pause" || action === "repeat_resume" || action === "repeat_cancel") {
+      const reminderAction = action === "repeat_pause" ? "pause" : action === "repeat_resume" ? "resume" : "cancel";
       return store.getRecurring(id).then(current => {
         const series = current.ok ? current.value.recurringTask : undefined;
         return series?.arrangement?.kind !== "reminder" ? undefined : reminderConfirmation({
-          action, prompt: series.prompt, recurrence: series.recurrence, clock: speechClock(),
+          action: reminderAction, prompt: series.prompt, recurrence: series.recurrence, clock: speechClock(),
           footnote: "只变更后续安排，不重放已经执行的结果，也不撤回已经提交的通知。",
         });
       });
     }
-    if (input.toolName === "task_reschedule") {
+    if (action === "reschedule") {
       return store.get(id).then(current => current.ok && current.value.arrangement?.kind === "reminder" && typeof req.runAt === "string"
         ? reminderConfirmation({ action: "reschedule", prompt: current.value.prompt, runAt: req.runAt, previousRunAt: current.value.runAt, clock: speechClock(), footnote: "保存时会再次核对状态。改期不代表通知已经送达。" })
         : formatTaskRescheduleConfirmation({ id: req.id, runAt: req.runAt }, current));
@@ -339,124 +395,72 @@ export function createTaskModule(store: TaskStore, options: TaskModuleOptions = 
         ctx.addInstructions(WORK_TASK_CREATE_INSTRUCTIONS);
       }
       const createTimeout = options.afterArrangementSaved === undefined ? 1_000 : 30_000;
-      const readTool = <I extends z.ZodType, O extends z.ZodType>(name: string, description: string, inputSchema: I, outputSchema: O, fn: (input: z.infer<I>) => Promise<z.infer<O>>) =>
-        ctx.registerTool({
-          metadata: meta(name, "read"),
-          tool: tool({
-            description, inputSchema, outputSchema,
-            execute: async (input: z.infer<I>, { abortSignal }): Promise<z.infer<O>> => {
-              const signal = abortSignal ?? neverAborted;
+
+      ctx.registerTool({
+        metadata: meta("task_read", "read", true, 1_000),
+        tool: tool({
+          description: "Read scheduled tasks and daily/weekly response schedules in the configured workspace. action=\"list\" lists one-time tasks (optional status: pending|running|completed|cancelled|attention, limit, recurringTaskId, inbox); \"get\" reads one task by id; \"repeat_list\" lists recurring schedules (optional status: active|paused|cancelled, limit); \"repeat_get\" reads one schedule and its latest task run by id.",
+          inputSchema: taskReadInputSchema,
+          outputSchema: taskReadOutputSchema,
+          execute: async (input, { abortSignal }) => {
+            const signal = abortSignal ?? neverAborted;
+            throwIfAborted(signal);
+            let res: z.infer<typeof taskReadOutputSchema>;
+            if (input.action === "list") {
+              res = await store.list({
+                ...(input.status === undefined ? {} : { status: input.status as TaskListStatusFilter }),
+                ...(input.limit === undefined ? {} : { limit: input.limit }),
+                ...(input.recurringTaskId === undefined ? {} : { recurringTaskId: input.recurringTaskId }),
+                ...(input.inbox === undefined ? {} : { inbox: input.inbox }),
+              });
+            } else if (input.action === "get") {
+              res = await store.get(input.id!);
+            } else if (input.action === "repeat_list") {
+              res = await store.listRecurring({
+                ...(input.status === undefined ? {} : { status: input.status as RecurringTaskRecord["status"] }),
+                ...(input.limit === undefined ? {} : { limit: input.limit }),
+              });
+            } else {
+              res = await store.getRecurring(input.id!);
+            }
+            throwIfAborted(signal);
+            return res;
+          },
+        }),
+      }, permission);
+
+      ctx.registerTool({
+        metadata: meta("task_write", "write", false, createTimeout),
+        tool: tool({
+          description: "Create, reschedule, cancel, acknowledge, or manage daily/weekly schedules. Actions: \"create\" (prompt, runAt, optional arrangement), \"reschedule\" (id, runAt; one-time tasks only, keeps ID), \"cancel\" (id; before worker claims it), \"ack\" (id; only after explicit user confirmation of a terminal task), \"repeat_create\" (prompt, recurrence with fixed UTC offset, optional arrangement), \"repeat_pause\"/\"repeat_resume\"/\"repeat_cancel\" (id). A natural-language reminder must set arrangement {kind:\"reminder\", source:\"none\", notification:\"always\", declarationVersion:1}; that delivers once without a model Run. A complete arrangement may instead declare a read-only Todoist brief or a registered tool-free text Skill pinned by skillId/skillHash (source none, notification always; prompt at most 4 KiB, no inherited Memory or tools). RSS requires its existing bound subscription. Approval covers saving the displayed arrangement and host background setup; report service state separately from execution or delivery. When the result includes readback, that sentence is the entire user-visible reply.",
+          inputSchema: taskWriteInputSchema,
+          outputSchema: taskWriteOutputSchema,
+          execute: async (input, { abortSignal }): Promise<TaskToolResult<TaskRecordV3> | TaskToolResult<RecurringTaskRecord>> => {
+            const signal = abortSignal ?? neverAborted;
+            throwIfAborted(signal);
+            if (input.action === "create") {
+              const checked = await checkArrangement(input.arrangement, input.prompt!);
+              if (!checked.ok) return checked;
               throwIfAborted(signal);
-              const res = await fn(input);
+              const normalized: CreateTaskInput = { prompt: input.prompt!, runAt: input.runAt!, ...(input.arrangement === undefined ? {} : { arrangement: input.arrangement }) };
+              return speakOnce("schedule", await serviceAfterSave(await toolCommitResult(store.create(normalized, signal)), "once", input.arrangement));
+            }
+            if (input.action === "repeat_create") {
+              const checked = await checkArrangement(input.arrangement, input.prompt!);
+              if (!checked.ok) return checked;
               throwIfAborted(signal);
-              return res;
-            },
-          }),
-        }, permission);
-
-      ctx.registerTool({
-        metadata: meta("task_create", "write", false, createTimeout),
-        tool: tool({
-          description: "Schedule one future response. A natural-language reminder must set arrangement {kind:\"reminder\", source:\"none\", notification:\"always\", declarationVersion:1}; that kind delivers once without a model Run. A complete arrangement may instead declare a read-only Todoist brief or a registered tool-free text Skill pinned by skillId/skillHash (source none, notification always). Skill input is prompt, at most 4 KiB, with no inherited Memory or tools. RSS requires its existing binding. Approval covers saving the displayed arrangement and host background setup; report service state separately from execution or delivery. When the result includes readback, that sentence is the entire user-visible reply.",
-          inputSchema: taskCreateInputSchema, outputSchema: taskRecordOutputSchema,
-          execute: async (input, { abortSignal }): Promise<TaskToolResult<TaskRecordV3>> => {
-            const signal = abortSignal ?? neverAborted;
-            throwIfAborted(signal);
-            const checked = await checkArrangement(input.arrangement, input.prompt);
-            if (!checked.ok) return checked;
-            throwIfAborted(signal);
-            const normalized: CreateTaskInput = { prompt: input.prompt, runAt: input.runAt, ...(input.arrangement === undefined ? {} : { arrangement: input.arrangement }) };
-            return speakOnce("schedule", await serviceAfterSave(await toolCommitResult(store.create(normalized, signal)), "once", input.arrangement));
+              const normalized: CreateRecurringTaskInput = { prompt: input.prompt!, recurrence: input.recurrence!, ...(input.arrangement === undefined ? {} : { arrangement: input.arrangement }) };
+              return speakRecurring("schedule", await serviceAfterSave(await toolCommitResult(store.createRecurring(normalized, signal)), "recurring", input.arrangement));
+            }
+            if (input.action === "cancel") return speakOnce("cancel", await toolCommitResult(store.cancel(input.id!, signal)));
+            if (input.action === "reschedule") return speakOnce("reschedule", await backgroundAfterUpdate(await toolCommitResult(store.reschedule(input.id!, input.runAt!, signal))));
+            if (input.action === "ack") return toolCommitResult(store.acknowledge(input.id!, signal));
+            if (input.action === "repeat_pause") return speakRecurring("pause", await toolCommitResult(store.pauseRecurring(input.id!, signal)));
+            if (input.action === "repeat_resume") return speakRecurring("resume", await backgroundAfterUpdate(await toolCommitResult(store.resumeRecurring(input.id!, signal))));
+            return speakRecurring("cancel", await toolCommitResult(store.cancelRecurring(input.id!, signal)));
           },
         }),
       }, permission);
-
-      readTool("task_list", "List tasks in the configured workspace.", taskListInputSchema, taskListOutputSchema, input =>
-        store.list({
-          ...(input.status === undefined ? {} : { status: input.status }),
-          ...(input.limit === undefined ? {} : { limit: input.limit }),
-          ...(input.recurringTaskId === undefined ? {} : { recurringTaskId: input.recurringTaskId }),
-          ...(input.inbox === undefined ? {} : { inbox: input.inbox }),
-        }));
-      readTool("task_get", "Read one scheduled task and its result.", idInputSchema, taskRecordOutputSchema, ({ id }) => store.get(id));
-
-      ctx.registerTool({
-        metadata: meta("task_cancel", "write"),
-        tool: tool({
-          description: "Cancel a scheduled task before the worker claims it. For a reminder, the result readback is the entire user-visible reply.",
-          inputSchema: idInputSchema, outputSchema: taskRecordOutputSchema,
-          execute: async ({ id }, { abortSignal }): Promise<TaskToolResult<TaskRecordV3>> => {
-            const signal = abortSignal ?? neverAborted;
-            throwIfAborted(signal);
-            return speakOnce("cancel", await toolCommitResult(store.cancel(id, signal)));
-          },
-        }),
-      }, permission);
-
-      ctx.registerTool({
-        metadata: meta("task_reschedule", "write"),
-        tool: tool({
-          description: "Change the future runAt of an existing one-time scheduled task without changing its ID. Running, terminal, and recurring occurrences cannot be rescheduled. For a reminder, the result readback is the entire user-visible reply.",
-          inputSchema: taskRescheduleInputSchema, outputSchema: taskRecordOutputSchema,
-          execute: async ({ id, runAt }, { abortSignal }): Promise<TaskToolResult<TaskRecordV3>> => {
-            const signal = abortSignal ?? neverAborted;
-            throwIfAborted(signal);
-            return speakOnce("reschedule", await backgroundAfterUpdate(await toolCommitResult(store.reschedule(id, runAt, signal))));
-          },
-        }),
-      }, permission);
-
-      ctx.registerTool({
-        metadata: meta("task_ack", "write"),
-        tool: tool({
-          description: "Mark one completed, failed, or interrupted task as acknowledged after explicit user confirmation; reading or summarizing it is not acknowledgement.",
-          inputSchema: idInputSchema, outputSchema: taskRecordOutputSchema,
-          execute: async ({ id }, { abortSignal }): Promise<TaskStoreResult<TaskRecordV3>> => {
-            const signal = abortSignal ?? neverAborted;
-            throwIfAborted(signal);
-            return toolCommitResult(store.acknowledge(id, signal));
-          },
-        }),
-      }, permission);
-
-      ctx.registerTool({
-        metadata: meta("task_repeat_create", "write", false, createTimeout),
-        tool: tool({
-          description: "Create an active daily or weekly response schedule with a fixed UTC offset. A natural-language reminder must set arrangement {kind:\"reminder\", source:\"none\", notification:\"always\", declarationVersion:1}. A complete arrangement may instead declare a read-only Todoist brief or a registered tool-free text Skill pinned by skillId/skillHash (none/always). Skill input is prompt, at most 4 KiB; no Memory or tools are inherited. RSS requires its existing bound subscription. Approval covers saving and host background setup; service state does not prove execution or receipt. When the result includes readback, that sentence is the entire user-visible reply.",
-          inputSchema: createRecurringTaskInputSchema, outputSchema: recurringTaskRecordOutputSchema,
-          execute: async (input, { abortSignal }): Promise<TaskToolResult<RecurringTaskRecord>> => {
-            const signal = abortSignal ?? neverAborted;
-            throwIfAborted(signal);
-            const checked = await checkArrangement(input.arrangement, input.prompt);
-            if (!checked.ok) return checked;
-            throwIfAborted(signal);
-            const normalized: CreateRecurringTaskInput = { prompt: input.prompt, recurrence: input.recurrence, ...(input.arrangement === undefined ? {} : { arrangement: input.arrangement }) };
-            return speakRecurring("schedule", await serviceAfterSave(await toolCommitResult(store.createRecurring(normalized, signal)), "recurring", input.arrangement));
-          },
-        }),
-      }, permission);
-
-      readTool("task_repeat_list", "List daily and weekly response schedules.", recurringTaskListInputSchema, recurringTaskListOutputSchema, input =>
-        store.listRecurring({ ...(input.status === undefined ? {} : { status: input.status }), ...(input.limit === undefined ? {} : { limit: input.limit }) }));
-      readTool("task_repeat_get", "Read one response schedule and its latest task run.", idInputSchema, recurringTaskDetailOutputSchema, ({ id }) => store.getRecurring(id));
-
-      for (const [name, desc, action, fn] of [
-        ["task_repeat_pause", "Pause a response schedule without cancelling its history. For a reminder, the result readback is the entire user-visible reply.", "pause" as const, (id: string, s: AbortSignal) => toolCommitResult(store.pauseRecurring(id, s))],
-        ["task_repeat_resume", "Resume a paused response schedule at its next occurrence. For a reminder, the result readback is the entire user-visible reply.", "resume" as const, async (id: string, s: AbortSignal) => backgroundAfterUpdate(await toolCommitResult(store.resumeRecurring(id, s)))],
-        ["task_repeat_cancel", "Permanently cancel a response schedule and keep its history. For a reminder, the result readback is the entire user-visible reply.", "cancel" as const, (id: string, s: AbortSignal) => toolCommitResult(store.cancelRecurring(id, s))],
-      ] as const) {
-        ctx.registerTool({
-          metadata: meta(name, "write"),
-          tool: tool({
-            description: desc, inputSchema: idInputSchema, outputSchema: recurringTaskRecordOutputSchema,
-            execute: async ({ id }, { abortSignal }): Promise<TaskToolResult<RecurringTaskRecord>> => {
-              const signal = abortSignal ?? neverAborted;
-              throwIfAborted(signal);
-              return speakRecurring(action, await fn(id, signal));
-            },
-          }),
-        }, permission);
-      }
 
       ctx.addInstructions(TASK_INSTRUCTIONS);
       if (options.schedulableSkills?.length) ctx.addInstructions(skillScheduleInstructions(options.schedulableSkills));

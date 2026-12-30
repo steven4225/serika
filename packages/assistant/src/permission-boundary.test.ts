@@ -31,7 +31,7 @@ const sink = () => {
   const s = new Writable({ write(c, _e, done) { s.text += String(c); done(); } }) as Writable & { text: string };
   s.text = ""; return s;
 };
-const risk: ToolRiskLookup = (n) => ({ read_file: "read", web_search: "read", memory_list: "read", computer_observe: "read", recipe_list: "read", write_file: "write", task_create: "write" } as Record<string, "read" | "write">)[n];
+const risk: ToolRiskLookup = (n) => ({ read_file: "read", web_search: "read", memory_list: "read", computer_observe: "read", recipe_list: "read", write_file: "write", task_write: "write", task_read: "read" } as Record<string, "read" | "write">)[n];
 let callSeq = 0;
 const toolCall = (toolName: string, input: unknown = {}, agentId = "calculator", signal = new AbortController().signal): BeforeToolExecuteInput =>
   ({ toolName, toolCallId: `c-${++callSeq}`, input, definition: { id: agentId }, signal } as unknown as BeforeToolExecuteInput);
@@ -46,7 +46,7 @@ describe("b0 permission boundary snapshot & directory access", () => {
     const calls = [
       ["capability_status", {}], ["memory_read", { query: "乌龙茶" }],
       ["memory_write", { operation: "add", scope: "user", text: request, category: "preference", sourceQuote: request, identity: { subject: "用户", attribute: "茶", value: "乌龙茶" } }],
-      ["task_list", {}], ["read_file", { path: "note.txt" }],
+      ["task_read", { action: "list" }], ["read_file", { path: "note.txt" }],
       ["write_file", { path: "created.txt", content: "allowed" }], ["shell_exec", { command: "pwd", cwd: "." }],
     ] as const;
     const rows: Record<string, unknown> = {};

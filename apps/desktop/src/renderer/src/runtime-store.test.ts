@@ -353,11 +353,16 @@ describe("RuntimeStore state transitions, receipts, history pagination, and star
 
     const failRem = rowsFromHistory([
       { id: "u", role: "user", parts: [{ type: "text", text: "提醒喝水" }] },
-      { id: "a", role: "assistant", parts: [{ type: "dynamic-tool", toolCallId: "r", toolName: "task_create", state: "output-available", input: {}, output: { ok: false, error: { code: "FAIL", message: "err" } } }, { type: "text", text: "已定：喝水 scheduled" }] },
+      { id: "a", role: "assistant", parts: [{ type: "dynamic-tool", toolCallId: "r", toolName: "task_write", state: "output-available", input: { action: "create" }, output: { ok: false, error: { code: "FAIL", message: "err" } } }, { type: "text", text: "已定：喝水 scheduled" }] },
     ]);
     const primary = renderConv(failRem).split('class="personal-message role-assistant')[1]?.split("原始回复")[0] ?? "";
     assert.match(primary, /没有设成/);
     assert.doesNotMatch(primary, /已定/);
+    const legacyFailRem = rowsFromHistory([
+      { id: "u", role: "user", parts: [{ type: "text", text: "提醒喝水" }] },
+      { id: "a", role: "assistant", parts: [{ type: "dynamic-tool", toolCallId: "r", toolName: "task_create", state: "output-available", input: {}, output: { ok: false, error: { code: "FAIL", message: "err" } } }, { type: "text", text: "已定：喝水 scheduled" }] },
+    ]);
+    assert.match(renderConv(legacyFailRem).split('class="personal-message role-assistant')[1]?.split("原始回复")[0] ?? "", /没有设成/);
 
     const liveEdit: ToolRow = { kind: "tool", key: "ed", toolCallId: "ed", toolName: "edit_file", status: "ok", inputPath: "src/sum.js", fileChange: { before: "a-b", after: "a+b", truncated: false }, receipt: { kind: "file", path: "src/sum.js", bytes: 12 } };
     assert.equal(toolPresentation(liveEdit).status, "返回成功");
@@ -391,7 +396,7 @@ describe("RuntimeStore state transitions, receipts, history pagination, and star
       renderToStaticMarkup(createElement(ApprovalCard, { approval: p, deciding: false, onDecision: () => { throw new Error("no auto"); } }));
     const baseAppr: PendingApproval = { approvalId: "a1", toolCallId: "c1", toolName: "computer_observe", input: { bundleId: "com.apple.TextEdit" }, preview: "" };
     assert.match(renderAppr(baseAppr), /class="btn-primary" disabled=""/);
-    assert.match(renderAppr({ ...baseAppr, toolName: "task_reschedule" }), /正在生成预览/);
+    assert.match(renderAppr({ ...baseAppr, toolName: "task_write", input: { action: "reschedule" } }), /正在生成预览/);
     assert.doesNotMatch(renderAppr({ ...baseAppr, preview: "观察窗口" }), /class="btn-primary" disabled=""/);
     assert.match(renderAppr({ ...baseAppr, toolName: "read_file", preview: "读 a.txt", remember: { label: "本次对话内不再询问 read_file" } }), /允许并在本次对话内记住/);
     const oneShotAppr = renderAppr({ ...baseAppr, toolName: "read_file", preview: "读 a.txt" });

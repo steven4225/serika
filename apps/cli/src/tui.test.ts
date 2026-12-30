@@ -267,8 +267,10 @@ describe("runTui rendering, lifecycle, and slash commands", () => {
       q.push(makeEvent("r1", "t1", 1, "model.retry.scheduled", { stepNumber: 1, nextAttempt: 2, maxAttempts: 3, delayMs: 250, error: { code: "MODEL_UNAVAILABLE", message: "temp", retryable: true, phase: "model" } }));
       q.push(makeEvent("r1", "t1", 3, "tool.call.completed", { toolCallId: "c2", toolName: "edit_file", output: { ok: true, path: "notes/today.md", bytes: 17 } }));
       q.push(makeEvent("r1", "t1", 4, "tool.call.completed", { toolCallId: "c3", toolName: "pomodoro_start", output: { outcome: "started", status: { state: "running", durationMinutes: 25, endsAt: "2026-09-15T01:25:00.000Z" } } }));
-      q.push(makeEvent("r1", "t1", 5, "tool.call.completed", { toolCallId: "c4", toolName: "task_create", output: { ok: true, value: { id: "task-1", runAt: "2026-09-15T02:00:00.000Z", prompt: "提醒我喝水" } } }));
-      q.push(makeEvent("r1", "t1", 6, "tool.call.completed", { toolCallId: "c5", toolName: "task_reschedule", output: { ok: true, value: { id: "task-1", runAt: "2026-09-15T07:00:00.000Z" } } }));
+      q.push(makeEvent("r1", "t1", 5, "tool.call.requested", { toolCallId: "c4", toolName: "task_write", input: { action: "create" } }));
+      q.push(makeEvent("r1", "t1", 5, "tool.call.completed", { toolCallId: "c4", toolName: "task_write", output: { ok: true, value: { id: "task-1", runAt: "2026-09-15T02:00:00.000Z", prompt: "提醒我喝水" } } }));
+      q.push(makeEvent("r1", "t1", 6, "tool.call.requested", { toolCallId: "c5", toolName: "task_write", input: { action: "reschedule" } }));
+      q.push(makeEvent("r1", "t1", 6, "tool.call.completed", { toolCallId: "c5", toolName: "task_write", output: { ok: true, value: { id: "task-1", runAt: "2026-09-15T07:00:00.000Z" } } }));
       q.push(makeEvent("r1", "t1", 7, "tool.call.completed", { toolCallId: "c6", toolName: "memory_add", output: { ok: true, entry: { id: "mem-1", revision: 2 } } }));
       q.push(makeEvent("r1", "t1", 8, "tool.call.completed", { toolCallId: "c7", toolName: "memory_update", output: { ok: true, entry: { id: "mem-1", revision: 3 } } }));
       q.push(makeEvent("r1", "t1", 9, "tool.call.completed", { toolCallId: "c8", toolName: "memory_apply_candidate", output: { ok: true, value: { memoryId: "mem-2", memoryRevision: 1 } } }));
@@ -280,8 +282,8 @@ describe("runTui rendering, lifecycle, and slash commands", () => {
       /\[model retry 2\/3 in 250ms: MODEL_UNAVAILABLE\]/,
       /- edit_file: notes\/today\.md \(17 bytes\)/,
       /- pomodoro_start: 已启动 25 分钟番茄钟，预计 2026-09-15T01:25:00\.000Z 结束。/,
-      /- task_create: 已创建任务 task-1，执行时间 2026-09-15T02:00:00\.000Z，内容：提醒我喝水/,
-      /- task_reschedule: 已改期任务 task-1，新执行时间 2026-09-15T07:00:00\.000Z/,
+      /- task_write \(create\): 已创建任务 task-1，执行时间 2026-09-15T02:00:00\.000Z，内容：提醒我喝水/,
+      /- task_write \(reschedule\): 已改期任务 task-1，新执行时间 2026-09-15T07:00:00\.000Z/,
       /- memory_add: 已保存记忆 mem-1，版本 2/,
       /- memory_update: 已更新记忆 mem-1，版本 3/,
       /- memory_apply_candidate: 已保存记忆 mem-2，版本 1/,
@@ -289,13 +291,15 @@ describe("runTui rendering, lifecycle, and slash commands", () => {
     ]) assert.match(richFailed, pattern);
 
     const cancelledOut = await runWithEvents((q) => {
-      q.push(makeEvent("r1", "t1", 1, "tool.call.completed", { toolCallId: "c1", toolName: "task_reschedule", output: { ok: true, value: { id: "task-1", runAt: "2026-09-15T07:00:00.000Z" } } }));
+      q.push(makeEvent("r1", "t1", 1, "tool.call.requested", { toolCallId: "c1", toolName: "task_write", input: { action: "reschedule" } }));
+      q.push(makeEvent("r1", "t1", 2, "tool.call.completed", { toolCallId: "c1", toolName: "task_write", output: { ok: true, value: { id: "task-1", runAt: "2026-09-15T07:00:00.000Z" } } }));
     }, cancelledResult("r1", "t1"));
     assert.match(cancelledOut, /已改期任务 task-1/);
 
     const rejectedToolsOut = await runWithEvents((q) => {
-      for (const [i, name] of (["task_create", "task_reschedule", "memory_add"] as const).entries()) {
-        q.push(makeEvent("r1", "t1", i + 1, "tool.call.completed", { toolCallId: `c${i}`, toolName: name, output: { ok: false } }));
+      for (const [i, [name, input]] of ([["task_write", { action: "create" }], ["task_write", { action: "reschedule" }], ["memory_add", {}]] as const).entries()) {
+        q.push(makeEvent("r1", "t1", i * 2 + 1, "tool.call.requested", { toolCallId: `c${i}`, toolName: name, input }));
+        q.push(makeEvent("r1", "t1", i * 2 + 2, "tool.call.completed", { toolCallId: `c${i}`, toolName: name, output: { ok: false } }));
       }
     }, failedResult("r1", "t1"));
     assert.doesNotMatch(rejectedToolsOut, /已完成的操作/);
@@ -383,7 +387,7 @@ describe("createToolConfirmation & runTui end-to-end confirmation", () => {
   it("enforces preview readiness, replacement race safety, observer isolation, tool prompt formatting, and single-pending state", async () => {
     const delayed = deferred<string>();
     const c1 = moduleConfirmation(outputBuffer(), { generateId: () => "d1", prompt: () => delayed.promise });
-    const p1 = Promise.resolve(c1.beforeToolExecute(toolInput("task_reschedule", new AbortController().signal, { id: "t1" })));
+    const p1 = Promise.resolve(c1.beforeToolExecute(toolInput("task_write", new AbortController().signal, { action: "reschedule", id: "t1" })));
     assert.equal(c1.resolveApproval({ approvalId: "d1", decision: "allow" }), false);
     delayed.resolve("preview\nAllow? [y/n] ");
     await Promise.resolve();

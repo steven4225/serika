@@ -29,7 +29,6 @@ import { CLI_DISCOVERY_INSTRUCTIONS, HOST_SHELL_TOOL_DESCRIPTION } from "./modul
 process.env.TZ = "UTC";
 
 import { MEMORY_PRIMARY_WRITE_INSTRUCTIONS } from "./memory-write.js";
-import { DIRECTORY_FILE_INSTRUCTIONS } from "./directory-file-tool.js";
 import { SEATBELT_INSTRUCTIONS } from "./modules/seatbelt-policy.js";
 import { WORK_TASK_CREATE_INSTRUCTIONS } from "./work-task-create.js";
 
@@ -203,7 +202,8 @@ function assertStep3Assembly(actual: string, baseline: string, autonomous = fals
     .replaceAll("工作目录不是操作系统隔离；主机命令仍需明确批准。", "工作目录不是操作系统隔离。授权目录外的路径会直接拒绝、不会执行。同一工作目录及其子目录批准一次后，在当前任务内沿用；没有任务时沿用当前对话，直到结束、撤回或空闲满 30 分钟。");
   const schemas = (text: string) => new Map([...text.matchAll(/## tool (\S+)\n\n([\s\S]*?)(?=\n\n## tool |\n\n# instructions)/g)].map(match => [match[1]!, match[2]!]));
   const before = schemas(baseline), after = schemas(actual), hadMemory = before.has("memory_add");
-  for (const name of ["history_search", "history_read"]) { assert.ok(after.has(name)); after.delete(name); }
+  assert.ok(!after.has("history_search"));
+  assert.ok(after.has("history_read")); after.delete("history_read");
   assert.ok(after.has("memory_read")); after.delete("memory_read");
   for (const name of before.keys()) if (name.startsWith("memory_")) { assert.ok(!after.has(name)); before.delete(name); }
   if (!autonomous && hadMemory) { assert.ok(after.get("memory_write")?.includes("replace")); after.delete("memory_write"); } else assert.ok(!after.has("memory_write"));
@@ -216,9 +216,12 @@ function assertStep3Assembly(actual: string, baseline: string, autonomous = fals
     const value = before.get(name)!; const split = value.indexOf("\n\n{");
     let description = value.slice(0, split); const schema = JSON.parse(value.slice(split + 2));
     schema.properties.directory = { type: "string", ...(name === "shell_exec" ? { minLength: 1 } : {}) };
-    if (name !== "shell_exec") description = description.replace(" The path must be relative to the workspace.", "")
-      .replace("; the path must be relative to the workspace.", ".")
-      .replace("The path must be relative to the workspace and defaults to the workspace root;", "The path defaults to the selected root;") + DIRECTORY_FILE_INSTRUCTIONS;
+    if (name !== "shell_exec") {
+      description = description.replace(" The path must be relative to the workspace.", "")
+        .replace("; the path must be relative to the workspace.", ".")
+        .replace("The path must be relative to the workspace and defaults to the workspace root;", "The path defaults to the selected root;");
+      assert.equal(after.get(name)?.includes("Credential paths cannot be read or written."), false, `${name} should not repeat DIRECTORY_FILE_INSTRUCTIONS`);
+    }
     before.set(name, description + "\n\n" + JSON.stringify(schema, null, 2));
   }
   if (before.has("checkpoint_prepare")) {
@@ -227,7 +230,26 @@ function assertStep3Assembly(actual: string, baseline: string, autonomous = fals
       before.delete(name);
     }
   }
+  const legacyTaskTools = [
+    "task_create", "task_list", "task_get", "task_cancel", "task_reschedule", "task_ack",
+    "task_repeat_create", "task_repeat_list", "task_repeat_get", "task_repeat_pause", "task_repeat_resume", "task_repeat_cancel",
+  ];
   if (before.has("task_create")) {
+    for (const name of legacyTaskTools) {
+      assert.ok(!after.has(name), `${name} must be consolidated`);
+      before.delete(name);
+    }
+    const readTool = after.get("task_read");
+    const writeTool = after.get("task_write");
+    assert.ok(readTool && writeTool);
+    const readSchema = JSON.parse(readTool.slice(readTool.indexOf("\n\n{") + 2));
+    const writeSchema = JSON.parse(writeTool.slice(writeTool.indexOf("\n\n{") + 2));
+    assert.equal(readSchema.type, "object");
+    assert.equal(writeSchema.type, "object");
+    assert.deepEqual(readSchema.properties.action.enum, ["list", "get", "repeat_list", "repeat_get"]);
+    assert.deepEqual(writeSchema.properties.action.enum, ["create", "cancel", "reschedule", "ack", "repeat_create", "repeat_pause", "repeat_resume", "repeat_cancel"]);
+    after.delete("task_read");
+    after.delete("task_write");
     const created = after.get("work_task_create");
     assert.match(created ?? "", /stays pending/);
     assert.match(created ?? "", /Do not start a Run/);
@@ -235,7 +257,11 @@ function assertStep3Assembly(actual: string, baseline: string, autonomous = fals
     assert.equal(created?.includes("operationId"), false);
     assert.equal(created?.includes("projectId"), false);
     after.delete("work_task_create");
-  } else assert.equal(after.has("work_task_create"), false);
+  } else {
+    assert.equal(after.has("task_read"), false);
+    assert.equal(after.has("task_write"), false);
+    assert.equal(after.has("work_task_create"), false);
+  }
   assert.deepEqual(after, before);
   const system = (text: string) => text.split("## message 0 system\n\n")[1]!.split(/\n\n(?:## message|# \/modules)/)[0]!;
   let oldSystem = system(baseline).replace(/In automatic memory mode,[\s\S]*?Active injected Memory overrides conflicting older transcript\/compaction, while the latest user request remains authoritative\./, "");
@@ -249,23 +275,27 @@ function assertStep3Assembly(actual: string, baseline: string, autonomous = fals
     .replace("The workspace cwd is not an operating-system sandbox, so do not claim that it prevents access outside the workspace.", "The working directory is not an operating-system sandbox, so do not claim that it prevents access outside the authorized directories.")
     .replace("Shell remains per-call confirmation.", "Host shell asks once for a working directory in the current task, then reuses that allow for that directory and its subdirectories until the task ends, is revoked, or sits idle for 30 minutes. Paths outside the directory allowlist are rejected and do not run.")
     .replace("with a workspace-relative path to find and read files", "with an authorized absolute path or an explicit project/directory-relative path to find and read files")
-    .replace("All file paths are relative to the configured workspace, not the application's source repository or previous test fixtures.", "Relative file paths use the explicit project or selected directory. Without an explicit base and with several authorized directories, ask the user to choose a directory.");
+    .replace("All file paths are relative to the configured workspace, not the application's source repository or previous test fixtures.", "Relative file paths use the explicit project or selected directory. Without an explicit base and with several authorized directories, ask the user to choose a directory. Read-only grants and protected control files cannot be written; credential paths cannot be read or written.")
+    .replace("call task_create once or task_repeat_create for daily or weekly", "call task_write with action \"create\" (once) or \"repeat_create\" (daily or weekly)");
   const newSystem = system(actual).replaceAll(WORK_TASK_CREATE_INSTRUCTIONS, "").replace(autonomous ? MEMORY_READ_INSTRUCTIONS : MEMORY_READ_INSTRUCTIONS + MEMORY_PRIMARY_WRITE_INSTRUCTIONS, "");
   assert.equal(newSystem, oldSystem);
   const section = (text: string, title: string) => text.split(`# ${title}\n\n`)[1]!.split(/\n\n# /)[0]!;
-  const modules = (text: string) => section(text, "/modules").replace(/\d+\/8192 bytes/g, "<BYTES>/8192 bytes").replaceAll("work_task_create, ", "").replace(/^checkpoint: (?:enabled|disabled)\n/m, "");
+  const taskToolList = (text: string) => text
+    .replaceAll("work_task_create, ", "")
+    .replaceAll("task_create, task_list, task_get, task_cancel, task_reschedule, task_ack, task_repeat_create, task_repeat_list, task_repeat_get, task_repeat_pause, task_repeat_resume, task_repeat_cancel", "task_read, task_write");
+  const modules = (text: string) => taskToolList(section(text, "/modules")).replace(/\d+\/8192 bytes/g, "<BYTES>/8192 bytes").replace(/^checkpoint: (?:enabled|disabled)\n/m, "");
   const expectedModules = modules(baseline)
     .replace("pinned preview 0 · <BYTES>/8192 bytes · truncated false · excluded otherThread 0, disabled 0, expired 0", "snapshot 0 · <BYTES>/8192 bytes · overflow false · excluded thread 0, documents 0, disabled 0, expired 0")
     .replace("无查询 pinned 预览不是下一轮实际命中数；未选中不表示已删除。记忆详情: 使用 memory_list / memory_get 查询（沿用工具确认）", "当前可生成快照的预览；已运行请求使用其保存的固定版本。超额及文档正文可通过 memory_read 按需读取。");
   assert.equal(modules(actual), expectedModules);
   assert.match(section(actual, "/capabilities"), /^terminal：未启用$/m);
-  const capabilities = (text: string) => section(text, "/capabilities").replace(/^memory：.*\n/m, "").replace(/^checkpoint：.*\n/m, "").replace(/^terminal：未启用\n/m, "").replaceAll("work_task_create, ", "");
+  const capabilities = (text: string) => taskToolList(section(text, "/capabilities")).replace(/^memory：.*\n/m, "").replace(/^checkpoint：.*\n/m, "").replace(/^terminal：未启用\n/m, "");
   assert.equal(capabilities(actual), capabilities(baseline));
   const status = (text: string, execution?: CapabilityStatus["execution"]) => { const value = JSON.parse(section(text, "capability_status"));
     if (execution) { assert.deepEqual(value.execution, execution); delete value.execution; }
-    value.tools = value.tools.filter((name: string) => name !== "work_task_create" && !name.startsWith("memory_") && !name.startsWith("history_") && !name.startsWith("checkpoint_"));
+    value.tools = value.tools.filter((name: string) => name !== "work_task_create" && !name.startsWith("memory_") && !name.startsWith("history_") && !name.startsWith("checkpoint_") && !name.startsWith("task_"));
     value.modules = value.modules.filter((module: { id: string }) => module.id !== "checkpoint").map((module: { id: string; registeredTools: string[] }) => module.id === "memory" ? { ...module, registeredTools: [] }
-      : module.id === "task" ? { ...module, registeredTools: module.registeredTools.filter(name => name !== "work_task_create") } : module);
+      : module.id === "task" ? { ...module, registeredTools: [] } : module);
     if (autonomous) value.modules = value.modules.filter((module: { id: string }) => module.id !== "memory");
     return value; };
   const currentStatus = status(actual, fixtureExecution({ workspace: "<ROOT>/workspace", shellEnabled: before.has("shell_exec") }));

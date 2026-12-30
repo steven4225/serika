@@ -554,10 +554,8 @@ const CHAT_ATTACHMENT_TEXT_BYTES = 128 * 1024;
 const TYPING_THROTTLE_MS = 4500;
 
 const TOOL_NAMES: Record<string, string> = {
-  task_create: "创建提醒",
+  task_read: "查看提醒",
   work_task_create: "保存工作任务",
-  task_repeat_create: "创建周期安排",
-  task_reschedule: "调整提醒时间",
   read_file: "读取文件",
   write_file: "写入文件",
   edit_file: "修改文件",
@@ -583,7 +581,28 @@ const TOOL_NAMES: Record<string, string> = {
   todoist_update_task: "更新 Todoist 任务",
 };
 
-function formatToolName(tool: string): string {
+const TASK_WRITE_LABELS: Record<string, string> = {
+  create: "创建提醒",
+  repeat_create: "创建周期安排",
+  reschedule: "调整提醒时间",
+  cancel: "取消提醒",
+  repeat_pause: "暂停重复提醒",
+  repeat_resume: "恢复重复提醒",
+  repeat_cancel: "取消重复提醒",
+  ack: "确认任务结果",
+};
+
+function toolAction(input: unknown): string | undefined {
+  return typeof input === "object" && input !== null && typeof (input as { action?: unknown }).action === "string"
+    ? (input as { action: string }).action
+    : undefined;
+}
+
+function formatToolName(tool: string, input?: unknown): string {
+  if (tool === "task_write") {
+    const action = toolAction(input);
+    if (action && TASK_WRITE_LABELS[action]) return TASK_WRITE_LABELS[action]!;
+  }
   if (TOOL_NAMES[tool]) return TOOL_NAMES[tool];
   if (tool.startsWith("mcp_")) {
     const rest = tool.slice(4);
@@ -609,8 +628,8 @@ const stripApprovalPrompt = (preview: string): string => {
 };
 
 export function telegramApprovalText(tool: string, preview: string, code: string, input?: unknown, now = new Date()): string {
-  const arrangement = tool === "task_create" || tool === "task_repeat_create";
   const request = input && typeof input === "object" ? (input as Record<string, unknown>) : undefined;
+  const arrangement = tool === "task_write" && (request?.action === "create" || request?.action === "repeat_create");
   if (arrangement && (request?.arrangement as { kind?: unknown } | undefined)?.kind === "reminder" && typeof request?.prompt === "string") {
     const recurrence = readRecurrence(request.recurrence);
     const spoken = reminderWhen({
@@ -622,7 +641,7 @@ export function telegramApprovalText(tool: string, preview: string, code: string
     const clipped = subject.length > 300 ? `${subject.slice(0, 300).replace(/[\uD800-\uDBFF]$/, "")}…（/details 查看完整内容）` : subject;
     const zone = recurrence && recurrence.utcOffset !== "+08:00" ? `固定 UTC${recurrence.utcOffset}；非北京时间` : "北京时间";
     return [
-      `需要你确认 · ${TOOL_NAMES[tool]}`,
+      `需要你确认 · ${formatToolName(tool, input)}`,
       `事项：${clipped}`,
       `时间：${spoken.time}（${zone}）`,
       `重复：${spoken.repeat}`,
@@ -634,7 +653,7 @@ export function telegramApprovalText(tool: string, preview: string, code: string
     ].join("\n");
   }
   return [
-    `需要你确认 · ${formatToolName(tool)}`,
+    `需要你确认 · ${formatToolName(tool, input)}`,
     "",
     telegramBoundedText(stripApprovalPrompt(preview), 2500, "\n[仅显示部分确认内容，请发送 /details 查看详情。]"),
     ...(arrangement ? ["", "结果将发送到当前 TG 私聊。保存、启用后台服务和投递是不同状态。"] : []),
@@ -1232,7 +1251,8 @@ export class TelegramGateway {
           const correction = snap.inputs.find((item) => item.runId === source.runId && item.steerId === event.data.id);
           if (correction) this.#queue(async () => void (await this.#reply(`input:${correction.key}`, this.store.snapshot().owner!.chatId, "本轮未应用这条补充；请查看桌面执行记录。")));
         }
-        if (event.type === "tool.call.requested" && ["task_create", "task_repeat_create"].includes(event.data.toolName) &&
+        if (event.type === "tool.call.requested" && event.data.toolName === "task_write" &&
+          ["create", "repeat_create"].includes(toolAction(event.data.input) ?? "") &&
           (event.data.input as { arrangement?: { kind?: unknown } } | null)?.arrangement?.kind === "reminder") {
           this.#queue(() => this.#reminderReceipt(source, event.data.toolCallId));
         }
@@ -2497,8 +2517,11 @@ export class TelegramGateway {
     }, this.#sourceThreadId(source, owner));
     this.#approval = permit;
     await this.#discardStaleApprovals();
-    const wait = userWaitLabel({ toolName: current.toolName });
-    const allowText = ["task_create", "task_repeat_create", "work_task_create"].includes(current.toolName) ? "确认保存" : "允许";
+    const wait = userWaitLabel({ toolName: current.toolName, toolInput: current.input });
+    const currentAction = toolAction(current.input);
+    const allowText = current.toolName === "work_task_create" ||
+      (current.toolName === "task_write" && (currentAction === "create" || currentAction === "repeat_create"))
+      ? "确认保存" : "允许";
     return this.#reply(
       `approval:${current.approvalId}:${permit.code}`,
       permit.chatId,

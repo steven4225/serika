@@ -196,7 +196,7 @@ describe("Telegram channel: API, formatting, store, and helpers", () => {
     assert.equal(html!.includes("javascript:"), false);
     const split = telegramParts(`\`\`\`\n${"水😀<&".repeat(2100)}\n\`\`\``);
     assert.equal(split.length > 1 && split.every((p) => p.length <= 4096), true);
-    assert.match(telegramApprovalText("task_create", "内部参数", "ABCDEF1234", { prompt: "喝水", runAt: "2027-01-02T01:00:00Z", arrangement: { kind: "reminder" } }, new Date("2027-01-02T00:00:00Z")), /今天 9:00（北京时间）/);
+    assert.match(telegramApprovalText("task_write", "内部参数", "ABCDEF1234", { action: "create", prompt: "喝水", runAt: "2027-01-02T01:00:00Z", arrangement: { kind: "reminder" } }, new Date("2027-01-02T00:00:00Z")), /今天 9:00（北京时间）/);
     const bounded = telegramBoundedText("😀".repeat(20_000));
     assert.equal(bounded.length <= 32_000 && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(bounded), true);
 

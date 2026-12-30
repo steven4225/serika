@@ -281,7 +281,7 @@ describe("saved task notice banner, reminder copy, inbox presentation, and Beiji
     const clock: ReminderSpeechClock = { now: new Date("2026-10-10T04:00:00Z"), timeZone: "Asia/Shanghai" };
     assert.equal(scheduleStatusLabel("scheduled", "2026-10-10T01:00:00Z", clock.now, "reminder"), "已到点，尚未执行");
     assert.equal(reminderSpeechLine("已定：明天 9:00 开会 scheduled"), "已定：明天 9:00 开会");
-    assert.doesNotMatch(presentReminderReply("已定：喝水\n后台当前不可用", { toolName: "task_create", status: "ok", reminder: { readback: "已定：喝水\n后台当前不可用", backgroundReady: false } }).primary, /已定/);
+    assert.doesNotMatch(presentReminderReply("已定：喝水\n后台当前不可用", { toolName: "task_write", inputAction: "create", status: "ok", reminder: { readback: "已定：喝水\n后台当前不可用", backgroundReady: false } }).primary, /已定/);
     assert.match(presentReminderConfirmation({ reminder: { action: "save", time: "9:00", repeat: "每天", subject: "喝水" } })?.title ?? "", /设置提醒：每天 9:00 喝水/);
     assert.equal(reminderRows({ scheduled: [{ id: "w", promptPreview: "喝水", status: "scheduled", runAt: "2026-10-10T01:00:00Z", arrangement: { kind: "reminder" } }], recurring: [] }, clock).rows[0]?.status, "已到点，尚未执行");
     assert.doesNotMatch(presentHomeTaskItem({ text: "x", task: { status: "scheduled", id: "task-w", prompt: "喝水", runAt: "2026-10-11T01:00:00Z", detail: null } }, clock).primary, /task-w|scheduled/);
@@ -319,7 +319,7 @@ describe("saved task notice banner, reminder copy, inbox presentation, and Beiji
               stream: simulateReadableStream({
                 chunks: [
                   { type: "stream-start", warnings: [] },
-                  { type: "tool-call", toolCallId: "mc", toolName: "task_create", input: JSON.stringify({ prompt: "开会", runAt: `${d.toISOString().slice(0, 10)}T15:00:00${m[2]}`, arrangement: { kind: "reminder", source: "none", notification: "always", declarationVersion: 1 } }) },
+                  { type: "tool-call", toolCallId: "mc", toolName: "task_write", input: JSON.stringify({ action: "create", prompt: "开会", runAt: `${d.toISOString().slice(0, 10)}T15:00:00${m[2]}`, arrangement: { kind: "reminder", source: "none", notification: "always", declarationVersion: 1 } }) },
                   { type: "finish", finishReason: { unified: "tool-calls", raw: undefined }, usage },
                 ],
               }),

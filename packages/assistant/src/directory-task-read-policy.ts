@@ -2,8 +2,10 @@ import type { RegisteredTool } from "@serika/ai-sdk-adapter";
 import type { AgentModule } from "./module-host.js";
 
 /**
- * Trusted embedding-only approval for the two built-in, directory-bound task
- * queries. Neither tool names nor risk metadata establish registration trust.
+ * Trusted embedding-only approval for the built-in, directory-bound task
+ * list/get queries inside `task_read`. Neither tool names nor risk metadata
+ * establish registration trust. Repeat schedule queries (`repeat_list` and
+ * `repeat_get`) remain outside this auto-approval.
  * The caller must capture only the module constructed from its local TaskStore.
  */
 export function createDirectoryTaskReadApproval(directory: string, primaryAgentId: string) {
@@ -17,7 +19,7 @@ export function createDirectoryTaskReadApproval(directory: string, primaryAgentI
             ...context,
             registerTool(registered, permission) {
               context.registerTool(registered, permission);
-              if (registered.metadata.name === "task_list" || registered.metadata.name === "task_get") {
+              if (registered.metadata.name === "task_read") {
                 trusted.set(registered.metadata.name, registered);
               }
             },
@@ -25,9 +27,13 @@ export function createDirectoryTaskReadApproval(directory: string, primaryAgentI
         },
       };
     },
-    allows(input: { agentId: string; directory: string | undefined; toolName: string; registeredTool: RegisteredTool | undefined }): boolean {
+    allows(input: { agentId: string; directory: string | undefined; toolName: string; toolInput?: unknown; registeredTool: RegisteredTool | undefined }): boolean {
+      const action = typeof input.toolInput === "object" && input.toolInput !== null
+        ? (input.toolInput as { action?: unknown }).action
+        : undefined;
       return input.agentId === primaryAgentId && input.directory === directory &&
-        (input.toolName === "task_list" || input.toolName === "task_get") &&
+        input.toolName === "task_read" &&
+        (action === "list" || action === "get") &&
         input.registeredTool !== undefined && trusted.get(input.toolName) === input.registeredTool;
     },
   };

@@ -59,7 +59,7 @@ function unknownToolInputSummary(toolName: string, input: unknown): string {
   return "input=redacted";
 }
 
-function formatCompletedAction(event: Extract<AgentEvent, { type: "tool.call.completed" }>): string | undefined {
+function formatCompletedAction(event: Extract<AgentEvent, { type: "tool.call.completed" }>, input?: unknown): string | undefined {
   const { toolName, output } = event.data;
   if (typeof output !== "object" || output === null) return undefined;
 
@@ -99,15 +99,16 @@ function formatCompletedAction(event: Extract<AgentEvent, { type: "tool.call.com
     return undefined;
   }
 
-  if (toolName === "task_create" || toolName === "task_reschedule") {
+  if (toolName === "task_write") {
+    const action = typeof input === "object" && input !== null ? (input as { action?: unknown }).action : undefined;
     const res = output as { ok?: unknown; value?: { id?: unknown; runAt?: unknown; prompt?: unknown } };
     const val = res.value;
     if (res.ok !== true || typeof val !== "object" || val === null || typeof val.id !== "string" || typeof val.runAt !== "string") {
       return undefined;
     }
-    if (toolName === "task_reschedule") return `task_reschedule: 已改期任务 ${val.id}，新执行时间 ${val.runAt}`;
-    return typeof val.prompt === "string"
-      ? `task_create: 已创建任务 ${val.id}，执行时间 ${val.runAt}，内容：${val.prompt}`
+    if (action === "reschedule") return `task_write (reschedule): 已改期任务 ${val.id}，新执行时间 ${val.runAt}`;
+    return action === "create" && typeof val.prompt === "string"
+      ? `task_write (create): 已创建任务 ${val.id}，执行时间 ${val.runAt}，内容：${val.prompt}`
       : undefined;
   }
 
@@ -179,7 +180,8 @@ async function renderEvents(output: Writable, events: RunHandle["events"]) {
         }
         break;
       case "tool.call.completed": {
-        const line = formatCompletedAction(event);
+        const requested = requestedTools.get(event.data.toolCallId);
+        const line = formatCompletedAction(event, requested?.input);
         if (line !== undefined) completedActions.push(line);
         break;
       }

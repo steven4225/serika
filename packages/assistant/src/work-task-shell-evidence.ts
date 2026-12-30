@@ -34,7 +34,6 @@ export const BUILTIN_READ_ONLY_IDEMPOTENT_TOOLS = new Set([
   "add",
   "capability_status",
   "memory_read",
-  "history_search",
   "history_read",
   "read_file",
   "list_directory",
@@ -49,10 +48,7 @@ export const BUILTIN_READ_ONLY_IDEMPOTENT_TOOLS = new Set([
   "pomodoro_status",
   "todoist_list_tasks",
   "recipe_list",
-  "task_list",
-  "task_get",
-  "task_repeat_list",
-  "task_repeat_get",
+  "task_read",
   "thread_list",
 ]);
 

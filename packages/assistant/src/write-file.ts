@@ -8,7 +8,7 @@ import {
 import { dirname, resolve } from "node:path";
 import type { DirectoryAccess } from "./directory-access.js";
 import { tool, type Tool } from "ai";
-import { DIRECTORY_FILE_INSTRUCTIONS, directoryFileExecution, directoryFileOutputSchema, type DirectoryFileFailure } from "./directory-file-tool.js";
+import { directoryFileExecution, directoryFileOutputSchema, type DirectoryFileFailure } from "./directory-file-tool.js";
 import { z } from "zod";
 import { AgentError } from "@serika/core";
 import {
@@ -267,7 +267,7 @@ const writeFileOutputSchema = z.discriminatedUnion("ok", [
 export function createWriteFileTool(access: DirectoryAccess, directory?: string): Tool<WriteFileInput & { directory?: string | undefined }, WriteFileResult | DirectoryFileFailure> {
   const inputSchema = z.object({ path: z.string().min(1), content: z.string(), directory: z.string().optional() });
   return tool({
-    description: "Create one new UTF-8 text file below the configured workspace. Existing files are never overwritten." + DIRECTORY_FILE_INSTRUCTIONS,
+    description: "Create one new UTF-8 text file below the configured workspace. Existing files are never overwritten.",
     inputSchema,
     outputSchema: directoryFileOutputSchema(writeFileOutputSchema),
     execute: directoryFileExecution<z.infer<typeof inputSchema>, WriteFileResult>({

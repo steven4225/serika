@@ -6,7 +6,7 @@ import { relative, resolve, sep } from "node:path";
 import { TextDecoder } from "node:util";
 import type { DirectoryAccess } from "./directory-access.js";
 import { tool, type Tool } from "ai";
-import { DIRECTORY_FILE_INSTRUCTIONS, directoryFileExecution, directoryFileOutputSchema, type DirectoryFileFailure } from "./directory-file-tool.js";
+import { directoryFileExecution, directoryFileOutputSchema, type DirectoryFileFailure } from "./directory-file-tool.js";
 import { z } from "zod";
 import { READ_FILE_MAX_BYTES } from "./read-file.js";
 import {
@@ -365,7 +365,7 @@ const searchFilesOutputSchema = z.discriminatedUnion("ok", [
 export function createSearchFilesTool(access: DirectoryAccess, directory?: string): Tool<SearchFilesInput & { directory?: string | undefined }, SearchFilesResult | DirectoryFileFailure> {
   const inputSchema = z.object({ query: z.string(), path: z.string().optional(), directory: z.string().optional() });
   return tool({
-    description: "Search literal, case-sensitive text in UTF-8 files below the configured workspace. Hidden paths, node_modules, and symbolic links are excluded; results may be truncated by search limits." + DIRECTORY_FILE_INSTRUCTIONS,
+    description: "Search literal, case-sensitive text in UTF-8 files below the configured workspace. Hidden paths, node_modules, and symbolic links are excluded; results may be truncated by search limits.",
     inputSchema,
     outputSchema: directoryFileOutputSchema(searchFilesOutputSchema),
     execute: directoryFileExecution<z.infer<typeof inputSchema>, SearchFilesResult>({

@@ -100,7 +100,11 @@ function AssistantPage({
   const conversationDraft = useConversationDraftState();
   const { draftReady, setDraftReady, draftError, setDraftError, draftSaving, draftSave, input, setInput, excludeFromMemory, setExcludeFromMemory } = conversationDraft;
   const { approval, decidingId, decide } = useApproval(runtime, setMobileDashboard, setError);
-  const waitLabel = userWaitLabel({ herdr: herdrSelection !== null, toolName: herdrSelection ? undefined : approval?.toolName });
+  const waitLabel = userWaitLabel({
+    herdr: herdrSelection !== null,
+    toolName: herdrSelection ? undefined : approval?.toolName,
+    toolInput: herdrSelection ? undefined : approval?.input,
+  });
   useEffect(() => {
     if (herdrSelection) setMobileDashboard(false);
   }, [herdrSelection?.selectionId]);

@@ -210,12 +210,12 @@ describe("CLI home isolation and real CLI entry execution", () => {
         const model = new MockLanguageModelV3({
           doStream: async (req) => {
             prompts.push(JSON.stringify(req.prompt));
-            const toolName = save && calls < 2 ? ["memory_write", "task_create"][calls] : undefined;
+            const toolName = save && calls < 2 ? ["memory_write", "task_write"][calls] : undefined;
             calls++;
             const input =
               toolName === "memory_write"
                 ? { operation: "add", scope: "user", text: quote, category: "preference", sourceQuote: quote, identity: { subject: "user", attribute: "coffee", value: "不加糖" } }
-                : { prompt: "提醒喝水", runAt: "2099-01-01T09:00:00+08:00" };
+                : { action: "create", prompt: "提醒喝水", runAt: "2099-01-01T09:00:00+08:00" };
             return {
               stream: simulateReadableStream({
                 chunks: [
