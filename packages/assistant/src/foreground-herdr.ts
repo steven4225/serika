@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import type { UIMessage } from "ai";
 import { AgentError, hashCanonicalJson, type AfterToolCall, type AfterToolCallInput, type BeforeToolExecute, type BeforeToolExecuteInput, type ToolExecutionDecision } from "@serika/core";
 import { HerdrClient, herdrControlSchema, herdrReadSchema, type HerdrAction, type HerdrCandidate, type HerdrDiscovery, type HerdrTarget } from "./herdr.js";
-import { formatCapabilitySummary, type CapabilityStatus } from "./capability-status.js";
 import type { TaskTrust } from "./task-trust.js";
 
 export interface HerdrSelectionCandidate extends HerdrCandidate { candidateId: string }
@@ -100,30 +99,6 @@ export class ForegroundHerdrTargets {
       requestedTarget: structuredClone(run?.requested ?? null),
       failures: structuredClone(run?.discovery?.failures ?? []) };
   }
-  availableTools(names: readonly string[]): readonly string[] {
-    const run = this.#run;
-    return names.filter(name => !(run?.halted && ["herdr_pi_discover", "herdr_pi_read", "herdr_pi_control"].includes(name)) &&
-      !(run?.adopted && name === "herdr_pi_discover"));
-  }
-  unavailableToolFeedback(): Readonly<Record<string, string>> | undefined {
-    return this.#run?.adopted && !this.#run.halted ? {
-      herdr_pi_discover: "HERDR_TARGET_ALREADY_ADOPTED: This Run already has a host-adopted Pi. No discovery or input was dispatched. Continue with herdr_pi_read or herdr_pi_control on the adopted target. Read needs no extra approval. Control asks once for this target in the current task, then reuses that allow until the identity changes, the task ends, you revoke it, or it sits idle for 30 minutes. Adoption is not that approval.",
-    } : undefined;
-  }
-  projectModelContext(messages: UIMessage[], capabilities: CapabilityStatus): UIMessage[] {
-    if (!this.#run?.adopted || this.#run.halted) return messages;
-    const currentRun = this.snapshot();
-    return messages.map(message => ({ ...message, parts: message.parts.map(part => {
-      if (part.type !== "dynamic-tool" || part.state !== "output-available") return part;
-      if (part.toolName === "herdr_pi_discover") return { ...part,
-        output: { reference: "Historical discovery; superseded by host adoption. Use the current Run target; discover is unavailable.", currentRun } };
-      if (part.toolName === "capability_status") return { ...part, output: {
-        reference: "Current capability menu after host adoption; the stored registration receipt is historical.",
-        currentCapabilities: formatCapabilitySummary(capabilities, this.availableTools(capabilities.tools)),
-      } };
-      return part;
-    }) }));
-  }
   async discover(input: { refresh?: boolean | undefined; requested?: { session?: string | undefined; paneId?: string | undefined; terminalId?: string | undefined; sourceQuote: string } | undefined }, signal?: AbortSignal) {
     const run = this.#run;
     if (!run) return failure("HERDR_FOREGROUND_REQUIRED", "只能在当前前台 Run 中发现并采用 Pi 目标");
@@ -204,6 +179,17 @@ export class ForegroundHerdrTargets {
     return this.#adopt(run, candidate, signal);
   }
   async beforeToolExecute(input: BeforeToolExecuteInput, next: BeforeToolExecute): Promise<ToolExecutionDecision> {
+    if (input.toolName === "herdr_pi_discover") {
+      const run = this.#run;
+      if (!run || run.halted) {
+        return { allow: false, reason: run ? "HERDR_RUN_HALTED: 本轮未知结果须人工核对" : "HERDR_FOREGROUND_REQUIRED: 只能在当前前台 Run 中发现并采用 Pi 目标" };
+      }
+      this.#attachPinnedTarget();
+      if (run.adopted) {
+        return { allow: false, reason: "HERDR_TARGET_ALREADY_ADOPTED: This Run already has a host-adopted Pi. No discovery or input was dispatched. Continue with herdr_pi_read or herdr_pi_control on the adopted target. Read needs no extra approval. Control asks once for this target in the current task, then reuses that allow until the identity changes, the task ends, you revoke it, or it sits idle for 30 minutes. Adoption is not that approval." };
+      }
+      return next(input);
+    }
     if (input.toolName !== "herdr_pi_read" && input.toolName !== "herdr_pi_control") return next(input);
     const run = this.#run;
     if (!run || run.halted) return { allow: false, reason: run ? "HERDR_RUN_HALTED: 本轮未知结果须人工核对" : "HERDR_FOREGROUND_REQUIRED: 需要当前前台 Run" };

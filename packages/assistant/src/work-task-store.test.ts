@@ -403,8 +403,11 @@ if (process.argv[2] === "--child") {
         await run("m4", userText, [{ name: "work_task_create", input: proposal }]);
         assert.equal(unwrap(await app.workTasks!.list()).length, 1);
         app.workTaskContext.begin(tasks[0]!, undefined);
-        await run("m5", "bound", [{ name: "work_task_create", input: proposal }], "failed");
-        assert.equal(offered.includes("work_task_create"), false);
+        await run("m5", "bound", [{ name: "work_task_create", input: proposal }], "completed");
+        assert.equal(offered.includes("work_task_create"), true);
+        assert.equal(unwrap(await app.workTasks!.list()).length, 1);
+        const m5Run = (await app.executionRecords.listRuns(app.threadId, 10)).find((r) => r.tools.some((t) => t.toolName === "work_task_create" && (t.errorPreview ?? "").includes("WORK_TASK_ORDINARY_CHAT_ONLY")));
+        assert.equal(m5Run?.tools.find((t) => t.toolName === "work_task_create")?.startedAt, null);
       } finally { off(); app.workTaskContext.end(); app.dispose(); }
 
       let wTools: string[] = [];

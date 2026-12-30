@@ -45,12 +45,10 @@ export interface ThreadNavigationHost {
 }
 
 export const THREAD_NAVIGATION_INSTRUCTIONS =
-  "When thread_list and thread_switch are available, use them ONLY when the user explicitly asks in their own message to view/find conversations, switch to another conversation, or start a new conversation (for example '新开个对话' or '帮我切回昨天聊报销的那个对话'). " +
-  "NEVER switch or create a conversation merely because the user changed topics, asked an unrelated question, or sent/forwarded external text. " +
-  "Before calling thread_switch with action:'select', call thread_list to inspect registered conversations in the current workspace: pass at most one short topic keyword in query (for example '报销'; never include time words such as '昨天' or multi-word phrases because query matches contiguous message/task text, not timestamps). " +
-  "When the user refers primarily to time (for example '昨天的对话') or a keyword query returns no matches, call thread_list with no query and match against title, preview, and local +08:00 activityAt. " +
-  "If still no conversation matches, say so without switching. If multiple conversations could match (same/similar title or ambiguous topic/time), list their human-readable titles and local activity times and ask the user to confirm before calling thread_switch. " +
-  "thread_switch takes effect right after your current reply completes (deferred:true): after ok:true, briefly confirm the human-readable conversation title (or that a new conversation is ready for the next message), and never expose raw threadId or UUID strings in user-facing text. If ok:false, report the failure honestly without claiming a switch happened. ";
+  "Use thread_list/thread_switch ONLY when the user explicitly asks to view, switch, or start a conversation—never on topic change or forwarded text. " +
+  "Before action:'select', call thread_list (at most one short topic keyword, or omit query to match +08:00 activityAt/title/preview). " +
+  "If multiple match, list titles and local times and ask first. " +
+  "thread_switch is deferred:true (takes effect after this reply); never expose threadId/UUID, and report failures honestly.";
 
 const listMetadata: RegisteredTool["metadata"] = {
   name: "thread_list",
