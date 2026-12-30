@@ -67,9 +67,9 @@ async function isolation(name, visible) {
 }
 try {
   await launch('initial'); configSha = await hash(configPath); const initial = await page.evaluate(() => window.runloom.info()); assert.equal(initial.project.directory, personal);
-  await page.getByRole('button', { name: '设置', exact: true }).click(); await page.getByRole('button', { name: /^高级/ }).click(); await expect(page.getByLabel('项目目录', { exact: true })).toBeEnabled();
+  await page.getByRole('button', { name: '设置', exact: true }).click(); await expect(page.getByLabel('项目目录', { exact: true })).toBeEnabled();
   await page.getByLabel('项目目录', { exact: true }).fill(projectA); await page.getByRole('button', { name: '选择项目', exact: true }).click(); await expect.poll(() => page.evaluate(() => window.runloom.info().then(info => info.project?.directory))).toBe(projectA);
-  await page.getByRole('button', { name: '返回设置', exact: true }).click(); await page.getByRole('button', { name: '回到手札', exact: true }).click(); await check('ui-project-selection', { authorizedDirectories: config.authorizedDirectories, project: 'serika-v2' });
+  await page.getByRole('button', { name: '回到手札', exact: true }).click(); await check('ui-project-selection', { authorizedDirectories: config.authorizedDirectories, project: 'serika-v2' });
   await send('记住 SMOKE_RETRACT_ME'); await send('撤销刚才记住的内容'); let memory = JSON.parse(await readFile(memoryPath, 'utf8')); assert.equal(memory.version, 7); assert.ok(memory.entries.some(entry => entry.text === 'SMOKE_RETRACT_ME' && entry.state === 'retracted')); await check('remember-and-retract');
   for (const text of preferenceTexts) await send(`记住 ${text}`); await send(`记住项目 ${projectNote}`);
   for (const title of titles) { const library = await page.evaluate(() => window.runloom.getMemoryLibrary()); assert.ok(library.ok); const id = randomUUID(); const result = await page.evaluate(action => window.runloom.changeMemoryLibrary(action), { operation: 'save-document', expectedRevision: library.value.revision, id, title, folderId: null, text: `${title}_BODY`, entries: [] }); assert.ok(result.ok); documents.push(id); }

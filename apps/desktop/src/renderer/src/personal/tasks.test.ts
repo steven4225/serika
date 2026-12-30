@@ -26,19 +26,13 @@ import {
 import { presentReminderConfirmation, presentReminderReply } from "../reminder-copy.js";
 import {
   ModelCallLogSummarySection,
-  SETTINGS_CONNECTION_ROWS,
-  SETTINGS_OTHER_ROWS,
   SETTINGS_ROUTES,
   SettingsFrame,
   SettingsGeneral,
-  SettingsHome,
   matchGlobalShortcut,
-  modulesForSettingsRoute,
-  settingsConnectionRows,
   settingsCopy,
   settingsRefreshNeedsRemount,
   settingsRouteForInitial,
-  settingsRouteForModule,
   settingsRowStatus,
 } from "./settings.js";
 import {
@@ -201,10 +195,12 @@ describe("personal Today brief, settings routes, spotlight search, header contro
       threadId: "thread_abc12345",
       workTasks: true,
       workspaceRoot: "/workspace",
+      authorizedDirectories: [],
+      commands: [],
       memory: { enabled: true, autoConsolidate: true },
       computer: { enabled: true, allowedBundleIds: ["com.example.Editor"] },
       modules: [{ id: "read-file", enabled: true }, { id: "memory", enabled: true }, { id: "web", enabled: false }],
-    } as AppInfo;
+    } as unknown as AppInfo;
     const briefNow = new Date("2026-10-08T01:00:00Z");
     const offFeeds: TodayBriefFeeds = { reminders: [], remindersState: "ready", inbox: [], inboxState: "ready", worker: { ok: true, registered: true, running: true, rssEnabled: true, notifyEnabled: true, notificationRoutingEnabled: true }, workerState: "ready" };
     const renderToday = (overrides: Partial<TodayPanelProps> = {}) =>
@@ -251,36 +247,33 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     assert.equal(readBriefContinue(box), null);
     assert.equal(briefContinueTarget({ kind: "thread", threadId: "t", taskId: null, compose: true, draft: "x" }), null);
 
-    const settingsHtml = renderToStaticMarkup(createElement(SettingsFrame, { route: "home", back: { label: backLabel([]), onBack: noop } }, createElement(SettingsHome, { info, busy: false, onOpen: noop })));
+    const settingsHtml = renderToStaticMarkup(createElement(SettingsFrame, { route: "general", back: { label: backLabel([]), onBack: noop }, onSelectRoute: noop }, createElement("p", null, "通用详情")));
     assert.match(settingsHtml, /aria-label="回到手札"/);
-    for (const label of ["连接应用", "文件与网页", "电脑控制", "命令与终端", "技能", "Telegram", "通用", "记忆设置", "通知与后台", "高级"]) {
-      assert.match(settingsHtml, new RegExp(`<strong>${label}</strong>`));
+    assert.match(settingsHtml, /aria-label="设置分类"/);
+    for (const label of ["通用与工作区", "能力与通道", "记忆与技能", "高级与诊断"]) {
+      assert.match(settingsHtml, new RegExp(`>${label}</button>`));
     }
-    assert.doesNotMatch(settingsHtml, /<strong>(?:快捷键|关于)<\/strong>/);
-    assert.equal(SETTINGS_CONNECTION_ROWS.length, 6);
-    assert.equal(SETTINGS_OTHER_ROWS.length, 4);
-    assert.equal(settingsHtml.match(/class="settings-row"/g)?.length, 10);
-    const connectorStack = pagesAfterOpen({ stack: [], current: { tab: "settings", route: "home" }, next: { tab: "settings", route: "connectors" }, fresh: false });
+    assert.match(settingsHtml, /aria-current="page">通用与工作区<\/button>/);
+    assert.equal(SETTINGS_ROUTES.length, 4);
+    const flatStack = pagesAfterOpen({ stack: [], current: { tab: "settings", route: "general" }, next: { tab: "settings", route: "capabilities" }, fresh: false });
     assert.equal(backLabel([]), "回到手札");
-    assert.equal(backLabel(connectorStack), "返回设置");
+    assert.equal(backLabel(flatStack), "回到手札");
     assert.match(
-      renderToStaticMarkup(createElement(SettingsFrame, { route: "connectors", back: { label: backLabel(connectorStack), onBack: noop } }, createElement("p", null, "连接详情"))),
-      /aria-label="返回设置"/,
+      renderToStaticMarkup(createElement(SettingsFrame, { route: "capabilities", back: { label: backLabel(flatStack), onBack: noop } }, createElement("p", null, "能力详情"))),
+      /aria-label="回到手札"/,
     );
-    assert.equal(settingsCopy("connectors").title, "连接应用");
+    assert.equal(settingsCopy("capabilities").title, "能力与通道");
     assert.equal(dashboardTabForDetail("settings"), "设置");
-    assert.equal(settingsRouteForInitial("modules"), "advanced");
+    assert.equal(settingsRouteForInitial("modules"), "capabilities");
+    assert.equal(settingsRouteForInitial("context"), "advanced");
+    assert.equal(settingsRouteForInitial("directories"), "general");
+    assert.equal(settingsRouteForInitial(false), "general");
     assert.equal(settingsRefreshNeedsRemount({ reason: "modules" }), false);
     assert.equal(settingsRefreshNeedsRemount({ reason: "modules", configurationError: "err" }), true);
-    const modIds = ["pomodoro", "read-file", "memory", "task", "todoist", "terminal", "shell", "web", "computer"];
-    const allMods = modIds.map((id) => ({ id, enabled: false }));
-    for (const id of modIds) {
-      assert.deepEqual(SETTINGS_ROUTES.filter((r) => modulesForSettingsRoute(r, allMods).some((m) => m.id === id)), [settingsRouteForModule(id)]);
-    }
 
     const basePane: DashboardPaneProps = {
       info, busy: false, sending: false, switchingThread: false, detailsOpen: true,
-      detailTab: "tasks", settingsRoute: "home", pageStack: [],
+      detailTab: "tasks", settingsRoute: "general", pageStack: [],
       initialSettings: false, initialSettingsError: null, searchOpen: false,
       appearance: "light", onAppearance: noop, output: "", showOutput: false, setShowOutput: noop,
       memoryRefresh: 0, contextRefresh: 0, automationRefresh: 0,
@@ -288,7 +281,7 @@ describe("personal Today brief, settings routes, spotlight search, header contro
       briefFeeds: offFeeds,
       workTasks: { enabled: true, tasks: [], task: null, loading: false, acting: false, locked: false, error: null, notice: null, creationDraft: null, draftReady: true, draftError: null, reread: noop, retryDrafts: noop, select: noop, create: async () => false } as unknown as DashboardPaneProps["workTasks"],
       taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, scheduledRequest: 0, taskResultFocus: null,
-      threadDrafts: new Map(), pageTitle: pageTitle({ tab: "tasks", route: "home" }), pageDescription: PAGE_DESCRIPTIONS.tasks,
+      threadDrafts: new Map(), pageTitle: pageTitle({ tab: "tasks", route: "general" }), pageDescription: PAGE_DESCRIPTIONS.tasks,
       inspectorKey: "tasks", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
       runtime: { openRecord: async () => {}, closeRecord: noop, reloadOpenRecords: async () => {}, refreshAutomation: noop, refreshThreads: noop } as unknown as DashboardPaneProps["runtime"],
       setDetailsOpen: noop, setMobileDashboard: noop, setSearchOpen: noop, setError: noop, setInput: noop, inputRef: { current: null },
@@ -307,14 +300,14 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     assert.match(pomodoroPaneHtml, /aria-label="番茄钟"/);
     assert.doesNotMatch(pomodoroPaneHtml, /打开番茄钟/);
 
-    const contextStack = [{ tab: "settings" as const, route: "home" as const }, { tab: "settings" as const, route: "advanced" as const }];
-    const contextPaneHtml = renderToStaticMarkup(createElement(DashboardPane, {
-      ...basePane, detailTab: "settings", settingsRoute: "context", pageStack: contextStack,
-      pageTitle: pageTitle({ tab: "settings", route: "context" }), pageDescription: PAGE_DESCRIPTIONS.settings, inspectorKey: "settings:context",
+    const advancedPaneHtml = renderToStaticMarkup(createElement(DashboardPane, {
+      ...basePane, detailTab: "settings", settingsRoute: "advanced", pageStack: [],
+      pageTitle: pageTitle({ tab: "settings", route: "advanced" }), pageDescription: PAGE_DESCRIPTIONS.settings, inspectorKey: "settings:advanced",
     }));
-    assert.match(contextPaneHtml, /aria-label="设置"[^>]*aria-current="page"/);
-    assert.doesNotMatch(contextPaneHtml, /aria-current="page">(?:手札|任务|记忆)<\/button>/);
-    assert.match(contextPaneHtml, /class="page-back"[^>]*aria-label="返回高级"/);
+    assert.match(advancedPaneHtml, /aria-label="设置"[^>]*aria-current="page"/);
+    assert.doesNotMatch(advancedPaneHtml, /aria-current="page">(?:手札|任务|记忆)<\/button>/);
+    assert.match(advancedPaneHtml, /class="page-back"[^>]*aria-label="回到手札"/);
+    assert.match(advancedPaneHtml, /class="context-page"/);
   });
 
   it("handles spotlight search keyboard/failure states, header quick-thread filtering, and attachment byte validation", async () => {
@@ -383,19 +376,13 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     assert.equal(clip[0]?.name, "pasted-2026-12-02T08-30-00-1.png");
   });
 
-  it("consolidates shortcuts into General, version/backup into Advanced, and derives truthful inline connection status across normal and adversarial inputs", () => {
-    assert.deepEqual(
-      SETTINGS_CONNECTION_ROWS.map((r) => r.route),
-      ["connectors", "files", "devices", "shell", "skills", "channels"],
-    );
-    assert.deepEqual(
-      SETTINGS_OTHER_ROWS.map((r) => r.route),
-      ["general", "memory", "notifications", "advanced"],
-    );
-    assert.equal((SETTINGS_ROUTES as readonly string[]).includes("shortcuts"), false);
-    assert.equal((SETTINGS_ROUTES as readonly string[]).includes("about"), false);
-    assert.equal(settingsCopy("general").description, "外观、主对话模型预设与快捷键。");
-    assert.equal(settingsCopy("advanced").description, "数据位置、上下文、执行诊断、版本与备份。");
+  it("consolidates settings into four flat routes, keeps shortcuts in General and version/backup in Advanced, and derives truthful connection status across normal and adversarial inputs", () => {
+    assert.deepEqual(SETTINGS_ROUTES, ["general", "capabilities", "memory", "advanced"]);
+    for (const removed of ["home", "connectors", "devices", "shell", "skills", "channels", "files", "notifications", "context", "shortcuts", "about"]) {
+      assert.equal((SETTINGS_ROUTES as readonly string[]).includes(removed), false);
+    }
+    assert.equal(settingsCopy("general").description, "外观、主对话模型预设、项目与授权目录、通知及快捷键。");
+    assert.equal(settingsCopy("advanced").description, "上下文与压缩、执行记录、数据位置、版本与备份。");
 
     const generalHtml = renderToStaticMarkup(
       createElement(SettingsGeneral, { info: null, appearance: "light", busy: false, onAppearance: noop }),
@@ -433,14 +420,14 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     };
     const advancedHtml = renderToStaticMarkup(createElement(DashboardPane, {
       info: baseInfo, busy: false, sending: false, switchingThread: false, detailsOpen: true, detailTab: "settings",
-      settingsRoute: "advanced", pageStack: [{ tab: "settings", route: "home" }], initialSettings: false, initialSettingsError: null, searchOpen: false,
+      settingsRoute: "advanced", pageStack: [], initialSettings: false, initialSettingsError: null, searchOpen: false,
       appearance: "light", onAppearance: noop, output: "", showOutput: false, setShowOutput: noop,
       memoryRefresh: 0, contextRefresh: 0, automationRefresh: 0,
       records: { status: "idle" }, recordDetail: { status: "idle" }, traceFocusTool: null,
       briefFeeds: offFeeds,
       workTasks: { tasks: [], task: null, loading: false, error: null, acting: false, select: noop } as never,
       taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, scheduledRequest: 0, taskResultFocus: null,
-      threadDrafts: new Map(), pageTitle: "高级", pageDescription: "数据位置、上下文、执行诊断、版本与备份。",
+      threadDrafts: new Map(), pageTitle: "高级与诊断", pageDescription: "上下文与压缩、执行记录、数据位置、版本与备份。",
       inspectorKey: "settings:advanced", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
       runtime: { openRecord: async () => {}, closeRecord: noop, reloadOpenRecords: async () => {}, refreshThreads: noop, refreshAutomation: noop } as never,
       setDetailsOpen: noop, setMobileDashboard: noop, setSearchOpen: noop, setError: noop,
@@ -448,7 +435,7 @@ describe("personal Today brief, settings routes, spotlight search, header contro
       openTask: noop, openScheduledTasks: noop, composeTask: noop, applyTaskHandoff: noop, continueBrief: noop,
       selectConversation: async () => {}, newConversation: async () => {},
     }));
-    assert.match(advancedHtml, /数据位置、上下文、执行诊断、版本与备份。/);
+    assert.match(advancedHtml, /上下文与压缩、执行记录、数据位置、版本与备份。/);
     assert.match(advancedHtml, /<h2 class="settings-section">版本与备份<\/h2>[\s\S]*aria-label="当前版本"[\s\S]*aria-label="数据备份与恢复"/);
 
     // Null/loading and non-connection routes
@@ -456,10 +443,6 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     assert.equal(settingsRowStatus("devices", undefined), null);
     assert.equal(settingsRowStatus("files", baseInfo), null);
     assert.equal(settingsRowStatus("general", baseInfo), null);
-    assert.deepEqual(
-      settingsConnectionRows(null).map((r) => [r.route, r.description]),
-      SETTINGS_CONNECTION_ROWS.map((r) => [r.route, r.description]),
-    );
 
     // Unrecovered runtime must never claim stale config is currently active or disabled
     const recoveringInfo: AppInfo = {
@@ -598,49 +581,75 @@ describe("personal Today brief, settings routes, spotlight search, header contro
       "状态未确认",
     );
 
-    // SettingsHome renders inline status and keeps all 10 rows clickable
-    const homeInfo: AppInfo = {
-      ...withMcp(true, {
-        state: "static_allowlist",
-        note: "stdio",
-        servers: [{ id: "docs", enabled: true, configuredAllowlist: ["search"], registeredTools: ["mcp_docs__search"], state: "registered" }],
-      }),
+    // Capabilities route renders truthful connection summary card
+    const capabilitiesInfo: AppInfo = {
+      ...baseInfo,
+      capabilities: {
+        modules: [],
+        mcp: {
+          state: "static_allowlist",
+          note: "stdio",
+          servers: [{ id: "docs", enabled: true, configuredAllowlist: ["search"], registeredTools: ["mcp_docs__search"], state: "registered" }],
+        },
+        shell: { warning: "" },
+      } as unknown as CapabilityStatus,
       computer: { enabled: true, allowedBundleIds: ["com.apple.TextEdit", "com.apple.Notes"] },
       modules: [{ id: "todoist", enabled: true }, { id: "computer", enabled: true }],
     };
-    const homeHtml = renderToStaticMarkup(createElement(SettingsHome, { info: homeInfo, busy: false, onOpen: noop }));
-    assert.match(homeHtml, /<strong>连接应用<\/strong><small>Todoist 已开启 · MCP 已启用 1\/1<\/small>/);
-    assert.match(homeHtml, /<strong>电脑控制<\/strong><small>已启用 · 允许控制 2 个应用<\/small>/);
-    assert.doesNotMatch(homeHtml, /disabled=""/);
-  });
-
-  it("exposes the task module capability switch on the notifications settings route and handles module boundary cases", () => {
-    const taskModules = [
-      { id: "task", enabled: true },
-      { id: "todoist", enabled: false },
-      { id: "memory", enabled: true },
-    ];
-    assert.deepEqual(modulesForSettingsRoute("notifications", taskModules), [{ id: "task", enabled: true }]);
-    assert.deepEqual(modulesForSettingsRoute("notifications", []), []);
-    assert.deepEqual(modulesForSettingsRoute("notifications", undefined), []);
-    assert.deepEqual(modulesForSettingsRoute("notifications", [{ id: "todoist", enabled: true }]), []);
-
-    const offFeeds: TodayBriefFeeds = {
-      reminders: [], remindersState: "ready", inbox: [], inboxState: "ready",
-      worker: { ok: true, registered: false, running: false, rssEnabled: false }, workerState: "ready",
-    };
-    const renderNotifications = (info: AppInfo | null, busy = false) =>
-      renderToStaticMarkup(createElement(DashboardPane, {
-        info, busy, sending: false, switchingThread: false, detailsOpen: true, detailTab: "settings",
-        settingsRoute: "notifications", pageStack: [{ tab: "settings", route: "home" }], initialSettings: false, initialSettingsError: null, searchOpen: false,
+    const prevWin = Object.getOwnPropertyDescriptor(globalThis, "window");
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { runloom: {} },
+    });
+    let capabilitiesSummaryHtml: string;
+    try {
+      capabilitiesSummaryHtml = renderToStaticMarkup(createElement(DashboardPane, {
+        info: capabilitiesInfo, busy: false, sending: false, switchingThread: false, detailsOpen: true, detailTab: "settings",
+        settingsRoute: "capabilities", pageStack: [], initialSettings: false, initialSettingsError: null, searchOpen: false,
         appearance: "light", onAppearance: noop, output: "", showOutput: false, setShowOutput: noop,
         memoryRefresh: 0, contextRefresh: 0, automationRefresh: 0,
         records: { status: "idle" }, recordDetail: { status: "idle" }, traceFocusTool: null,
         briefFeeds: offFeeds,
         workTasks: { tasks: [], task: null, loading: false, error: null, acting: false, select: noop } as never,
         taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, scheduledRequest: 0, taskResultFocus: null,
-        threadDrafts: new Map(), pageTitle: "通知与后台", pageDescription: "定时安排与后台提醒。",
-        inspectorKey: "settings:notifications", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
+        threadDrafts: new Map(), pageTitle: "能力与通道", pageDescription: settingsCopy("capabilities").description,
+        inspectorKey: "settings:capabilities", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
+        runtime: { openRecord: async () => {}, closeRecord: noop, reloadOpenRecords: async () => {}, refreshThreads: noop, refreshAutomation: noop } as never,
+        setDetailsOpen: noop, setMobileDashboard: noop, setSearchOpen: noop, setError: noop,
+        setInput: noop, inputRef: { current: null }, openDetails: noop, openSettings: noop, goBack: noop,
+        openTask: noop, openScheduledTasks: noop, composeTask: noop, applyTaskHandoff: noop, continueBrief: noop,
+        selectConversation: async () => {}, newConversation: async () => {},
+      }));
+    } finally {
+      if (prevWin) Object.defineProperty(globalThis, "window", prevWin);
+      else Reflect.deleteProperty(globalThis, "window");
+    }
+    assert.match(capabilitiesSummaryHtml, /aria-label="连接状态摘要"[\s\S]*Todoist 已开启 · MCP 已启用 1\/1[\s\S]*已启用 · 允许控制 2 个应用/);
+  });
+
+  it("mounts a single unified CapabilitiesPanel on the capabilities settings route and handles module boundary cases", () => {
+    const taskModules = [
+      { id: "task", enabled: true },
+      { id: "todoist", enabled: false },
+      { id: "memory", enabled: true },
+    ];
+
+    const offFeeds: TodayBriefFeeds = {
+      reminders: [], remindersState: "ready", inbox: [], inboxState: "ready",
+      worker: { ok: true, registered: false, running: false, rssEnabled: false }, workerState: "ready",
+    };
+    const renderCapabilities = (info: AppInfo | null, busy = false) =>
+      renderToStaticMarkup(createElement(DashboardPane, {
+        info, busy, sending: false, switchingThread: false, detailsOpen: true, detailTab: "settings",
+        settingsRoute: "capabilities", pageStack: [], initialSettings: false, initialSettingsError: null, searchOpen: false,
+        appearance: "light", onAppearance: noop, output: "", showOutput: false, setShowOutput: noop,
+        memoryRefresh: 0, contextRefresh: 0, automationRefresh: 0,
+        records: { status: "idle" }, recordDetail: { status: "idle" }, traceFocusTool: null,
+        briefFeeds: offFeeds,
+        workTasks: { tasks: [], task: null, loading: false, error: null, acting: false, select: noop } as never,
+        taskDraft: "", taskFocused: false, setTaskFocused: noop, createTaskRequest: 0, scheduledRequest: 0, taskResultFocus: null,
+        threadDrafts: new Map(), pageTitle: "能力与通道", pageDescription: settingsCopy("capabilities").description,
+        inspectorKey: "settings:capabilities", inspectorScroll: { current: null }, inspectorPositions: { current: new Map() },
         runtime: { openRecord: async () => {}, closeRecord: noop, reloadOpenRecords: async () => {}, refreshThreads: noop, refreshAutomation: noop } as never,
         setDetailsOpen: noop, setMobileDashboard: noop, setSearchOpen: noop, setError: noop,
         setInput: noop, inputRef: { current: null }, openDetails: noop, openSettings: noop, goBack: noop,
@@ -674,19 +683,20 @@ describe("personal Today brief, settings routes, spotlight search, header contro
       value: { runloom: { setModuleEnabled: async () => {} } },
     });
     try {
-      const idleHtml = renderNotifications(baseInfo, false);
+      const idleHtml = renderCapabilities(baseInfo, false);
+      assert.equal(idleHtml.match(/aria-label="能力开关"/g)?.length, 1);
       assert.match(idleHtml, /aria-label="能力开关"[\s\S]*定时任务/);
       assert.match(idleHtml, /role="switch"[^>]*aria-checked="true"[^>]*aria-label="关闭定时任务"[^>]*>/);
       assert.doesNotMatch(idleHtml, /aria-label="关闭定时任务"[^>]*disabled=""/);
 
-      const busyHtml = renderNotifications(baseInfo, true);
+      const busyHtml = renderCapabilities(baseInfo, true);
       assert.match(busyHtml, /aria-label="能力开关"[\s\S]*当前正在处理，结束后才能更改能力/);
       assert.match(busyHtml, /aria-label="关闭定时任务"[^>]*disabled=""/);
 
-      const missingModulesHtml = renderNotifications({ ...baseInfo, modules: undefined }, false);
-      assert.match(missingModulesHtml, /aria-label="能力开关"[\s\S]*这一页没有可开关的能力。/);
+      const missingModulesHtml = renderCapabilities({ ...baseInfo, modules: undefined }, false);
+      assert.match(missingModulesHtml, /aria-label="能力开关"[\s\S]*未收到模块配置，请重新连接。/);
 
-      const noInfoHtml = renderNotifications(null, false);
+      const noInfoHtml = renderCapabilities(null, false);
       assert.doesNotMatch(noInfoHtml, /aria-label="能力开关"/);
     } finally {
       if (prevWindow) Object.defineProperty(globalThis, "window", prevWindow);
@@ -975,7 +985,7 @@ describe("personal Today brief, settings routes, spotlight search, header contro
     let openedScheduled = 0;
     const paneTree = DashboardPane({
       info, busy: false, sending: false, switchingThread: false, detailsOpen: false, detailTab: "tasks",
-      settingsRoute: "home", pageStack: [], initialSettings: false, initialSettingsError: null, searchOpen: false,
+      settingsRoute: "general", pageStack: [], initialSettings: false, initialSettingsError: null, searchOpen: false,
       appearance: "light", onAppearance: noop, output: "", showOutput: false, setShowOutput: noop,
       memoryRefresh: 0, contextRefresh: 0, automationRefresh: 0,
       records: { status: "idle" }, recordDetail: { status: "idle" }, traceFocusTool: null,
