@@ -6,8 +6,8 @@ import { MemoryPanel, MemorySetup } from "../formal-memories.js";
 import { Icon } from "../icons.js";
 import {
   AutonomySetting, BackupPanel, BuildIdentityPanel, CapabilitiesPanel, ComputerConnectionSetting, ContextPanel,
-  DirectorySettings, HerdrTargetSetting, McpStatusPanel, modulesForSettingsRoute, NavigationRow, ProjectSelection,
-  RowGroup, SettingsFrame, SettingsGeneral, SettingsHome, SettingsNotifications,
+  DirectorySettings, HerdrTargetSetting, McpStatusPanel, NavigationRow, ProjectSelection,
+  RowGroup, SettingsFrame, SettingsGeneral, SettingsNotifications, settingsRowStatus,
   TelegramPanel, type SettingsRoute,
 } from "../personal/settings.js";
 import { TasksHome, ThreadsPanel, type TaskComposerHandoff } from "../personal/tasks-page.js";
@@ -110,14 +110,14 @@ export function DashboardPane(p: DashboardPaneProps) {
       <div className="personal-dashboard-actions">
         {info?.pomodoroControls === true && info.commands.includes("pomodoro") ? <PomodoroCapsule enabled busy={busy} output={p.output} /> : null}
         <button type="button" className="personal-circle" aria-label="搜索" title="搜索" aria-expanded={p.searchOpen} onClick={() => p.setSearchOpen(true)}><Search size={18} /></button>
-        <button type="button" className="personal-circle" aria-label="设置" title="设置" aria-current={detailsOpen && dashboardTabForDetail(detailTab) === "设置" ? "page" : undefined} onClick={() => p.openSettings("home", true)}><Settings2 size={18} /></button>
+        <button type="button" className="personal-circle" aria-label="设置" title="设置" aria-current={detailsOpen && dashboardTabForDetail(detailTab) === "设置" ? "page" : undefined} onClick={() => p.openSettings("general", true)}><Settings2 size={18} /></button>
       </div>
     </header>
     <div className="personal-today-scroll" hidden={detailsOpen}>
       <TodayPanel
         info={info} tasks={workTasks.tasks} tasksLoading={workTasks.loading} tasksError={workTasks.error}
         feeds={p.briefFeeds} continueDisabled={sending || switchingThread || info === null}
-        onContinue={p.continueBrief} onBackgroundSettings={() => p.openSettings("notifications")}
+        onContinue={p.continueBrief} onBackgroundSettings={() => p.openSettings("general")}
         onAutomation={p.openScheduledTasks}
         onOpenTask={(taskId) => {
           workTasks.select(taskId);
@@ -155,23 +155,39 @@ export function DashboardPane(p: DashboardPaneProps) {
           />
         </div>
         <div hidden={detailTab !== "settings"}>
-          <SettingsFrame route={settingsRoute} back={{ label: backLabel(p.pageStack), onBack: p.goBack }}>
-            {settingsRoute === "home" ? <SettingsHome info={info} busy={busy} onOpen={p.openSettings} /> : null}
-            {settingsRoute === "connectors" && info ? <><CapabilitiesPanel info={info} modules={modulesForSettingsRoute("connectors", info.modules)} busy={busy} /><McpStatusPanel info={info} /></> : null}
-            {settingsRoute === "files" && info ? <><DirectorySettings key={JSON.stringify(info.authorizedDirectories)} info={info} busy={busy} /><CapabilitiesPanel info={info} modules={modulesForSettingsRoute("files", info.modules)} busy={busy} initialError={p.initialSettings === "directories" ? p.initialSettingsError : null} /></> : null}
-            {settingsRoute === "devices" && info ? <><ComputerConnectionSetting info={info} busy={busy} /><CapabilitiesPanel info={info} modules={modulesForSettingsRoute("devices", info.modules)} busy={busy} /></> : null}
-            {settingsRoute === "shell" && info ? <><AutonomySetting info={info} busy={busy} />{info.modules?.some((m) => m.id === "terminal" && m.enabled) ? <HerdrTargetSetting key={JSON.stringify(info.terminalTarget ?? null)} info={info} busy={busy} /> : null}<CapabilitiesPanel info={info} modules={modulesForSettingsRoute("shell", info.modules)} busy={busy} /></> : null}
-            {settingsRoute === "skills" && info ? <SkillsPanel busy={busy} identity={`${info.workspaceRoot}:${info.threadId}`} refreshSequence={p.automationRefresh} onUseRecipe={(text) => void p.newConversation(text)} /> : null}
-            {settingsRoute === "channels" ? <TelegramPanel busy={busy} /> : null}
-            {settingsRoute === "memory" && info ? <><MemorySetup info={info} busy={busy} /><CapabilitiesPanel info={info} modules={modulesForSettingsRoute("memory", info.modules)} busy={busy} /><details className="card"><summary>管理记录</summary><MemoryPanel key={`management:${info.workspaceRoot}:${info.threadId}`} managementOnly memory={info.memory} temporaryThread={info.temporaryThread} threadId={info.threadId} controllerIdle={!busy} refreshToken={p.memoryRefresh} /></details></> : null}
+          <SettingsFrame route={settingsRoute} back={{ label: backLabel(p.pageStack), onBack: p.goBack }} onSelectRoute={(next) => p.openSettings(next)}>
+            {settingsRoute === "general" ? <>
+              <SettingsGeneral info={info} appearance={p.appearance} busy={busy} onAppearance={p.onAppearance} />
+              {info ? <ProjectSelection key={info.project?.id ?? "none"} info={info} busy={busy} /> : null}
+              {p.initialSettings === "directories" && p.initialSettingsError ? <p className="error" role="alert">未应用：{p.initialSettingsError}</p> : null}
+              {info ? <DirectorySettings key={JSON.stringify(info.authorizedDirectories)} info={info} busy={busy} /> : null}
+              <SettingsNotifications enabled={info?.modules?.some((m) => m.id === "task" && m.enabled) === true} busy={busy} />
+            </> : null}
+            {settingsRoute === "capabilities" ? <>
+              {info ? <section className="setting-block settings-connection-summary" aria-label="连接状态摘要">
+                <dl className="session-facts">
+                  <dt>连接应用</dt><dd>{settingsRowStatus("connectors", info)}</dd>
+                  <dt>电脑控制</dt><dd>{settingsRowStatus("devices", info)}</dd>
+                </dl>
+              </section> : null}
+              {info ? <CapabilitiesPanel info={info} modules={info.modules} busy={busy} initialError={p.initialSettings === "modules" ? p.initialSettingsError : null} /> : null}
+              {info ? <AutonomySetting info={info} busy={busy} /> : null}
+              {info?.modules?.some((m) => m.id === "terminal" && m.enabled) ? <HerdrTargetSetting key={JSON.stringify(info.terminalTarget ?? null)} info={info} busy={busy} /> : null}
+              {info ? <ComputerConnectionSetting info={info} busy={busy} /> : null}
+              {info ? <McpStatusPanel info={info} /> : null}
+              <TelegramPanel busy={busy} />
+            </> : null}
+            {settingsRoute === "memory" && info ? <>
+              <MemorySetup info={info} busy={busy} />
+              <RowGroup><NavigationRow title="正式记忆与文档库" description="查看、搜索、编辑或撤回已保存的记忆与项目文档。" onOpen={() => p.openDetails("memory")} /></RowGroup>
+              <SkillsPanel busy={busy} identity={`${info.workspaceRoot}:${info.threadId}`} refreshSequence={p.automationRefresh} onUseRecipe={(text) => void p.newConversation(text)} />
+            </> : null}
             {settingsRoute === "advanced" && info ? <>
-              <ProjectSelection key={info.project?.id ?? "none"} info={info} busy={busy} />
-              <CapabilitiesPanel info={info} modules={modulesForSettingsRoute("advanced", info.modules)} busy={busy} initialError={p.initialSettings === "modules" ? p.initialSettingsError : null} />
               <RowGroup>
-                <NavigationRow title="上下文与压缩" description="查看长对话预算和压缩状态。" onOpen={() => p.openSettings("context")} />
                 <NavigationRow title="执行记录" description="核对工具回执、未知效果和模型调用。" onOpen={() => p.openDetails("records")} />
                 <NavigationRow title="全部对话" description="查找、登记或恢复当前工作区的旧对话。" onOpen={() => p.openDetails("threads")} />
               </RowGroup>
+              <ContextPanel controllerIdle={!busy} refreshToken={p.contextRefresh} initialError={p.initialSettings === "context" ? p.initialSettingsError : null} />
               <details className="card"><summary>命令与诊断</summary><div className="serika-command-list">{info.commands.map((name) => <button type="button" className="ghost" key={name} disabled={busy} onClick={() => {
                 p.setInput(`/${name} `);
                 p.inputRef.current?.focus();
@@ -185,9 +201,6 @@ export function DashboardPane(p: DashboardPaneProps) {
               <BuildIdentityPanel info={info.build} />
               <BackupPanel busy={busy} />
             </> : null}
-            {settingsRoute === "general" ? <SettingsGeneral info={info} appearance={p.appearance} busy={busy} onAppearance={p.onAppearance} /> : null}
-            {settingsRoute === "notifications" ? <><SettingsNotifications enabled={info?.modules?.some((m) => m.id === "task" && m.enabled) === true} busy={busy} />{info ? <CapabilitiesPanel info={info} modules={modulesForSettingsRoute("notifications", info.modules)} busy={busy} /> : null}</> : null}
-            {settingsRoute === "context" && info ? <ContextPanel controllerIdle={!busy} refreshToken={p.contextRefresh} initialError={p.initialSettings === "context" ? p.initialSettingsError : null} /> : null}
           </SettingsFrame>
         </div>
         <div hidden={detailTab !== "records"}>

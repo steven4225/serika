@@ -531,7 +531,7 @@ function AssistantPage({
   };
   onShortcut.current = (action) => {
     if (action === "toggle-sidebar") toggleSidebar();
-    else if (action === "open-settings") openSettings("home", true);
+    else if (action === "open-settings") openSettings("general", true);
     else if (!busy && !sending && !switchingThread && info) void newConversation();
   };
 
@@ -588,11 +588,11 @@ function AssistantPage({
         <button className="personal-mobile-today" type="button" onClick={() => setMobileDashboard(true)}>手札<Icon name="chevron" size={14} /></button>
         {info?.workTasks && !creatingTask && !(detailsOpen && detailTab === "tasks") ? <button className="personal-create-task" type="button" disabled={busy || sending || switchingThread} title={busy ? "本轮结束后可创建新任务" : "在新对话中创建任务"} onClick={() => void openCreateTask()}><Icon name="new-chat" size={15} />创建任务</button> : null}
         {!dashboardOpen ? <button className="personal-sidebar-toggle" type="button" aria-label="搜索" title="搜索" onClick={() => setSearchOpen(true)}><Search size={16} /></button> : null}
-        {!dashboardOpen ? <button className="personal-sidebar-toggle" type="button" aria-label="设置" title="设置" onClick={() => openSettings("home", true)}><Settings2 size={16} /></button> : null}
+        {!dashboardOpen ? <button className="personal-sidebar-toggle" type="button" aria-label="设置" title="设置" onClick={() => openSettings("general", true)}><Settings2 size={16} /></button> : null}
         <button className="personal-sidebar-toggle" type="button" aria-pressed={dashboardOpen} aria-label={dashboardOpen ? "收起侧栏" : "展开侧栏"} title={dashboardOpen ? "收起侧栏，对话占满窗口" : "展开侧栏"} onClick={toggleSidebar}><Icon name="panel" size={16} /></button>
         <button className="icon-button personal-new-chat" type="button" aria-label="新对话" title="新对话；保留当前草稿" disabled={busy || sending || switchingThread || !info} onClick={() => void newConversation()}><Icon name="new-chat" /></button>
       </header>
-      <WorkspaceContextStrip info={info} onOpenProject={() => openSettings("advanced", true)} onOpenAutonomy={() => openSettings("shell", true)} />
+      <WorkspaceContextStrip info={info} onOpenProject={() => openSettings("general", true)} onOpenAutonomy={() => openSettings("capabilities", true)} />
       {isMockModel(info?.modelAlias) || info?.entryMode === "test" ? <div className="model-mode-notice" role="status">{info?.entryMode === "test" ? "隔离测试 · 会话和记忆不属于日用工作区。" : ""}{isMockModel(info?.modelAlias) ? "模拟模型，不会调用真实模型。" : ""}</div> : null}
       {info ? <SavedTaskNotice key={`${info.configPath}:${info.workspaceRoot}`} enabled={!!info.workspaceRoot} workspaceRoot={info.workspaceRoot ?? ""} refreshSequence={automationRefresh} onDismiss={() => runtime.refreshAutomation()} onOpen={(taskId) => {
         const workspaceRoot = info.workspaceRoot;

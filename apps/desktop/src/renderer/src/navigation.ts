@@ -25,26 +25,15 @@ export function completionLabel(result: Pick<RunResult, "status" | "completion">
   }
 }
 
-export const SETTINGS_ROUTES = [
-  "home", "connectors", "devices", "shell", "skills", "channels", "memory",
-  "advanced", "files", "general", "notifications", "context",
-] as const;
+export const SETTINGS_ROUTES = ["general", "capabilities", "memory", "advanced"] as const;
 
 export type SettingsRoute = (typeof SETTINGS_ROUTES)[number];
 
 const ROUTE_COPY: Record<SettingsRoute, { title: string; description: string }> = {
-  home: { title: "设置", description: "外观、偏好和应用信息" },
-  connectors: { title: "连接应用", description: "连接 Todoist 等外部服务与静态 MCP 扩展。" },
-  devices: { title: "电脑控制", description: "查看允许控制的应用、驱动与实际注册的工具。" },
-  shell: { title: "命令与终端", description: "命令执行、本机终端目标与本机自主执行的授权。" },
-  skills: { title: "技能", description: "使用已加载的文本技能、命令配方和已审核的经验。" },
-  channels: { title: "Telegram", description: "连接手机私聊，接收回复、确认操作和提醒结果。" },
-  memory: { title: "记忆设置", description: "设置日常聊天中的自动记忆。" },
-  advanced: { title: "高级", description: "数据位置、上下文、执行诊断、版本与备份。" },
-  files: { title: "文件与网页", description: "访问工作区文件、公开网页、搜索和 RSS 来源。" },
-  general: { title: "通用", description: "外观、主对话模型预设与快捷键。" },
-  notifications: { title: "通知与后台", description: "检查系统通知、后台提醒和常驻助手的运行状态。" },
-  context: { title: "上下文与压缩", description: "长对话由系统自动管理，通常不需要你操作。" },
+  general: { title: "通用与工作区", description: "外观、主对话模型预设、项目与授权目录、通知及快捷键。" },
+  capabilities: { title: "能力与通道", description: "模块能力开关、自主执行沙箱、终端与电脑控制、MCP 及 Telegram 通道。" },
+  memory: { title: "记忆与技能", description: "自动记忆策略、已加载的文本技能、命令配方与已审核经验。" },
+  advanced: { title: "高级与诊断", description: "上下文与压缩、执行记录、数据位置、版本与备份。" },
 };
 
 export const settingsCopy = (route: SettingsRoute) => ROUTE_COPY[route];
@@ -77,6 +66,7 @@ export function pagesAfterOpen(input: {
 }): PersonalPage[] {
   if (input.fresh || !input.current) return [];
   if (samePage(input.current, input.next)) return [...input.stack];
+  if (input.current.tab === "settings" && input.next.tab === "settings") return [...input.stack];
   const existing = input.stack.findIndex((page) => samePage(page, input.next));
   if (existing >= 0) return input.stack.slice(0, existing);
   return [...input.stack, input.current];

@@ -674,7 +674,11 @@ button.chip { font-size: 12px; padding: 5px 9px; border-color: var(--line); }
 .personal-layout .inspector-pane:has(> div:not([hidden]) > .personal-settings) { display: flex; flex-direction: column; overflow: hidden; padding: 0; }
 .personal-layout .inspector-pane > div:not([hidden]):has(> .personal-settings) { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
 .personal-layout .personal-settings { flex: 1; min-height: 0; gap: 0; padding: 0; }
-.personal-layout .personal-settings > .page-header { flex: none; padding: 8px 24px 14px; border-bottom: 1px solid var(--line); }
+.personal-layout .personal-settings > .page-header { flex: none; padding: 8px 24px 10px; }
+.personal-layout .personal-settings > .settings-tabs { flex: none; flex-wrap: wrap; gap: 4px; padding: 0 24px 12px; border-bottom: 1px solid var(--line); }
+.personal-layout .personal-settings > .settings-tabs button { flex: none; padding: 6px 12px; min-height: 30px; font-size: 13px; font-weight: 500; background: transparent; border: 0; border-radius: var(--radius-pill); color: var(--muted); }
+.personal-layout .personal-settings > .settings-tabs button[aria-current="page"] { background: var(--surface-raised); color: var(--text); font-weight: 700; box-shadow: var(--shadow-selected); }
+.personal-layout .personal-settings .settings-connection-summary .session-facts { margin: 0; }
 .personal-settings .page-header h1:focus:not(:focus-visible) { outline: none; }
 .personal-layout .personal-settings-body { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 16px 24px 28px; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
 .personal-layout .personal-settings-body::-webkit-scrollbar { width: 5px; }
@@ -724,9 +728,9 @@ button.chip { font-size: 12px; padding: 5px 9px; border-color: var(--line); }
 .personal-settings .setting-path-row input { flex: 1; min-width: 0; }
 .personal-settings .setting-path-row select { flex: none; }
 .personal-settings .setting-form-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-.personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .personal-entry-card, .capability-switch, .memory-row)) { display: inline-flex; align-items: center; justify-content: center; gap: 6px; max-width: 100%; min-height: 32px; padding: 5px 14px; border-radius: var(--radius-pill); border: 1px solid var(--line-strong); background: var(--surface-soft); color: var(--text); font-size: 13px; font-weight: 500; line-height: 1.35; white-space: normal; overflow-wrap: anywhere; text-align: center; transition: background-color .15s, border-color .15s, color .15s, opacity .15s; }
-.personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .personal-entry-card, .capability-switch, .memory-row)):where(:hover:not(:disabled)) { background: var(--sunken); border-color: var(--muted); }
-.personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .personal-entry-card, .capability-switch, .memory-row)):where(:disabled) { opacity: .5; cursor: not-allowed; }
+.personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .personal-entry-card, .capability-switch, .memory-row)):where(:not(.settings-tabs button)) { display: inline-flex; align-items: center; justify-content: center; gap: 6px; max-width: 100%; min-height: 32px; padding: 5px 14px; border-radius: var(--radius-pill); border: 1px solid var(--line-strong); background: var(--surface-soft); color: var(--text); font-size: 13px; font-weight: 500; line-height: 1.35; white-space: normal; overflow-wrap: anywhere; text-align: center; transition: background-color .15s, border-color .15s, color .15s, opacity .15s; }
+.personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .personal-entry-card, .capability-switch, .memory-row)):where(:not(.settings-tabs button)):where(:hover:not(:disabled)) { background: var(--sunken); border-color: var(--muted); }
+.personal-layout .personal-settings button:where(:not(.settings-row, .page-back, .personal-entry-card, .capability-switch, .memory-row)):where(:not(.settings-tabs button)):where(:disabled) { opacity: .5; cursor: not-allowed; }
 .personal-settings :is(.actions, .memory-actions, .setting-save-bar) { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .personal-settings .actions, .personal-settings .setting-save-bar { justify-content: flex-end; }
 .personal-settings .setting-save-secondary { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-right: auto; }
@@ -1050,7 +1054,7 @@ button.chip { font-size: 12px; padding: 5px 9px; border-color: var(--line); }
   .today-directions { grid-template-columns: 1fr; }
 }
 @media (max-width: 480px) {
-  .personal-layout .header, .personal-layout .personal-today-scroll, .personal-layout .inspector-pane, .personal-layout .personal-dashboard-header, .personal-layout .inspector > .page-header, .personal-layout .personal-settings > .page-header, .personal-layout .personal-settings-body { padding-inline: 16px; }
+  .personal-layout .header, .personal-layout .personal-today-scroll, .personal-layout .inspector-pane, .personal-layout .personal-dashboard-header, .personal-layout .inspector > .page-header, .personal-layout .personal-settings > .page-header, .personal-layout .personal-settings > .settings-tabs, .personal-layout .personal-settings-body { padding-inline: 16px; }
   .personal-layout .rows { padding: 12px 16px 18px; }
   .personal-layout .action-dock { padding: 10px 12px 12px; }
   .personal-layout .page-header { flex-wrap: wrap; gap: 5px; }
