@@ -433,6 +433,12 @@ export async function inspectHomeActivity({ paths, residentRegistered, residentR
 
   const telegramDoc = await readRegularJsonIfExists(paths.resident.telegramPath, TELEGRAM_STORE_MAX_BYTES, "Telegram 状态存储 resident/telegram.json");
   if (telegramDoc !== null) {
+    if (telegramDoc.version !== undefined && ![1, 2, 3, 4, 5].includes(telegramDoc.version)) {
+      throw new Error(`resident/telegram.json 版本无效（${String(telegramDoc.version)}），无法确认通道结算状态。`);
+    }
+    if (telegramDoc.version === 5 && (!Array.isArray(telegramDoc.accounts) || !Array.isArray(telegramDoc.bindings))) {
+      throw new Error("resident/telegram.json v5 缺少 accounts 或 bindings 数组，无法确认通道结算状态。");
+    }
     if (!Array.isArray(telegramDoc.inputs) || !Array.isArray(telegramDoc.deliveries)) {
       throw new Error("resident/telegram.json 格式无效，无法确认通道结算状态。");
     }

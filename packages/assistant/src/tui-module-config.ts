@@ -77,6 +77,7 @@ export interface TelegramAutonomyGrant {
   botId: number;
   userId: number;
   chatId: number;
+  messageThreadId?: number | null | undefined;
   threadId?: string | undefined;
 }
 
@@ -88,6 +89,7 @@ export interface AutomationConfig {
 
 export interface ResolvedTuiModuleConfig {
   telegramAutonomy?: TelegramAutonomyGrant;
+  telegramAutonomyBindings?: readonly TelegramAutonomyGrant[];
   desktopAutonomy?: { directory: string };
   configPath: string | null;
   workspaceRoot: string | null;
@@ -165,6 +167,15 @@ const mcpServerConfigSchema = z.object({
   timeoutMs: z.number().int().min(1).max(SHELL_EXEC_MAX_TIMEOUT_MS).optional(),
 }).strict();
 
+const telegramAutonomyGrantSchema = z.object({
+  authorizedDirectory: nonEmptyString,
+  botId: z.number().int().positive().safe(),
+  userId: z.number().int().positive().safe(),
+  chatId: z.number().int().positive().safe(),
+  messageThreadId: z.number().int().positive().safe().nullable().optional(),
+  threadId: nonEmptyString.optional(),
+}).strict();
+
 const tuiModuleConfigSchema = z.object({
   version: z.literal(2),
   projectDirectory: nonEmptyString.nullable().optional(),
@@ -188,13 +199,11 @@ const tuiModuleConfigSchema = z.object({
     computer: computerConfigSchema.optional(),
     terminal: z.object({ enabled: z.boolean(), target: herdrTargetSchema.optional() }).strict().optional(),
   }).strict(),
-  telegramAutonomy: z.object({
-    authorizedDirectory: nonEmptyString,
-    botId: z.number().int().positive().safe(),
-    userId: z.number().int().positive().safe(),
-    chatId: z.number().int().positive().safe(),
-    threadId: nonEmptyString.optional(),
-  }).strict().optional(),
+  telegramAutonomy: telegramAutonomyGrantSchema.optional(),
+  telegramAutonomyBindings: z.array(telegramAutonomyGrantSchema).max(64).refine(
+    bindings => new Set(bindings.map(b => `${b.botId}:${b.chatId}:${b.messageThreadId ?? "main"}`)).size === bindings.length,
+    "Duplicate telegramAutonomyBindings entry",
+  ).optional(),
   desktopAutonomy: z.object({ authorizedDirectory: nonEmptyString }).strict().optional(),
   fileAuthorizations: z.array(fileAuthorizationSchema).optional(),
   contextCompaction: contextCompactionSchema.optional(),
@@ -262,6 +271,7 @@ export interface TuiModuleConfig {
     web?: { enabled: boolean; search?: { enabled: boolean } | undefined; feed?: { enabled: boolean } | undefined } | undefined;
   };
   telegramAutonomy?: (Omit<TelegramAutonomyGrant, "directory"> & { authorizedDirectory: string }) | undefined;
+  telegramAutonomyBindings?: (Omit<TelegramAutonomyGrant, "directory"> & { authorizedDirectory: string })[] | undefined;
   desktopAutonomy?: { authorizedDirectory: string } | undefined;
   fileAuthorizations?: FileAuthorizationRule[] | undefined;
   contextCompaction?: ContextBudgetConfig | undefined;
@@ -378,6 +388,7 @@ export function parseTuiModuleConfig(value: unknown, configPath?: string): TuiMo
     const autonomyHasOldField = [
       "desktopAutonomy" in value ? value.desktopAutonomy : undefined,
       "telegramAutonomy" in value ? value.telegramAutonomy : undefined,
+      ...("telegramAutonomyBindings" in value && Array.isArray(value.telegramAutonomyBindings) ? value.telegramAutonomyBindings : []),
     ].some(grant => typeof grant === "object" && grant !== null && "workspaceRoot" in grant);
     const modules = "modules" in value ? value.modules : undefined;
     const memory = typeof modules === "object" && modules !== null && "memory" in modules ? modules.memory : undefined;
@@ -462,7 +473,7 @@ async function resolveConfiguredMode(args: AssistantAssembly, configPath: string
   const assertOutsideWorkspace = (target: string, message: string) => {
     if (workspaceRoots.some(root => isPathWithin(root, target))) throw new Error(message);
   };
-  if (enabled.terminal || terminalTarget || config.telegramAutonomy || config.desktopAutonomy || fileAuthorizations.length > 0 ||
+  if (enabled.terminal || terminalTarget || config.telegramAutonomy || config.telegramAutonomyBindings?.length || config.desktopAutonomy || fileAuthorizations.length > 0 ||
       shellSandbox !== null || enabled.computer || config.automation !== undefined || (config.mcpServers?.length ?? 0) > 0) {
     assertOutsideWorkspace(
       await realpath(absoluteConfigPath),
@@ -511,14 +522,28 @@ async function resolveConfiguredMode(args: AssistantAssembly, configPath: string
     };
   }));
 
+  const toTelegramGrant = (
+    item: NonNullable<TuiModuleConfig["telegramAutonomy"]>,
+    directory: string,
+  ): TelegramAutonomyGrant => ({
+    directory,
+    botId: item.botId,
+    userId: item.userId,
+    chatId: item.chatId,
+    ...(item.messageThreadId !== undefined ? { messageThreadId: item.messageThreadId } : {}),
+    ...(item.threadId !== undefined ? { threadId: item.threadId } : {}),
+  });
+  const telegramAutonomyBindings = projectDirectory === null
+    ? []
+    : (config.telegramAutonomyBindings ?? [])
+        .filter(item => item.authorizedDirectory === projectDirectory)
+        .map(item => toTelegramGrant(item, projectDirectory));
+
   return {
-    ...(config.telegramAutonomy?.authorizedDirectory === projectDirectory ? {
-      telegramAutonomy: {
-        directory: projectDirectory, botId: config.telegramAutonomy.botId,
-        userId: config.telegramAutonomy.userId, chatId: config.telegramAutonomy.chatId,
-        ...(config.telegramAutonomy.threadId !== undefined ? { threadId: config.telegramAutonomy.threadId } : {}),
-      },
-    } : {}),
+    ...(config.telegramAutonomy?.authorizedDirectory === projectDirectory && projectDirectory !== null
+      ? { telegramAutonomy: toTelegramGrant(config.telegramAutonomy, projectDirectory) }
+      : {}),
+    ...(telegramAutonomyBindings.length > 0 ? { telegramAutonomyBindings } : {}),
     ...(config.desktopAutonomy?.authorizedDirectory === projectDirectory ? { desktopAutonomy: { directory: projectDirectory } } : {}),
     configPath: absoluteConfigPath,
     workspaceRoot: projectDirectory,

@@ -392,7 +392,7 @@ export class TelegramGateway {
     const data = this.store.snapshot();
     const directory = this.host.channelSnapshot().info.projectDirectory;
     return data.owner && data.botId && directory
-      ? { directory, botId: data.botId, userId: data.owner.userId, chatId: data.owner.chatId }
+      ? { directory, botId: data.botId, userId: data.owner.userId, chatId: data.owner.chatId, messageThreadId: null }
       : null;
   }
 
@@ -401,9 +401,16 @@ export class TelegramGateway {
     const binding = this.autonomyBinding();
     const active = this.#activeKey ? data.inputs.find((x) => x.key === this.#activeKey) : undefined;
     const targetThreadId = active && data.owner ? this.#sourceThreadId(active, data.owner) : this.#activeThreadId();
-    return !this.autonomyPaused && !active?.forwarded && !!binding &&
-      binding.directory === grant.directory && binding.botId === grant.botId &&
+    const activeBotId = active?.botId ?? binding?.botId;
+    const activeMessageThreadId = active?.messageThreadId ?? null;
+    const topicBinding = activeBotId && binding
+      ? data.bindings?.find((b) => b.botId === activeBotId && b.chatId === binding.chatId && b.messageThreadId === activeMessageThreadId)
+      : undefined;
+    const paused = this.autonomyPaused || topicBinding?.autonomyPaused === true;
+    return !paused && !active?.forwarded && !!binding && activeBotId !== undefined &&
+      binding.directory === grant.directory && activeBotId === grant.botId &&
       binding.userId === grant.userId && binding.chatId === grant.chatId &&
+      activeMessageThreadId === (grant.messageThreadId ?? null) &&
       (grant.threadId === undefined || grant.threadId === targetThreadId);
   }
 

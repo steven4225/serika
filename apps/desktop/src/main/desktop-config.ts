@@ -429,21 +429,56 @@ export async function changeTelegramAutonomySetting({ configPath, input, cwd, bi
   return mutateConfig(configPath, cwd, async (before, path) => {
     const current = await resolveTuiModuleConfig({ configPath: path }, { cwd });
     if (current.projectDirectory !== binding.directory) throw new Error("工作区已变化，请重新连接后核对授权");
-    const saved = current.telegramAutonomy;
-    const enabled = !state.paused && !!saved && !current.shellSandbox &&
-      saved.directory === binding.directory && saved.botId === binding.botId && saved.userId === binding.userId && saved.chatId === binding.chatId &&
-      (saved.threadId === undefined || saved.threadId === state.activeThreadId);
+    const targetMessageThreadId = binding.messageThreadId ?? null;
+    const grants = [
+      ...(current.telegramAutonomy ? [current.telegramAutonomy] : []),
+      ...(current.telegramAutonomyBindings ?? []),
+    ];
+    const enabled = !state.paused && !current.shellSandbox && grants.some((saved) =>
+      saved.directory === binding.directory &&
+      saved.botId === binding.botId &&
+      saved.userId === binding.userId &&
+      saved.chatId === binding.chatId &&
+      (saved.messageThreadId ?? null) === targetMessageThreadId &&
+      (saved.threadId === undefined || saved.threadId === state.activeThreadId));
     if (enabled !== input.expectedEnabled || state.enabled !== input.expectedEnabled) throw new Error("Telegram 自主执行配置已变化，请刷新后再操作");
     if (input.enabled && current.shellSandbox) throw new Error("本机自主执行需要本机 Shell 模式；不会替换 Docker 配置");
     const config = JSON.parse(before);
-    delete config.telegramAutonomy;
-    if (input.enabled) {
-      config.telegramAutonomy = {
-        authorizedDirectory: binding.directory,
-        botId: binding.botId,
-        userId: binding.userId,
-        chatId: binding.chatId,
-      };
+    if (targetMessageThreadId === null) {
+      delete config.telegramAutonomy;
+      if (input.enabled) {
+        config.telegramAutonomy = {
+          authorizedDirectory: binding.directory,
+          botId: binding.botId,
+          userId: binding.userId,
+          chatId: binding.chatId,
+        };
+      }
+      if (Array.isArray(config.telegramAutonomyBindings)) {
+        const rest = config.telegramAutonomyBindings.filter(
+          (entry: Record<string, unknown>) =>
+            !(entry.botId === binding.botId && entry.chatId === binding.chatId && (entry.messageThreadId ?? null) === null),
+        );
+        if (rest.length > 0) config.telegramAutonomyBindings = rest;
+        else delete config.telegramAutonomyBindings;
+      }
+    } else {
+      const existing = Array.isArray(config.telegramAutonomyBindings) ? config.telegramAutonomyBindings : [];
+      const rest = existing.filter(
+        (entry: Record<string, unknown>) =>
+          !(entry.botId === binding.botId && entry.chatId === binding.chatId && (entry.messageThreadId ?? null) === targetMessageThreadId),
+      );
+      if (input.enabled) {
+        rest.push({
+          authorizedDirectory: binding.directory,
+          botId: binding.botId,
+          userId: binding.userId,
+          chatId: binding.chatId,
+          messageThreadId: targetMessageThreadId,
+        });
+      }
+      if (rest.length > 0) config.telegramAutonomyBindings = rest;
+      else delete config.telegramAutonomyBindings;
     }
     return formatConfigJson(config);
   });
