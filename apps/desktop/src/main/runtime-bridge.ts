@@ -7,7 +7,7 @@ import {
   type ExecutionRunRecord, type HomeSnapshot, type MemoryAction, type MemoryEditInput,
   type MemoryLibraryAction, type MemoryListInput, type MemoryResult, type ModuleNotification,
   type RecipeChange, type RssAction, type RuntimeApp, type ScheduleSkillInput,
-  type SelectHerdrTargetInput, type SkillResult, type SkillRunInput,
+  type SelectHerdrTargetInput, type SkillResult, type SkillRunInput, type TelegramAutonomyGrant,
 } from "@serika/assistant";
 import { ShellProgressBuffer, toGetRunResponse, toListRunsResponse, wrapExecutionQuery } from "../shared/execution-records.js";
 import {
@@ -275,6 +275,14 @@ export class RuntimeBridge {
 
   telegramAutonomyEnabled() { return this.#app.telegramAutonomyEnabled?.() === true; }
   telegramAutonomyThreadBound() { return this.#app.moduleConfig?.telegramAutonomy?.threadId !== undefined; }
+  telegramAutonomyGrants(): readonly TelegramAutonomyGrant[] {
+    const cfg = this.#app.moduleConfig;
+    if (!cfg || cfg.shellSandbox) return [];
+    return [
+      ...(cfg.telegramAutonomy ? [cfg.telegramAutonomy] : []),
+      ...(cfg.telegramAutonomyBindings ?? []),
+    ];
+  }
 
   async runFromChannel(
     text: string,
