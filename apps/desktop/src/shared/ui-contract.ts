@@ -31,8 +31,50 @@ export interface RestorePreview {
 export interface ResidentServiceState {
   ok: boolean; registered: boolean; running: boolean; compatible: boolean; label: string; message?: string;
 }
+export type TelegramBindingRunState = "idle" | "running" | "awaiting_approval" | "awaiting_review";
+export interface TelegramAccountStatus {
+  accountId: string;
+  tokenEnvKey: string;
+  tokenConfigured: boolean;
+  enabled: boolean;
+  connection: "disabled" | "connecting" | "online" | "failed";
+  botId: number | null;
+  botUsername: string | null;
+  hasTopicsEnabled: boolean;
+  owner: { userId: number; chatId: number; name: string } | null;
+  pairing: { code: string; expiresAt: string; proposed: { userId: number; chatId: number; name: string } | null } | null;
+  lastError: string | null;
+}
+export interface TelegramBindingStatus {
+  key: string;
+  accountId: string;
+  botId: number;
+  botUsername: string | null;
+  userId: number;
+  chatId: number;
+  ownerName: string;
+  messageThreadId: number | null;
+  topicTitle: string | null;
+  threadId: string;
+  threadTitle: string;
+  runState: TelegramBindingRunState;
+  autonomyEnabled: boolean;
+  autonomyPaused: boolean;
+  autonomyThreadBound: boolean;
+  awaitingReviewCount: number;
+  canUnbind: boolean;
+}
+export interface TelegramTopicUnbindInput {
+  botId: number;
+  chatId: number;
+  messageThreadId: number;
+}
 export interface TelegramAutonomySettingInput {
-  enabled: boolean; expectedEnabled: boolean; expectedOwner: { userId: number; chatId: number; threadId?: string };
+  enabled: boolean;
+  expectedEnabled: boolean;
+  expectedOwner: { userId: number; chatId: number; threadId?: string };
+  botId?: number;
+  messageThreadId?: number | null;
 }
 export interface TelegramStatus {
   available: boolean; tokenConfigured: boolean; enabled: boolean; autonomyEnabled?: boolean; autonomyPaused?: boolean;
@@ -42,12 +84,35 @@ export interface TelegramStatus {
   activeThread?: { threadId: string; title: string } | null;
   pairing: { code: string; expiresAt: string; proposed: { userId: number; chatId: number; name: string } | null } | null;
   lastError: string | null; awaitingReview: number; failedDeliveries: number; unknownDeliveries: number;
-  reviews: { key: string; runId: string | null; taskId: string | null }[]; pendingDeliveries: number;
+  accounts?: TelegramAccountStatus[];
+  bindings?: TelegramBindingStatus[];
+  reviews: {
+    key: string;
+    runId: string | null;
+    taskId: string | null;
+    botId?: number;
+    messageThreadId?: number | null;
+    targetLabel?: string;
+    threadId?: string;
+    threadTitle?: string;
+    preview?: string;
+  }[];
+  pendingDeliveries: number;
   capacity?: { inputs: number; inputLimit: number; deliveries: number; deliveryLimit: number; blocked: boolean };
-  routes: { id: string; kind: "once" | "recurring"; fromRunAt: string }[];
+  routes: {
+    id: string;
+    kind: "once" | "recurring";
+    fromRunAt: string;
+    botId?: number;
+    messageThreadId?: number | null;
+    targetLabel?: string;
+  }[];
   deliveries: {
     key: string; state: "pending" | "sending" | "submitted" | "failed" | "unknown";
     preview: string; messageId: number | null; retryAllowed: boolean; error: string | null; reviewReport?: string;
+    botId?: number;
+    messageThreadId?: number | null;
+    targetLabel?: string;
   }[];
 }
 export const telegramUnavailable = (): TelegramStatus => ({
@@ -177,11 +242,12 @@ export interface RendererApi {
   changeRecipe(input: RecipeChange): Promise<MemoryResult<RecipeEntry>>;
   telegramStatus?(): Promise<TelegramStatus>;
   setTelegramAutonomyEnabled?(input: TelegramAutonomySettingInput): Promise<TelegramStatus>;
-  setTelegramEnabled?(enabled: boolean): Promise<TelegramStatus>;
-  beginTelegramPairing?(): Promise<TelegramStatus>;
-  confirmTelegramPairing?(code: string): Promise<TelegramStatus>;
+  setTelegramEnabled?(enabled: boolean | { accountId: string; enabled: boolean }): Promise<TelegramStatus>;
+  beginTelegramPairing?(input?: { accountId?: string }): Promise<TelegramStatus>;
+  confirmTelegramPairing?(code: string | { accountId?: string; code: string }): Promise<TelegramStatus>;
   reviewTelegramInput?(input: { key: string; note: string }): Promise<TelegramStatus>;
-  setTelegramTaskRoute?(input: { id: string; kind: "once" | "recurring"; enabled: boolean }): Promise<TelegramStatus>;
+  setTelegramTaskRoute?(input: { id: string; kind: "once" | "recurring"; enabled: boolean; botId?: number; messageThreadId?: number | null }): Promise<TelegramStatus>;
+  unbindTelegramTopic?(input: TelegramTopicUnbindInput): Promise<TelegramStatus>;
   retryTelegramDelivery?(key: string): Promise<TelegramStatus>;
   resolveTelegramDelivery?(input: { key: string; action: "cancel" | "review"; note?: string }): Promise<TelegramStatus>;
   residentStatus?(): Promise<ResidentServiceState>;
@@ -302,8 +368,8 @@ export const IPC_FORWARDS = {
   },
   host: {
     pomodoro: 2, residentStatus: 0, setResidentEnabled: 1, retryConnection: 0, telegramStatus: 0,
-    setTelegramAutonomyEnabled: 1, setTelegramEnabled: 1, beginTelegramPairing: 0, confirmTelegramPairing: 1,
-    reviewTelegramInput: 1, setTelegramTaskRoute: 1, retryTelegramDelivery: 1, resolveTelegramDelivery: 1,
+    setTelegramAutonomyEnabled: 1, setTelegramEnabled: 1, beginTelegramPairing: 1, confirmTelegramPairing: 1,
+    reviewTelegramInput: 1, setTelegramTaskRoute: 1, unbindTelegramTopic: 1, retryTelegramDelivery: 1, resolveTelegramDelivery: 1,
     listThreads: 1, createThread: 1, selectThread: 1, enableMemory: 0, setModuleEnabled: 1, setModelPreset: 1,
     setAuthorizedDirectories: 1, selectProject: 1, setAutonomyEnabled: 1, getComputerConnection: 0,
     findComputerDrivers: 0, checkComputerConnection: 1, saveComputerConnection: 1, listHerdrSessions: 0,
