@@ -179,6 +179,30 @@ export class DesktopRuntime {
     const slot = this.#desktopSlot();
     return this.#available && !!slot && slot.bridge.telegramAutonomyThreadBound();
   }
+  channelTelegramAutonomyForBinding(target: {
+    botId: number;
+    userId: number;
+    chatId: number;
+    messageThreadId: number | null;
+    threadId?: string;
+  }): { enabled: boolean; threadBound: boolean } {
+    const slot = this.#anySlot();
+    if (!this.#available || !slot) return { enabled: false, threadBound: false };
+    const directory = slot.bridge.info().projectDirectory;
+    if (!directory) return { enabled: false, threadBound: false };
+    const targetTopic = target.messageThreadId ?? null;
+    const grants = slot.bridge.telegramAutonomyGrants().filter((grant) =>
+      grant.directory === directory &&
+      grant.botId === target.botId &&
+      grant.userId === target.userId &&
+      grant.chatId === target.chatId &&
+      (grant.messageThreadId ?? null) === targetTopic);
+    const matching = grants.filter((grant) => grant.threadId === undefined || grant.threadId === target.threadId);
+    return {
+      enabled: matching.length > 0,
+      threadBound: grants.some((grant) => grant.threadId !== undefined),
+    };
+  }
 
   async setTelegramAutonomyEnabled(input: TelegramAutonomySettingInput) {
     await this.#replaceConfig(async () => {
@@ -356,6 +380,11 @@ export class DesktopRuntime {
 
   async channelCreateThread() {
     this.#assertDesktopIdle();
+    return createDesktopThread(this.#scope());
+  }
+
+  async channelCreateThreadForBinding() {
+    if (!this.#available) throw new Error(this.#recoveryError ?? "助手连接未恢复，请重新连接");
     return createDesktopThread(this.#scope());
   }
 
@@ -585,11 +614,11 @@ export class DesktopRuntime {
       beginSwitchState: () => {
         this.#broadcast(identity.threadId, { type: "state", state: { kind: "command", name: "thread-switch" } });
       },
-      applySwitch: async (targetThreadId, origin) => {
+      applySwitch: async (targetThreadId, origin, runId) => {
         if (origin === "telegram") {
           try {
             if (!this.#telegram) throw new Error("Telegram 通道未连接，无法切换对话");
-            await this.#telegram.applyNaturalThreadSwitch(identity.threadId, targetThreadId);
+            await this.#telegram.applyNaturalThreadSwitch(identity.threadId, targetThreadId, runId);
           } finally {
             if (this.#available && slot && identity.threadId === this.#desktopIdentity.threadId) {
               this.#broadcast(identity.threadId, { type: "state", state: slot.bridge.snapshot().state });
@@ -623,7 +652,7 @@ export class DesktopRuntime {
       desktopAutonomyHost: { home: this.#options.applicationHome },
       onHomeSnapshot: (snapshot) => output.homeSnapshot(snapshot),
       onModuleNotification: (notification) => output.moduleNotification(notification),
-      authorizeTelegramAutonomy: (grant) => this.#telegram?.matchesAutonomyGrant(grant) === true,
+      authorizeTelegramAutonomy: (grant) => this.#telegram?.matchesAutonomyGrant(grant, identity.threadId) === true,
       beforePrimaryRunCreate: async (record) => {
         threadNavigation.onPrimaryRunCreate(record);
         await slot?.sourceBarrier?.(record);
@@ -631,8 +660,8 @@ export class DesktopRuntime {
       sideEffectGuard: this.#coordinator,
       wrapBackground: (bg) => this.#coordinator.wrapThreadBackground(identity.threadId, bg),
       onBackgroundSettled: () => this.#coordinator.notifyBackgroundSettled(identity.threadId),
-      afterTaskArrangementSaved: (saved) => this.#telegram?.arrangementSaved(saved) ?? Promise.resolve(),
-      taskArrangementDestination: () => this.#telegram?.arrangementDestination() ?? null,
+      afterTaskArrangementSaved: (saved) => this.#telegram?.arrangementSaved(saved, identity.threadId) ?? Promise.resolve(),
+      taskArrangementDestination: () => this.#telegram?.arrangementDestination(identity.threadId) ?? null,
       ...(this.#options.taskAutomation ? { taskAutomation: this.#options.taskAutomation } : {}),
     });
     if ((app.workspaceRoot ?? null) !== identity.workspaceRoot || app.moduleConfig?.configPath !== identity.configPath) {

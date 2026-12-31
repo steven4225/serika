@@ -6,7 +6,7 @@ import { isDesktopTestMock, safeStartupError } from "./desktop-config.js";
 import { DesktopRuntime } from "./desktop-runtime.js";
 import { startResidentServer } from "./resident-transport.js";
 import { createDesktopRssWorker, readResidentStartup, retainResidentEnvironmentSource } from "./runtime-ownership.js";
-import { TelegramGateway, createTelegramApi } from "./telegram-gateway.js";
+import { TelegramGateway, createTelegramApi, resolveTelegramAccountConfigs } from "./telegram-gateway.js";
 import { TelegramStore } from "./telegram-store.js";
 
 async function main() {
@@ -47,11 +47,11 @@ async function main() {
       try {
         const store = new TelegramStore(join(startup.applicationHome, "resident", "telegram.json"), startup.applicationHome);
         await store.load();
-        const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
-        const gateway = new TelegramGateway(
-          runtime, store,
-          token ? createTelegramApi(token, fetch, process.env.TELEGRAM_PROXY_URL ? { proxyUrl: process.env.TELEGRAM_PROXY_URL } : {}) : undefined,
+        const accounts = resolveTelegramAccountConfigs(
+          process.env,
+          (token) => createTelegramApi(token, fetch, process.env.TELEGRAM_PROXY_URL ? { proxyUrl: process.env.TELEGRAM_PROXY_URL } : {}),
         );
+        const gateway = new TelegramGateway(runtime, store, accounts.length > 0 ? accounts : undefined);
         runtime.attachTelegram(gateway);
         await gateway.initialize();
         return runtime;

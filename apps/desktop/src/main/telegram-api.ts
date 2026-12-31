@@ -16,6 +16,8 @@ export interface TelegramUpdate {
   update_id: number;
   message?: {
     message_id: number;
+    message_thread_id?: number;
+    is_topic_message?: boolean;
     date: number;
     chat: { id: number; type: string };
     from?: { id: number; is_bot: boolean; first_name: string; username?: string };
@@ -23,6 +25,13 @@ export interface TelegramUpdate {
     caption?: string;
     photo?: readonly { file_id: string; file_size?: number; width?: number; height?: number }[];
     document?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number };
+    forum_topic_created?: { name?: string };
+    forum_topic_edited?: { name?: string };
+    forum_topic_closed?: unknown;
+    forum_topic_reopened?: unknown;
+    general_forum_topic_hidden?: unknown;
+    general_forum_topic_unhidden?: unknown;
+    reply_to_message?: { message_thread_id?: number; forum_topic_created?: { name?: string } };
     forward_origin?: unknown;
     via_bot?: unknown;
   };
@@ -32,6 +41,8 @@ export interface TelegramUpdate {
     data?: string;
     message?: {
       message_id: number;
+      message_thread_id?: number;
+      is_topic_message?: boolean;
       chat: { id: number; type: string };
       from?: { id: number; is_bot: boolean; first_name: string };
     };
@@ -57,11 +68,18 @@ export class TelegramApiError extends Error {
 }
 
 export interface TelegramApi {
-  identity(signal: AbortSignal): Promise<{ id: number; username: string }>;
+  identity(signal: AbortSignal): Promise<{ id: number; username: string; has_topics_enabled?: boolean }>;
   webhook(signal: AbortSignal): Promise<{ url: string }>;
   updates(offset: number, signal: AbortSignal): Promise<TelegramUpdate[]>;
-  send(chatId: number, text: string, signal: AbortSignal, format?: "HTML", keyboard?: TelegramKeyboard): Promise<number>;
-  sendAction?(chatId: number, action: "typing", signal: AbortSignal): Promise<void>;
+  send(
+    chatId: number,
+    text: string,
+    signal: AbortSignal,
+    format?: "HTML",
+    keyboard?: TelegramKeyboard,
+    messageThreadId?: number | null,
+  ): Promise<number>;
+  sendAction?(chatId: number, action: "typing", signal: AbortSignal, messageThreadId?: number | null): Promise<void>;
   downloadFile?(fileId: string, maxBytes: number, signal: AbortSignal): Promise<Uint8Array>;
   answerCallback(id: string, signal: AbortSignal): Promise<void>;
   setCommands?(commands: readonly { command: string; description: string }[], signal: AbortSignal): Promise<void>;
@@ -130,8 +148,16 @@ export function createTelegramApi(
     setCommands: async (commands, signal) => {
       await call("setMyCommands", { commands }, signal);
     },
-    sendAction: async (chatId, action, signal) => {
-      await call("sendChatAction", { chat_id: chatId, action }, signal).catch(() => undefined);
+    sendAction: async (chatId, action, signal, messageThreadId) => {
+      const validThreadId = messageThreadId !== undefined && messageThreadId !== null &&
+        Number.isSafeInteger(messageThreadId) && messageThreadId > 0
+        ? messageThreadId
+        : undefined;
+      await call(
+        "sendChatAction",
+        { chat_id: chatId, action, ...(validThreadId !== undefined ? { message_thread_id: validThreadId } : {}) },
+        signal,
+      ).catch(() => undefined);
     },
     downloadFile: async (fileId, maxBytes, signal) => {
       if (typeof fileId !== "string" || !fileId || /[\x00-\x1f\x7f]/.test(fileId)) {
@@ -226,9 +252,13 @@ export function createTelegramApi(
       }
       return result;
     },
-    send: async (chatId, text, signal, format, keyboard) => {
+    send: async (chatId, text, signal, format, keyboard, messageThreadId) => {
       if (format && (!text || text.length > 4096)) {
         throw new TelegramApiError("INVALID_PART", "not_sent");
+      }
+      if (messageThreadId !== undefined && messageThreadId !== null &&
+        (!Number.isSafeInteger(messageThreadId) || messageThreadId <= 0)) {
+        throw new TelegramApiError("INVALID_THREAD_ID", "not_sent");
       }
       const bounded = format ? text : text.length > 4000 ? `${text.slice(0, 3900)}\n[已截断；完整内容见桌面执行记录]` : text;
       const result = await call<{ message_id: number }>(
@@ -236,6 +266,7 @@ export function createTelegramApi(
         {
           chat_id: chatId,
           text: bounded,
+          ...(messageThreadId !== undefined && messageThreadId !== null ? { message_thread_id: messageThreadId } : {}),
           ...(format ? { parse_mode: format } : {}),
           ...(keyboard ? { reply_markup: keyboard } : {}),
           link_preview_options: { is_disabled: true },

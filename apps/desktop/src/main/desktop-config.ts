@@ -78,7 +78,7 @@ export async function loadDesktopEnvironment(env: NodeJS.ProcessEnv = process.en
 export function safeStartupError(error: unknown, env: NodeJS.ProcessEnv): string {
   let text = error instanceof Error ? error.message : "未知启动错误";
   const secrets = Object.entries(env)
-    .filter(([k, v]) => /(?:KEY|TOKEN|SECRET|PASSWORD)$/i.test(k) && v)
+    .filter(([k, v]) => /(?:API_KEY|TOKEN|SECRET|PASSWORD)/i.test(k) && v)
     .map(([, v]) => v!)
     .sort((a, b) => b.length - a.length);
   for (const secret of secrets) {

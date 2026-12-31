@@ -17,7 +17,9 @@ import {
   TELEGRAM_DIRECTORY_AUTHORIZATION_USAGE,
   stripApprovalPrompt,
   telegramBoundedText,
+  type TelegramApi,
   type TelegramKeyboard,
+  type TelegramUpdate,
 } from "./telegram-api.js";
 import type {
   TelegramData,
@@ -26,6 +28,152 @@ import type {
 } from "./telegram-store.js";
 
 export { TELEGRAM_DIRECTORY_AUTHORIZATION_USAGE } from "./telegram-api.js";
+
+export interface TelegramAccountConfig {
+  accountId: string;
+  tokenEnvKey: string;
+  api?: TelegramApi;
+  configError?: string;
+}
+
+const ACCOUNT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+const TOKEN_ENV_KEY_RE = /^[A-Z][A-Z0-9_]*(?:TOKEN|KEY)$/;
+
+function tokenBotPrefix(token: string): string | null {
+  const match = /^(\d+):/.exec(token);
+  return match ? match[1]! : null;
+}
+
+export function resolveTelegramAccountConfigs(
+  env: NodeJS.ProcessEnv,
+  buildApi: (token: string) => TelegramApi,
+): TelegramAccountConfig[] {
+  const specs: { accountId: string; tokenEnvKey: string; invalidReason?: string }[] = [];
+  const seenAccountIds = new Set<string>();
+  const addSpec = (accountId: string, tokenEnvKey: string, invalidReason?: string) => {
+    if (seenAccountIds.has(accountId)) return;
+    seenAccountIds.add(accountId);
+    specs.push({ accountId, tokenEnvKey, ...(invalidReason ? { invalidReason } : {}) });
+  };
+
+  if (env.TELEGRAM_BOT_TOKEN?.trim()) {
+    addSpec("default", "TELEGRAM_BOT_TOKEN");
+  }
+
+  const rawAccounts = env.TELEGRAM_BOT_ACCOUNTS?.trim();
+  if (rawAccounts) {
+    for (const rawEntry of rawAccounts.split(",")) {
+      const entry = rawEntry.trim();
+      if (!entry) continue;
+      const sep = entry.indexOf(":");
+      const accountId = sep > 0 ? entry.slice(0, sep).trim() : "";
+      const tokenEnvKey = sep > 0 ? entry.slice(sep + 1).trim() : "";
+      if (!ACCOUNT_ID_RE.test(accountId) || !TOKEN_ENV_KEY_RE.test(tokenEnvKey)) {
+        const safeId = ACCOUNT_ID_RE.test(accountId) ? accountId : `invalid_${specs.length + 1}`;
+        addSpec(safeId, tokenEnvKey || "TELEGRAM_BOT_ACCOUNTS", "TELEGRAM_BOT_ACCOUNTS 配置项格式无效，应为 accountId:ENV_KEY");
+        continue;
+      }
+      if (seenAccountIds.has(accountId)) {
+        continue;
+      }
+      addSpec(accountId, tokenEnvKey);
+    }
+  }
+
+  for (const key of Object.keys(env).sort()) {
+    if (!key.startsWith("TELEGRAM_BOT_TOKEN_")) continue;
+    const suffix = key.slice("TELEGRAM_BOT_TOKEN_".length).toLowerCase();
+    const rawVal = env[key]?.trim();
+    if (!rawVal) continue;
+    if (!ACCOUNT_ID_RE.test(suffix)) {
+      specs.push({
+        accountId: `invalid_${specs.length + 1}`,
+        tokenEnvKey: key,
+        invalidReason: `环境变量 ${key} 的账号后缀无效`,
+      });
+      continue;
+    }
+    if (seenAccountIds.has(suffix)) {
+      const existing = specs.find((s) => s.accountId === suffix);
+      if (existing && existing.tokenEnvKey !== key) {
+        specs.push({
+          accountId: `${suffix}_dup_${specs.length + 1}`,
+          tokenEnvKey: key,
+          invalidReason: `账号标识 ${suffix} 与 ${existing.tokenEnvKey} 冲突，已跳过`,
+        });
+      }
+      continue;
+    }
+    addSpec(suffix, key);
+  }
+
+  if (specs.length === 0) return [];
+
+  const seenTokens = new Set<string>();
+  const seenBotPrefixes = new Set<string>();
+  return specs.map((spec): TelegramAccountConfig => {
+    if (spec.invalidReason) {
+      return { accountId: spec.accountId, tokenEnvKey: spec.tokenEnvKey, configError: spec.invalidReason };
+    }
+    const token = env[spec.tokenEnvKey]?.trim() ?? "";
+    if (!token) {
+      return {
+        accountId: spec.accountId,
+        tokenEnvKey: spec.tokenEnvKey,
+        configError: `未在可信环境文件中配置 ${spec.tokenEnvKey}`,
+      };
+    }
+    const prefix = tokenBotPrefix(token);
+    if (seenTokens.has(token) || (prefix !== null && seenBotPrefixes.has(prefix))) {
+      return {
+        accountId: spec.accountId,
+        tokenEnvKey: spec.tokenEnvKey,
+        configError: "检测到与已有账号重复的机器人凭据，已拒绝重复轮询",
+      };
+    }
+    let api: TelegramApi;
+    try {
+      api = buildApi(token);
+    } catch (error) {
+      const rawMsg = error instanceof Error ? error.message : "凭据格式无效";
+      const safeMsg = rawMsg.split(token).join("[已隐藏]").slice(0, 200);
+      return {
+        accountId: spec.accountId,
+        tokenEnvKey: spec.tokenEnvKey,
+        configError: safeMsg || `${spec.tokenEnvKey} 格式无效，请在可信环境文件中配置。`,
+      };
+    }
+    seenTokens.add(token);
+    if (prefix !== null) seenBotPrefixes.add(prefix);
+    return { accountId: spec.accountId, tokenEnvKey: spec.tokenEnvKey, api };
+  });
+}
+
+export function isForumTopicServiceMessage(msg: NonNullable<TelegramUpdate["message"]>): boolean {
+  const hasTopicService =
+    msg.forum_topic_created !== undefined ||
+    msg.forum_topic_edited !== undefined ||
+    msg.forum_topic_closed !== undefined ||
+    msg.forum_topic_reopened !== undefined ||
+    msg.general_forum_topic_hidden !== undefined ||
+    msg.general_forum_topic_unhidden !== undefined;
+  if (!hasTopicService) return false;
+  const hasText = typeof msg.text === "string" && msg.text.length > 0;
+  const hasCaption = typeof msg.caption === "string" && msg.caption.length > 0;
+  const hasPhoto = Array.isArray(msg.photo) && msg.photo.length > 0;
+  const hasDoc = msg.document !== undefined;
+  return !hasText && !hasCaption && !hasPhoto && !hasDoc;
+}
+
+export function extractTopicTitleHint(msg: NonNullable<TelegramUpdate["message"]>): string | undefined {
+  const raw =
+    msg.forum_topic_created?.name ??
+    msg.forum_topic_edited?.name ??
+    msg.reply_to_message?.forum_topic_created?.name;
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 120);
+  return cleaned || undefined;
+}
 
 export const isControlDelivery = (key: string) => /^(?:approval|selection|directory|proposal|review|threads|task_paused):/.test(key);
 export const isTransientKeyboardKey = (key: string) => /^(?:selection|result|task_paused):/.test(key);
@@ -52,6 +200,8 @@ export interface OwnerPermitBase {
   userId: number;
   chatId: number;
   threadId: string;
+  botId?: number | undefined;
+  messageThreadId?: number | null | undefined;
 }
 
 export function createOwnerPermit<T extends Record<string, unknown>>(params: {
@@ -60,12 +210,16 @@ export function createOwnerPermit<T extends Record<string, unknown>>(params: {
   now: number;
   extra: T;
   ttlMs?: number;
+  botId?: number;
+  messageThreadId?: number | null;
 }) {
   return {
     code: shortCode(),
     chatId: params.owner.chatId,
     userId: params.owner.userId,
     threadId: params.threadId,
+    ...(params.botId !== undefined ? { botId: params.botId } : {}),
+    ...(params.messageThreadId !== undefined ? { messageThreadId: params.messageThreadId } : {}),
     expires: params.now + (params.ttlMs ?? 5 * 60_000),
     ...params.extra,
   };
@@ -78,10 +232,14 @@ export function ownerMatchesPermit(params: {
   now: number;
   requireIdle?: boolean;
   isIdle?: boolean;
+  botId?: number;
+  messageThreadId?: number | null;
 }): boolean {
-  const { owner, permit, activeThreadId, now, requireIdle = false, isIdle = false } = params;
+  const { owner, permit, activeThreadId, now, requireIdle = false, isIdle = false, botId, messageThreadId } = params;
+  const botMatch = botId === undefined || permit?.botId === undefined || permit.botId === botId;
+  const topicMatch = messageThreadId === undefined || (permit?.messageThreadId ?? null) === (messageThreadId ?? null);
   return !!permit && !!owner && permit.expires > now && owner.userId === permit.userId && owner.chatId === permit.chatId &&
-    activeThreadId === permit.threadId && (!requireIdle || isIdle);
+    activeThreadId === permit.threadId && botMatch && topicMatch && (!requireIdle || isIdle);
 }
 
 export function isValidCallbackCard(
@@ -101,6 +259,8 @@ export interface WorkTaskCardPermit {
   expectedRevision: number;
   ownerId: number;
   chatId: number;
+  botId?: number;
+  messageThreadId?: number | null;
   threadId: string;
   deliveryKey: string;
   messageId: number | null;
@@ -112,6 +272,8 @@ export interface PendingTaskReturn {
   expectedRevision: number;
   ownerId: number;
   chatId: number;
+  botId?: number;
+  messageThreadId?: number | null;
   threadId: string;
   expiresAt: number;
 }
@@ -147,15 +309,23 @@ interface SelectionContext {
   runId: string;
   owner: { threadId: string; userId: number; chatId: number };
   selection: PendingHerdrSelection;
+  botId?: number;
+  messageThreadId?: number | null;
 }
 
 export class TelegramHerdrSelection {
-  #permit: { code: string; selectionId: string; chatId: number; fingerprint: string; expires: number } | undefined;
+  #permit: { code: string; selectionId: string; chatId: number; botId?: number; messageThreadId?: number | null; fingerprint: string; expires: number } | undefined;
   constructor(private readonly options: {
     current: () => SelectionContext | undefined;
     now: () => number;
     choose: (input: SelectHerdrTargetInput) => { accepted: boolean };
-    send: (key: string, chatId: number, text: string, keyboard?: TelegramKeyboard) => Promise<TelegramDelivery["state"] | undefined>;
+    send: (
+      key: string,
+      chatId: number,
+      text: string,
+      keyboard?: TelegramKeyboard,
+      target?: { botId?: number; messageThreadId?: number | null },
+    ) => Promise<TelegramDelivery["state"] | undefined>;
   }) {}
 
   clear(selectionId?: string): void {
@@ -168,9 +338,11 @@ export class TelegramHerdrSelection {
     return context && permit && permit.expires > this.options.now() && permit.fingerprint === sha256(context) ? { context, permit } : undefined;
   }
 
-  deliveryIsLive(key: string, chatId: number): boolean {
+  deliveryIsLive(key: string, chatId: number, target?: { botId?: number; messageThreadId?: number | null }): boolean {
     const live = this.#live();
-    return !!live && live.permit.chatId === chatId && key === `selection:${live.permit.selectionId}:${live.permit.code}`;
+    const botMatch = !target || target.botId === undefined || live?.permit.botId === undefined || live.permit.botId === target.botId;
+    const topicMatch = !target || target.messageThreadId === undefined || (live?.permit.messageThreadId ?? null) === (target.messageThreadId ?? null);
+    return !!live && live.permit.chatId === chatId && botMatch && topicMatch && key === `selection:${live.permit.selectionId}:${live.permit.code}`;
   }
 
   deliveryKeyFor(text: string): string | undefined {
@@ -189,6 +361,8 @@ export class TelegramHerdrSelection {
       code: shortCode(),
       selectionId: context.selection.selectionId,
       chatId: context.owner.chatId,
+      ...(context.botId !== undefined ? { botId: context.botId } : {}),
+      ...(context.messageThreadId !== undefined ? { messageThreadId: context.messageThreadId } : {}),
       fingerprint: sha256(context),
       expires: this.options.now() + 5 * 60_000,
     };
@@ -219,6 +393,9 @@ export class TelegramHerdrSelection {
         "选中后在当前任务内沿用，直到身份变化、任务结束或你撤回。第一次发送输入仍需确认。短码五分钟有效；发送 /confirm 可刷新当前选择。",
       ].join("\n"),
       keyboard,
+      permit.botId !== undefined || permit.messageThreadId !== undefined
+        ? { ...(permit.botId !== undefined ? { botId: permit.botId } : {}), ...(permit.messageThreadId !== undefined ? { messageThreadId: permit.messageThreadId } : {}) }
+        : undefined,
     );
   }
 
@@ -248,12 +425,15 @@ type DirContext = {
   data: Pick<TelegramData, "enabled" | "botId" | "owner" | "deliveries">;
   info: Pick<AppInfo, "threadId" | "projectDirectory" | "authorizedDirectories" | "runtimeRecovery" | "configPath">;
   idle: boolean;
+  messageThreadId?: number | null;
 };
 type DirPermit = {
   code: string;
   binding: string;
   expires: number;
   chatId: number;
+  botId: number;
+  messageThreadId: number | null;
   directories: DirectoryAuthorization[];
   expectedDirectories: DirectoryAuthorization[];
   path: string;
@@ -263,10 +443,10 @@ type DirPermit = {
 const accessLabel = (access: "read" | "readwrite") => (access === "read" ? "只读" : "读写");
 const directoryList = (dirs: readonly DirectoryAuthorization[]) =>
   dirs.length ? dirs.map((d) => `${accessLabel(d.access)}：${d.path}`).join("\n") : "无";
-const dirBinding = ({ data, info, idle }: DirContext): string | undefined =>
+const dirBinding = ({ data, info, idle, messageThreadId }: DirContext): string | undefined =>
   !data.enabled || !data.owner || !data.botId || !idle || info.runtimeRecovery || !info.configPath
     ? undefined
-    : JSON.stringify([data.botId, data.owner.userId, data.owner.chatId, data.owner.threadId, info.threadId, info.configPath, info.projectDirectory, info.authorizedDirectories]);
+    : JSON.stringify([data.botId, data.owner.userId, data.owner.chatId, messageThreadId ?? null, data.owner.threadId, info.threadId, info.configPath, info.projectDirectory, info.authorizedDirectories]);
 
 export class TelegramDirectoryAuthorization {
   #permit: DirPermit | undefined;
@@ -274,33 +454,48 @@ export class TelegramDirectoryAuthorization {
     current: () => DirContext;
     now: () => number;
     save: (input: DirectorySettingsInput) => Promise<void>;
-    send: (key: string, chatId: number, text: string, keyboard?: TelegramKeyboard) => Promise<unknown>;
+    send: (
+      key: string,
+      chatId: number,
+      text: string,
+      keyboard?: TelegramKeyboard,
+      target?: { botId?: number; messageThreadId?: number | null },
+    ) => Promise<unknown>;
   }) {}
 
   clear() {
     this.#permit = undefined;
   }
 
-  deliveryIsLive(key: string, chatId: number): boolean {
+  deliveryIsLive(key: string, chatId: number, contextOverride?: Partial<DirContext>): boolean {
     const p = this.#permit;
-    return !!p && p.expires > this.options.now() && p.binding === dirBinding(this.options.current()) && p.chatId === chatId && key === `directory:${p.code}`;
+    const base = this.options.current();
+    const ctx = contextOverride ? { ...base, ...contextOverride } : base;
+    return !!p && p.expires > this.options.now() && p.binding === dirBinding(ctx) && p.chatId === chatId && key === `directory:${p.code}`;
   }
 
-  async handle(input: TelegramInbound): Promise<boolean> {
+  async handle(input: TelegramInbound, contextOverride?: Partial<DirContext>): Promise<boolean> {
     const text = input.text;
     const decision = /^directory_(allow|deny) ([A-F0-9]{10})$/.exec(text);
     const command = /^授权目录\s+(只读|读写)\s+(.+)$/.exec(text);
     if (!decision && !command && text !== "/directories" && !/^(?:新增|增加)?授权目录/.test(text)) return false;
-    const current = this.options.current();
+    const readCurrent = (): DirContext => {
+      const base = this.options.current();
+      return contextOverride ? { ...base, ...contextOverride } : base;
+    };
+    const current = readCurrent();
     const owner = current.data.owner;
     if (!owner) return true;
+    const target = current.data.botId
+      ? { botId: current.data.botId, messageThreadId: current.messageThreadId ?? null }
+      : undefined;
     const reply = async (body: string) => {
-      await this.options.send(`input:${input.key}`, owner.chatId, body);
+      await this.options.send(`input:${input.key}`, owner.chatId, body, undefined, target);
       return true;
     };
     if (decision) {
       const permit = this.#permit;
-      if (!permit || permit.code !== decision[2] || !this.deliveryIsLive(`directory:${permit.code}`, owner.chatId)) {
+      if (!permit || permit.code !== decision[2] || !this.deliveryIsLive(`directory:${permit.code}`, owner.chatId, contextOverride)) {
         this.clear();
         return reply("目录确认已过期、已处理或当前绑定与授权已变化；未再次保存，请重新发送完整授权指令。");
       }
@@ -312,7 +507,7 @@ export class TelegramDirectoryAuthorization {
       if (decision[1] === "deny") return reply("已取消目录授权，未改动配置。");
       try {
         const stat = await lstat(permit.path);
-        if (!stat.isDirectory() || stat.isSymbolicLink() || (await realpath(permit.path)) !== permit.path || dirBinding(this.options.current()) !== permit.binding) {
+        if (!stat.isDirectory() || stat.isSymbolicLink() || (await realpath(permit.path)) !== permit.path || dirBinding(readCurrent()) !== permit.binding) {
           throw new Error("changed");
         }
       } catch {
@@ -320,7 +515,7 @@ export class TelegramDirectoryAuthorization {
       }
       try {
         await this.options.save({ directories: permit.directories, expectedDirectories: permit.expectedDirectories });
-        const saved = this.options.current();
+        const saved = readCurrent();
         if (
           dirBinding({ ...saved, info: { ...saved.info, authorizedDirectories: permit.expectedDirectories } }) !== permit.binding ||
           JSON.stringify(saved.info.authorizedDirectories) !== JSON.stringify(permit.directories)
@@ -352,7 +547,7 @@ export class TelegramDirectoryAuthorization {
     } catch {
       return reply("目录不存在或当前无法访问，未保存。");
     }
-    if (identity !== dirBinding(this.options.current())) return reply("当前绑定或授权已变化，请重新发送指令；未保存。");
+    if (identity !== dirBinding(readCurrent())) return reply("当前绑定或授权已变化，请重新发送指令；未保存。");
     const access: DirectoryAuthorization["access"] = command[1] === "只读" ? "read" : "readwrite";
     const expectedDirectories = current.info.authorizedDirectories.map((item) => ({ ...item }));
     const existing = expectedDirectories.find((item) => item.path === canonical);
@@ -364,6 +559,8 @@ export class TelegramDirectoryAuthorization {
       binding: identity,
       expires: this.options.now() + 5 * 60_000,
       chatId: owner.chatId,
+      botId: current.data.botId!,
+      messageThreadId: current.messageThreadId ?? null,
       directories,
       expectedDirectories,
       path: canonical,
@@ -375,6 +572,7 @@ export class TelegramDirectoryAuthorization {
       owner.chatId,
       `${existing ? "替换这一项目录权限" : "新增目录授权"}：${accessLabel(access)} ${canonical}\n${existing ? `原权限：${accessLabel(existing.access)}\n` : ""}此授权会持久保存，适用于共享这份目录配置的桌面和当前绑定 Telegram；不会修改其他项目。\n当前授权目录：\n${directoryList(expectedDirectories)}\n\n请在五分钟内点击确认；尚未保存。`,
       { inline_keyboard: [[{ text: "确认目录授权", callback_data: `directory_allow:${permit.code}` }, { text: "取消", callback_data: `directory_deny:${permit.code}` }]] },
+      target,
     );
     return true;
   }

@@ -50,7 +50,7 @@ export class DesktopThreadNavigation implements ThreadNavigationHost {
     isIdle: () => boolean;
     preemptBackground: () => Promise<void>;
     beginSwitchState: () => void;
-    applySwitch: (threadId: string, origin?: "desktop" | "telegram") => Promise<void>;
+    applySwitch: (threadId: string, origin?: "desktop" | "telegram", runId?: string) => Promise<void>;
     settleWithoutSwitch: (error: string, runId: string, origin?: "desktop" | "telegram") => void;
   }) {}
 
@@ -262,7 +262,7 @@ export class DesktopThreadNavigation implements ThreadNavigationHost {
         return;
       }
       this.#preparing = false;
-      const transition = this.deps.applySwitch(armed.targetThreadId, armed.origin);
+      const transition = this.deps.applySwitch(armed.targetThreadId, armed.origin, armed.runId);
       await transition;
     } catch (error) {
       this.#preparing = false;

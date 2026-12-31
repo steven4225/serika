@@ -3,7 +3,7 @@ import { lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { EXECUTION_RECORD_MAX_TOOLS } from "@serika/assistant";
 import type { TelegramStatus } from "../shared/ui-contract.js";
-import type { TelegramKeyboard } from "./telegram-gateway.js";
+import type { TelegramKeyboard } from "./telegram-api.js";
 
 export const TELEGRAM_INPUT_LIMIT = 1024;
 export const TELEGRAM_DELIVERY_LIMIT = 2048;
@@ -98,8 +98,16 @@ export interface TelegramData {
   routes: TelegramTaskRoute[];
 }
 
-const archivalInput = (input: TelegramInbound, offset: number) =>
-  ["finished", "rejected", "reviewed"].includes(input.state) && input.updateId < offset;
+function offsetForInput(data: TelegramData, input: TelegramInbound): number {
+  if (input.botId !== undefined) {
+    const account = data.accounts?.find((item) => item.botId === input.botId);
+    if (account) return account.offset;
+  }
+  return data.offset;
+}
+
+const archivalInput = (input: TelegramInbound, data: TelegramData) =>
+  ["finished", "rejected", "reviewed"].includes(input.state) && input.updateId < offsetForInput(data, input);
 const archivalDelivery = (d: TelegramDelivery) =>
   d.state === "submitted" || d.state === "cancelled" || (d.state === "unknown" && !!d.reviewReport);
 
@@ -110,7 +118,7 @@ export function telegramCapacity(data: TelegramData): NonNullable<TelegramStatus
     deliveries: data.deliveries.length,
     deliveryLimit: TELEGRAM_DELIVERY_LIMIT,
     blocked:
-      (data.inputs.length >= TELEGRAM_INPUT_LIMIT && !data.inputs.some((x) => archivalInput(x, data.offset))) ||
+      (data.inputs.length >= TELEGRAM_INPUT_LIMIT && !data.inputs.some((x) => archivalInput(x, data))) ||
       (data.deliveries.length >= TELEGRAM_DELIVERY_LIMIT && !data.deliveries.some(archivalDelivery)),
   };
 }
@@ -475,7 +483,7 @@ export class TelegramStore {
       }
       return items.filter((x) => !archived.has(x.key));
     };
-    next.inputs = await archiveBatch("inputs", next.inputs, TELEGRAM_INPUT_LIMIT, 128, (x) => archivalInput(x, next.offset));
+    next.inputs = await archiveBatch("inputs", next.inputs, TELEGRAM_INPUT_LIMIT, 128, (x) => archivalInput(x, next));
     next.deliveries = await archiveBatch("deliveries", next.deliveries, TELEGRAM_DELIVERY_LIMIT, 256, archivalDelivery);
     if (archivedAny) {
       await syncDir(join(dirname(this.path), "telegram-archive"));
