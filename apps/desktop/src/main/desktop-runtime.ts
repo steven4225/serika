@@ -12,7 +12,7 @@ import {
   MAX_CONVERSATION_DRAFT_BYTES, telegramUnavailable,
   type AppInfo, type ComputerConnectionInput, type ConfirmInput, type DirectorySettingsInput,
   type HerdrTargetInput, type MainToRenderer, type ModelPresetSelectionInput,
-  type TelegramAutonomySettingInput, type UiSnapshot,
+  type TelegramAutonomySettingInput, type TelegramTopicUnbindInput, type UiSnapshot,
 } from "../shared/ui-contract.js";
 import { exportBackup } from "./backup.js";
 import { readLoadedBuild } from "./build-identity.js";
@@ -28,6 +28,7 @@ import {
   changeTelegramAutonomySetting,
   enableDesktopMemory,
   isDesktopTestMock,
+  removeTelegramAutonomyBinding,
   resolveDesktopConfig,
   type AutonomySettingInput,
   type ModuleSettingInput,
@@ -205,31 +206,84 @@ export class DesktopRuntime {
   }
 
   async setTelegramAutonomyEnabled(input: TelegramAutonomySettingInput) {
+    let targetBinding: ReturnType<TelegramGateway["autonomyBindingFor"]> = null;
     await this.#replaceConfig(async () => {
-      const binding = this.#telegram?.autonomyBinding();
+      if (!input || typeof input !== "object" || Array.isArray(input) || !input.expectedOwner || typeof input.expectedOwner !== "object" || Array.isArray(input.expectedOwner)) {
+        throw new Error("Telegram 绑定已变化或授权参数无效，请刷新后核对");
+      }
+      targetBinding = this.#telegram?.autonomyBindingFor({
+        ...(input.botId !== undefined ? { botId: input.botId } : {}),
+        ...(input.messageThreadId !== undefined ? { messageThreadId: input.messageThreadId } : {}),
+      }) ?? null;
       const slot = this.#desktopSlot();
-      if (!slot || !binding || binding.directory !== slot.bridge.info().projectDirectory) {
+      if (!slot || !targetBinding || targetBinding.grant.directory !== slot.bridge.info().projectDirectory) {
         throw new Error("请先连接并核对当前工作区的 Telegram 私聊绑定");
       }
+      const grantState = targetBinding.isDefaultAccount && (targetBinding.grant.messageThreadId ?? null) === null
+        ? slot.bridge.telegramAutonomyEnabled()
+        : (this.channelTelegramAutonomyForBinding({
+            botId: targetBinding.grant.botId,
+            userId: targetBinding.grant.userId,
+            chatId: targetBinding.grant.chatId,
+            messageThreadId: targetBinding.grant.messageThreadId ?? null,
+            threadId: targetBinding.threadId,
+          }).enabled && !targetBinding.paused);
       return changeTelegramAutonomySetting({
-        configPath: this.#desktopIdentity.configPath, input, cwd: this.#options.cwd, binding,
+        configPath: this.#desktopIdentity.configPath,
+        input,
+        cwd: this.#options.cwd,
+        binding: targetBinding.grant,
+        isDefaultAccount: targetBinding.isDefaultAccount,
         state: {
-          enabled: slot.bridge.telegramAutonomyEnabled(),
-          paused: this.#telegram?.autonomyPaused === true,
-          activeThreadId: this.#telegram?.status().owner?.threadId ?? this.#desktopIdentity.threadId,
-          ownerThreadId: this.#telegram?.status().owner?.threadId,
+          enabled: grantState,
+          paused: targetBinding.paused,
+          activeThreadId: targetBinding.threadId,
+          ownerThreadId: targetBinding.ownerThreadId,
         },
       });
     });
-    if (input.enabled) await this.#telegram?.setAutonomyPaused(false);
+    if (input.enabled && targetBinding) {
+      const resolved = targetBinding as NonNullable<ReturnType<TelegramGateway["autonomyBindingFor"]>>;
+      await this.#telegram?.clearBindingAutonomyPaused({
+        botId: resolved.grant.botId,
+        chatId: resolved.grant.chatId,
+        messageThreadId: resolved.grant.messageThreadId ?? null,
+      });
+    }
     return this.telegramStatus();
   }
 
-  setTelegramEnabled(enabled: boolean) { return this.#requireTelegram().setEnabled(enabled); }
-  beginTelegramPairing() { return this.#requireTelegram().beginPairing(); }
-  confirmTelegramPairing(code: string) { return this.#requireTelegram().confirmPairing(code); }
+  async unbindTelegramTopic(input: TelegramTopicUnbindInput) {
+    const tg = this.#requireTelegram();
+    const { binding } = tg.assertTopicUnbindable(input);
+    const grantInfo = this.channelTelegramAutonomyForBinding({
+      botId: binding.botId,
+      userId: binding.userId,
+      chatId: binding.chatId,
+      messageThreadId: binding.messageThreadId,
+      threadId: binding.threadId,
+    });
+    if (grantInfo.enabled || grantInfo.threadBound) {
+      const directory = this.#desktopSlot()?.bridge.info().projectDirectory;
+      if (!directory) throw new Error("工作区尚未就绪，未解绑话题");
+      await this.#replaceConfig(() => removeTelegramAutonomyBinding({
+        configPath: this.#desktopIdentity.configPath,
+        cwd: this.#options.cwd,
+        directory,
+        botId: input.botId,
+        chatId: input.chatId,
+        messageThreadId: input.messageThreadId,
+      }));
+    }
+    await tg.completeTopicUnbind(input);
+    return this.telegramStatus();
+  }
+
+  setTelegramEnabled(input: boolean | { accountId: string; enabled: boolean }) { return this.#requireTelegram().setEnabled(input); }
+  beginTelegramPairing(input?: { accountId?: string }) { return this.#requireTelegram().beginPairing(input); }
+  confirmTelegramPairing(input: string | { accountId?: string; code: string }) { return this.#requireTelegram().confirmPairing(input); }
   reviewTelegramInput(input: { key: string; note: string }) { return this.#requireTelegram().reviewInput(input); }
-  setTelegramTaskRoute(input: { id: string; kind: "once" | "recurring"; enabled: boolean }) { return this.#requireTelegram().setTaskRoute(input); }
+  setTelegramTaskRoute(input: { id: string; kind: "once" | "recurring"; enabled: boolean; botId?: number; messageThreadId?: number | null }) { return this.#requireTelegram().setTaskRoute(input); }
   retryTelegramDelivery(key: string) { return this.#requireTelegram().retryDelivery(key); }
   resolveTelegramDelivery(input: { key: string; action: "cancel" | "review"; note?: string }) { return this.#requireTelegram().resolveDelivery(input); }
 

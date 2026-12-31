@@ -806,6 +806,17 @@ button.chip { font-size: 12px; padding: 5px 9px; border-color: var(--line); }
 .personal-settings .telegram-owner-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .personal-settings .telegram-autonomy { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
 .personal-settings .telegram-autonomy > button { align-self: flex-start; }
+.personal-settings .telegram-account-list,
+.personal-settings .telegram-binding-list { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
+.personal-settings .telegram-account-row,
+.personal-settings .telegram-binding-row { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--sunken); }
+.personal-settings .telegram-binding-copy { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.personal-settings .telegram-binding-copy > strong,
+.personal-settings .telegram-account-row .setting-head > div > strong { margin-right: 8px; }
+.personal-settings .telegram-state-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 500; border: 1px solid var(--line); color: var(--text-muted); background: var(--surface); }
+.personal-settings .telegram-state-badge.is-online,
+.personal-settings .telegram-state-badge.is-active { color: var(--accent); border-color: var(--accent); }
+.personal-settings .telegram-state-badge.is-warning { color: var(--danger); border-color: var(--danger); }
 
 .personal-layout .personal-turn { display: flex; flex-direction: column; align-items: stretch; gap: 16px; min-width: 0; }
 .personal-layout .personal-turn.is-search-target { border-radius: 16px; background: var(--accent-soft); box-shadow: 0 0 0 6px var(--accent-soft); transition: background 0.35s ease, box-shadow 0.35s ease; }

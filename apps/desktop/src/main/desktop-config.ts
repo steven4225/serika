@@ -411,17 +411,24 @@ export async function changeAutonomySetting(configPath: string, input: AutonomyS
   });
 }
 
-export async function changeTelegramAutonomySetting({ configPath, input, cwd, binding, state }: {
+export async function changeTelegramAutonomySetting({ configPath, input, cwd, binding, state, isDefaultAccount = true }: {
   configPath: string;
   input: TelegramAutonomySettingInput;
   cwd: string;
   binding: TelegramAutonomyGrant;
   state: { enabled: boolean; paused: boolean; activeThreadId?: string | undefined; ownerThreadId?: string | undefined };
+  isDefaultAccount?: boolean;
 }): Promise<() => Promise<void>> {
-  if (!hasOnlyKeys(input, ["enabled", "expectedEnabled", "expectedOwner"]) || typeof input.enabled !== "boolean" || typeof input.expectedEnabled !== "boolean" ||
+  const targetMessageThreadId = binding.messageThreadId ?? null;
+  if (!hasOnlyKeys(input, ["enabled", "expectedEnabled", "expectedOwner", "botId", "messageThreadId"]) || typeof input.enabled !== "boolean" || typeof input.expectedEnabled !== "boolean" ||
     !input.expectedOwner || typeof input.expectedOwner !== "object" || Array.isArray(input.expectedOwner) ||
     Object.keys(input.expectedOwner).some((key) => !["userId", "chatId", "threadId"].includes(key)) ||
     input.expectedOwner.userId !== binding.userId || input.expectedOwner.chatId !== binding.chatId ||
+    (input.botId !== undefined && (!Number.isSafeInteger(input.botId) || input.botId <= 0 || input.botId !== binding.botId)) ||
+    (input.messageThreadId !== undefined && (
+      (input.messageThreadId !== null && (!Number.isSafeInteger(input.messageThreadId) || input.messageThreadId <= 0)) ||
+      (input.messageThreadId ?? null) !== targetMessageThreadId
+    )) ||
     (input.expectedOwner.threadId !== undefined && (typeof input.expectedOwner.threadId !== "string" || !input.expectedOwner.threadId ||
       (input.expectedOwner.threadId !== state.activeThreadId && input.expectedOwner.threadId !== state.ownerThreadId && input.expectedOwner.threadId !== binding.threadId)))) {
     throw new Error("Telegram 绑定已变化或授权参数无效，请刷新后核对");
@@ -429,7 +436,6 @@ export async function changeTelegramAutonomySetting({ configPath, input, cwd, bi
   return mutateConfig(configPath, cwd, async (before, path) => {
     const current = await resolveTuiModuleConfig({ configPath: path }, { cwd });
     if (current.projectDirectory !== binding.directory) throw new Error("工作区已变化，请重新连接后核对授权");
-    const targetMessageThreadId = binding.messageThreadId ?? null;
     const grants = [
       ...(current.telegramAutonomy ? [current.telegramAutonomy] : []),
       ...(current.telegramAutonomyBindings ?? []),
@@ -444,7 +450,7 @@ export async function changeTelegramAutonomySetting({ configPath, input, cwd, bi
     if (enabled !== input.expectedEnabled || state.enabled !== input.expectedEnabled) throw new Error("Telegram 自主执行配置已变化，请刷新后再操作");
     if (input.enabled && current.shellSandbox) throw new Error("本机自主执行需要本机 Shell 模式；不会替换 Docker 配置");
     const config = JSON.parse(before);
-    if (targetMessageThreadId === null) {
+    if (isDefaultAccount && targetMessageThreadId === null) {
       delete config.telegramAutonomy;
       if (input.enabled) {
         config.telegramAutonomy = {
@@ -474,12 +480,40 @@ export async function changeTelegramAutonomySetting({ configPath, input, cwd, bi
           botId: binding.botId,
           userId: binding.userId,
           chatId: binding.chatId,
-          messageThreadId: targetMessageThreadId,
+          ...(targetMessageThreadId !== null ? { messageThreadId: targetMessageThreadId } : {}),
         });
       }
       if (rest.length > 0) config.telegramAutonomyBindings = rest;
       else delete config.telegramAutonomyBindings;
     }
+    return formatConfigJson(config);
+  });
+}
+
+export async function removeTelegramAutonomyBinding({ configPath, cwd, directory, botId, chatId, messageThreadId }: {
+  configPath: string;
+  cwd: string;
+  directory: string;
+  botId: number;
+  chatId: number;
+  messageThreadId: number;
+}): Promise<() => Promise<void>> {
+  if (!Number.isSafeInteger(botId) || botId <= 0 || !Number.isSafeInteger(chatId) || chatId <= 0 ||
+    !Number.isSafeInteger(messageThreadId) || messageThreadId <= 0) {
+    throw new Error("Telegram 话题解绑参数无效");
+  }
+  return mutateConfig(configPath, cwd, async (before, path) => {
+    const current = await resolveTuiModuleConfig({ configPath: path }, { cwd });
+    if (current.projectDirectory !== directory) throw new Error("工作区已变化，请重新连接后核对授权");
+    const config = JSON.parse(before);
+    if (!Array.isArray(config.telegramAutonomyBindings)) return formatConfigJson(config);
+    const rest = config.telegramAutonomyBindings.filter(
+      (entry: Record<string, unknown>) =>
+        !(entry.botId === botId && entry.chatId === chatId && (entry.messageThreadId ?? null) === messageThreadId),
+    );
+    if (rest.length === config.telegramAutonomyBindings.length) return formatConfigJson(config);
+    if (rest.length > 0) config.telegramAutonomyBindings = rest;
+    else delete config.telegramAutonomyBindings;
     return formatConfigJson(config);
   });
 }

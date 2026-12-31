@@ -20,7 +20,7 @@ export const RESIDENT_HOST_METHODS = [
   "findComputerDrivers", "checkComputerConnection", "saveComputerConnection", "listHerdrSessions", "listHerdrPanes",
   "setHerdrTarget", "getLifecycleStatus", "retryConnection", "telegramStatus", "setTelegramEnabled",
   "setTelegramAutonomyEnabled", "beginTelegramPairing", "confirmTelegramPairing", "reviewTelegramInput",
-  "setTelegramTaskRoute", "retryTelegramDelivery", "resolveTelegramDelivery",
+  "setTelegramTaskRoute", "unbindTelegramTopic", "retryTelegramDelivery", "resolveTelegramDelivery",
 ] as const satisfies readonly (keyof DesktopRuntime)[];
 
 export const RESIDENT_BRIDGE_METHODS = [
