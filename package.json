@@ -8,9 +8,6 @@
     "node": ">=22.12.0"
   },
   "scripts": {
-    "manual:cm6": "node apps/desktop/scripts/cm6-manual.mjs",
-    "manual:cm6:export": "node apps/desktop/scripts/cm6-manual.mjs --export",
-    "manual:cm6:selftest": "pnpm build && node apps/desktop/scripts/cm6-manual-selftest.mjs",
     "build": "pnpm build:runtime && pnpm --filter @serika/desktop build",
     "build:runtime": "tsc -b && node packages/assistant/scripts/write-node-runtime.mjs",
     "clean": "tsc -b --clean",
@@ -38,8 +35,7 @@
     "desktop:daily": "pnpm --filter @serika/desktop daily",
     "desktop:install": "pnpm --filter @serika/desktop install:local",
     "desktop:upgrade": "pnpm --filter @serika/desktop upgrade:local",
-    "desktop:rollback": "pnpm --filter @serika/desktop rollback:local",
-    "verify:cm6": "node scripts/test-home.mjs --home \"$SERIKA_TEST_HOME\" -- node packages/assistant/scripts/cm-step6-verify.mjs"
+    "desktop:rollback": "pnpm --filter @serika/desktop rollback:local"
   },
   "devDependencies": {
     "@types/node": "26.1.1",

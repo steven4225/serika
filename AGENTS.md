@@ -8,7 +8,7 @@
 - **单测秒级快跑**：`pnpm test:file <测试文件路径>`（自动创建并清理临时隔离 Home，支持 `packages/*/src/*.test.ts`、`apps/desktop/src/**/*.test.ts(x)` 与 `**/*.test.mjs`）。
 - **提交前必过门禁**：`pnpm verify`（静态反糊弄测试扫描 + 大文件行数水位锁 + 架构依赖与文档死链检查 + 全仓 TypeScript `typecheck`）。
 - **改动业务代码验真**：`pnpm test:prove`（在临时隔离 worktree 中执行旧版回退与改动行代码变异，拦截测 Mock 或未锁住逻辑的假测试）。
-- **全量与重档验证**：常规改动跑 `pnpm verify`、受影响包 `pnpm build` 与定向单测；触碰数据迁移、权限放宽或未知副作用语义时先停下确认，并在副本演练后跑全量 `pnpm test` 及 `pnpm --filter @serika/desktop smoke`。本机常驻日用进程运行时可显式加 `SERIKA_B2_RECORD_CONCURRENT_HOME=1` 记录并发心跳，仍须保证 `violations === 0`。
+- **全量与重档验证**：常规改动只跑 `pnpm verify`、受影响包 `pnpm build` 与定向单测，不跑 Electron 冒烟；触碰数据迁移、权限放宽或未知副作用语义时先停下确认，并在副本演练后跑全量 `pnpm test`。`pnpm --filter @serika/desktop smoke`（仅运行 `task-surface-smoke.mjs`）只在发版或改动打包、preload、IPC、`task-worker` 调度时按需运行；本机常驻日用进程运行时可显式加 `SERIKA_B2_RECORD_CONCURRENT_HOME=1` 记录并发心跳，仍须保证 `violations === 0`。
 
 ## 2. 协作流程与停下确认边界
 
@@ -40,4 +40,4 @@ apps/desktop | apps/cli -> packages/assistant -> packages/ai-sdk-adapter -> pack
 - **标准范本（写新测试直接对照）**：
   - 运行时与落盘契约：`packages/assistant/src/memory-store.test.ts`（临时目录 + 真模块 + 破坏负例 + 回读磁盘字节）
   - 桌面端纯状态与派发边界：`apps/desktop/src/renderer/src/navigation.test.ts`、`apps/desktop/src/renderer/src/creation-operation.test.ts`（纯 TS 函数直测，零 Electron、零源码正则）
-  - 跨进程真实 Electron 冒烟：`apps/desktop/scripts/task-surface-smoke.mjs`
+  - 跨进程接线冒烟（仅发版/打包/IPC/worker 改动按需跑）：`apps/desktop/scripts/task-surface-smoke.mjs`

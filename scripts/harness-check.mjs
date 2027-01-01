@@ -14,24 +14,7 @@ export const MAX_FILE_LINES = Object.freeze({
 });
 
 // 历史遗留读源码测试冻结上限（只许减、不许增，禁止新增任何新文件）
-export const FROZEN_SOURCE_READ_CEILINGS = Object.freeze({
-  'apps/desktop/src/main/desktop-frontmost-hint.test.ts': 1,
-  'apps/desktop/src/main/steer-bridge.test.ts': 2,
-  'apps/desktop/src/renderer/src/automation-schedule.test.ts': 3,
-  'apps/desktop/src/renderer/src/backup-panel.test.ts': 1,
-  'apps/desktop/src/renderer/src/computer-connection-setting.test.ts': 1,
-  'apps/desktop/src/renderer/src/context.test.ts': 1,
-  'apps/desktop/src/renderer/src/dreaming-panel.test.ts': 2,
-  'apps/desktop/src/renderer/src/formal-memories.test.ts': 1,
-  'apps/desktop/src/renderer/src/personal-layout.test.ts': 1,
-  'apps/desktop/src/renderer/src/personal/settings.test.ts': 4,
-  'apps/desktop/src/renderer/src/personal/tasks.test.ts': 3,
-  'apps/desktop/src/renderer/src/personal/today-brief.test.ts': 1,
-  'apps/desktop/src/renderer/src/saved-task-notice.test.ts': 2,
-  'apps/desktop/src/renderer/src/steer-status.test.ts': 1,
-  'apps/desktop/src/renderer/src/task-inbox.test.ts': 3,
-  'apps/desktop/src/renderer/src/ui-navigation-copy.test.ts': 8,
-});
+export const FROZEN_SOURCE_READ_CEILINGS = Object.freeze({});
 
 const PROTECTED_HARNESS_FILES = new Set([
   'scripts/harness-check.mjs',

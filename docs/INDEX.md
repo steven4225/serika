@@ -17,7 +17,6 @@
 - [桌面端维护约束](../apps/desktop/AGENTS.md)
 - [桌面截图验证](../apps/desktop/scripts/ui-snapshots/README.md)
 - [评测套件说明](../examples/eval/README.md)
-- [CM6 手动验收清单](v2-pilot/cm6-manual-test.md)（供 `pnpm manual:cm6:selftest` 校验）
 - [日用无密钥配置示例](daily.example.json)
 
 ---

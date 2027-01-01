@@ -44,6 +44,8 @@ pnpm desktop:rollback # 确认完全退出且空闲后，切回上一版有效 b
 
 ## 冒烟测试与故障恢复
 
+日常开发与常规 PR 不必跑 Electron 冒烟；仅在发版或改动打包、preload、IPC、`task-worker` 调度时按需跑 `smoke`（只执行 `scripts/task-surface-smoke.mjs`）：
+
 ```sh
 pnpm --filter @serika/desktop smoke
 SERIKA_TEST_HOME="$(mktemp -d)" pnpm desktop:test
