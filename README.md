@@ -52,7 +52,7 @@ pnpm verify
 | `pnpm desktop:daily` | 启动真实模型日用桌面入口（默认读取根目录未提交的 `.env`，拒绝 mock） |
 | `pnpm desktop:upgrade` | 构建校验、保留上一版有效回退指针并在空闲时平滑停启已注册常驻服务 |
 | `pnpm desktop:rollback` | 显式回滚到上一版有效本机入口并重载已注册服务（不回滚用户数据） |
-| `pnpm --filter @serika/desktop smoke` | 构建后运行真实 Electron 冒烟测试 |
+| `pnpm --filter @serika/desktop smoke` | 发版或改动打包/IPC/worker 时按需运行单入口 Electron 接线冒烟（`task-surface-smoke.mjs`） |
 | `pnpm eval` | 运行免费离线评测套件（结果写入 `examples/eval/results/`，不提交 Git） |
 | `pnpm tui` | 启动终端精简 TUI（默认示例可先跑 `pnpm demo`） |
 

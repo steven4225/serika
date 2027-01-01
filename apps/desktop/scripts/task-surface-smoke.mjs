@@ -112,7 +112,8 @@ async function openWorkTask(page) {
 async function allowPending(page, assertCreate) {
   const button = page.locator('button.btn-primary', { hasText: /允许本次调用|确认保存/ }).first();
   await expect(button).toBeEnabled();
-  const preview = await page.locator('.approval .prompt').innerText().catch(() => '');
+  const prompt = page.locator('.approval .prompt');
+  const preview = assertCreate && (await prompt.count()) ? await prompt.innerText().catch(() => '') : '';
   if (assertCreate && preview.includes('改动范围可接受')) {
     assert.match(preview, /修复这个项目的 slug 空格处理/);
     assert.match(preview, /node --test test\/slug\.test\.mjs/);
